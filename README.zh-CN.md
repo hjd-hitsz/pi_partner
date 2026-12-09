@@ -15,14 +15,36 @@
 
 前置条件：Node.js `>=22`，且本机 `~/.pi/agent/` 中已配置至少一个可用模型（`models.json` / `auth.json`）。
 
+### 方式一：从 GitHub Release 压缩包安装（推荐）
+
+Release 压缩包为自包含产物（已预编译 `dist/` 与生产依赖 `node_modules/`，且不含 `.git/` 目录），无需手动构建，并可直接使用**控制面板内一键升级**。
+
+```bash
+TMP_DIR=$(mktemp -d)
+TAG=$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/hjd-hitsz/pi_partner/releases/latest | sed 's|.*/||')
+curl -fsSL "https://github.com/hjd-hitsz/pi_partner/releases/download/${TAG}/pi-partner-${TAG}.tar.gz" -o "$TMP_DIR/pi-partner.tar.gz"
+tar -xzf "$TMP_DIR/pi-partner.tar.gz" -C "$TMP_DIR"
+agy plugin install "$TMP_DIR/pi-partner"
+rm -rf "$TMP_DIR"
+```
+
+> **无 `agy` CLI（仅使用 Antigravity App）**：可从 [GitHub Releases](https://github.com/hjd-hitsz/pi_partner/releases) 下载 `pi-partner-vX.Y.Z.tar.gz`，解压后将 `pi-partner` 目录直接拷贝/覆盖到 `~/.gemini/config/plugins/pi-partner`（`${PLUGIN_DATA}` 单独存放，不会被覆盖）。
+
+### 方式二：从源码构建安装（本地开发）
+
 ```bash
 git clone https://github.com/hjd-hitsz/pi_partner.git
 cd pi_partner
 npm install
 npm run build
 agy plugin validate --strict .
-agy plugin install .
+rm -rf .tmp/release
+npm run package:release -- --use-existing-node-modules
+tar -xzf .tmp/release/pi-partner-v*.tar.gz -C .tmp/release
+agy plugin install .tmp/release/pi-partner
 ```
+
+> **注意**：如需使用控制面板内一键升级，请勿在 Git 克隆目录直接执行 `agy plugin install .`。该命令会把 `.git/` 一并拷贝进 `~/.gemini/config/plugins/pi-partner/`，导致控制面板将其识别为 `dev-repo`（开发仓库）而隐藏一键升级按钮。
 
 插件无任何变量配置弹窗，安装后即刻启用。
 
@@ -41,10 +63,16 @@ agy plugin install .
 
 斜杠命令：`/pi-delegate`、`/pi-monitor`。
 
-## 插件界面一键升级与发版
+## 在 Antigravity 中升级与发版
 
-- **控制面板内直接升级**：打开 **Pi Partner** 控制面板（`/pi-monitor`），面板启动时会自动静默检查更新，也可随时点击 **Check Update** 手动检查。检测到新版本后点击 **Upgrade to vX.Y.Z**，服务端会自动下载自包含压缩包、校验 `SHA256SUMS.txt`，并优先通过 `agy plugin install`（或同磁盘原子目录切换）完成替换，不影响 `${PLUGIN_DATA}` 中保存的会话与配置。
-- **让新版本生效**：升级写盘完成后，在 Antigravity 中进入 **Customizations > Installed > Pi Partner > MCP > ⋮ > Restart** 重启 MCP Server 即可生效；若新版本包含 `skills/`、`rules/` 或 `hooks.json` 变更，请重启 Antigravity App。
+Antigravity 宿主的 **Customizations > Installed** 界面仅对官方 Marketplace 插件提供自动更新（本地安装的插件只有启用/停用/卸载菜单，且 `agy plugin` CLI 也无 `update` 子命令）。请通过 Pi Partner 控制面板或重新执行 `agy plugin install` 完成更新。
+
+- **控制面板内一键升级（推荐）**：打开 **Pi Partner** 控制面板（`/pi-monitor`），面板启动时会自动静默检查更新，也可随时点击 **Check Update / 检查更新** 手动检查。检测到新版本后点击 **Upgrade to vX.Y.Z / 升级到 vX.Y.Z**，服务端会自动下载自包含压缩包、校验 `SHA256SUMS.txt`，并优先通过 `agy plugin install`（或同磁盘原子目录切换）完成替换，不影响 `${PLUGIN_DATA}` 中保存的会话与配置。
+- **排查：只能看到「检查更新 / 查看发布」，看不到「升级到 vX.Y.Z」按钮**：
+  - 若此前在 Git 克隆目录执行过 `agy plugin install .`，`.git/` 会被一并拷入 `~/.gemini/config/plugins/pi-partner/`。删除已安装目录中的 `.git`（`rm -rf ~/.gemini/config/plugins/pi-partner/.git`）或改用 GitHub Release 压缩包重新安装，然后重新点击 **Check Update / 检查更新** 即可。
+  - 仅当 GitHub 最新 Release 版本严格高于当前已安装版本时，才会显示升级按钮。
+- **命令行 / 手动目录覆盖升级**：重新执行上方 GitHub Release 安装命令（`agy plugin install` 会原子替换 `~/.gemini/config/plugins/pi-partner/` 并保留 `${PLUGIN_DATA}`），或在无 `agy` CLI 时手动替换 `~/.gemini/config/plugins/pi-partner/` 目录。若从本地源码更新，请先 `git pull && npm install && npm run build`，再按方式二打包安装。
+- **让新版本生效（必做）**：升级写盘完成后，在 Antigravity App 中进入 **Customizations > Installed > Pi Partner > MCP > ⋮ > Restart** 重启 MCP Server 即可生效；若新版本包含 `skills/`、`rules/` 或 `hooks.json` 变更，请重启 Antigravity App（CLI 用户重新启动 `agy` 会话即可）。
 - **发布新版本**：同步更新 `plugin.json` 和 `package.json` 中的 `version` 并推送 `vX.Y.Z` tag，`.github/workflows/release.yml` 会自动执行类型检查、构建、测试、插件校验并发布 `pi-partner-vX.Y.Z.tar.gz` 与 `SHA256SUMS.txt`。
 
 ## 数据隔离

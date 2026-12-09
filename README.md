@@ -28,14 +28,36 @@ Antigravity (Gemini Planner)
 
 Prerequisites: Node.js `>=22` and at least one configured model/provider in `~/.pi/agent/models.json` / `auth.json`.
 
+### Option 1: Install from GitHub Release (Recommended)
+
+Release archives are self-contained (with prebuilt `dist/`, production `node_modules/`, and no `.git/` directory), so no build step is needed and **in-UI one-click upgrades** work out of the box.
+
+```bash
+TMP_DIR=$(mktemp -d)
+TAG=$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/hjd-hitsz/pi_partner/releases/latest | sed 's|.*/||')
+curl -fsSL "https://github.com/hjd-hitsz/pi_partner/releases/download/${TAG}/pi-partner-${TAG}.tar.gz" -o "$TMP_DIR/pi-partner.tar.gz"
+tar -xzf "$TMP_DIR/pi-partner.tar.gz" -C "$TMP_DIR"
+agy plugin install "$TMP_DIR/pi-partner"
+rm -rf "$TMP_DIR"
+```
+
+> **Without `agy` CLI (Antigravity App only)**: Download `pi-partner-vX.Y.Z.tar.gz` from [GitHub Releases](https://github.com/hjd-hitsz/pi_partner/releases), extract it, and copy or replace the `pi-partner` folder at `~/.gemini/config/plugins/pi-partner` (`${PLUGIN_DATA}` is stored separately and preserved).
+
+### Option 2: Install from Source (Local Development)
+
 ```bash
 git clone https://github.com/hjd-hitsz/pi_partner.git
 cd pi_partner
 npm install
 npm run build
 agy plugin validate --strict .
-agy plugin install .
+rm -rf .tmp/release
+npm run package:release -- --use-existing-node-modules
+tar -xzf .tmp/release/pi-partner-v*.tar.gz -C .tmp/release
+agy plugin install .tmp/release/pi-partner
 ```
+
+> **Note**: Avoid running `agy plugin install .` directly inside a Git checkout if you want in-UI upgrades, because `agy plugin install .` copies `.git/` into `~/.gemini/config/plugins/pi-partner/`, which triggers the plugin's `dev-repo` guard and hides the **Upgrade** button in the dashboard.
 
 The plugin installs enabled immediately with zero configuration prompts.
 
@@ -54,10 +76,16 @@ The plugin installs enabled immediately with zero configuration prompts.
 
 Slash commands: `/pi-delegate` and `/pi-monitor`.
 
-## Upgrading from the Plugin UI / Releases
+## Upgrading in Antigravity & Releases
 
-- **In-UI One-Click Upgrade**: Open the **Pi Partner** dashboard (`/pi-monitor`) and click **Check Update** (or wait for the automatic startup check). When a newer GitHub Release is available, click **Upgrade to vX.Y.Z** to download the self-contained archive, verify `SHA256SUMS.txt`, and atomically install it via `agy plugin install` (or atomic directory swap).
-- **Activating the New Version**: After upgrading on disk, restart the MCP server via **Customizations > Installed > Pi Partner > MCP > ⋮ > Restart** (or restart Antigravity App if skills, rules, or hooks changed).
+Antigravity's built-in **Customizations > Installed** menu only auto-updates Marketplace plugins (locally installed plugins only show enable/disable/uninstall, and `agy plugin` has no `update` subcommand). Use either Pi Partner's dashboard or re-run `agy plugin install` to upgrade.
+
+- **In-UI One-Click Upgrade (Recommended)**: Open the **Pi Partner** dashboard (`/pi-monitor`) and click **Check Update** (or wait for the automatic startup check). When a newer GitHub Release is available, click **Upgrade to vX.Y.Z** to download the self-contained archive, verify `SHA256SUMS.txt`, and atomically install it via `agy plugin install` (or atomic directory swap) without affecting `${PLUGIN_DATA}`.
+- **Troubleshooting — Only seeing "Check Update" / "Release" without an "Upgrade" button**:
+  - If you previously installed via `agy plugin install .` from a Git clone, `.git/` was copied into `~/.gemini/config/plugins/pi-partner/`. Remove the copied metadata directory (`rm -rf ~/.gemini/config/plugins/pi-partner/.git`) or reinstall from a GitHub Release archive, then click **Check Update** again.
+  - The upgrade button only appears when the latest GitHub Release version is strictly newer than your installed version.
+- **Manual Upgrade (CLI / Folder Replace)**: Re-run the GitHub Release install commands above (`agy plugin install` atomically replaces `~/.gemini/config/plugins/pi-partner/` while keeping `${PLUGIN_DATA}` intact), or replace `~/.gemini/config/plugins/pi-partner/` manually if `agy` is unavailable. For local source checkouts, run `git pull && npm install && npm run build` and reinstall from the packaged archive.
+- **Activating the New Version (Required)**: After upgrading on disk, restart the MCP server via **Customizations > Installed > Pi Partner > MCP > ⋮ > Restart** (or restart Antigravity App if `skills/`, `rules/`, or `hooks.json` changed; in CLI, start a new `agy` session).
 - **Cutting a Release**: Keep `version` aligned in both `plugin.json` and `package.json`, then push a matching `vX.Y.Z` tag to trigger `.github/workflows/release.yml`, which builds, tests, validates, and publishes `pi-partner-vX.Y.Z.tar.gz` + `SHA256SUMS.txt`.
 
 ## Data Isolation
