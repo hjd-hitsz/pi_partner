@@ -21,7 +21,7 @@ fs.chmodSync(path.join(root, "dist", "mcp-server.mjs"), 0o755);
 
 const sharedCss = fs.readFileSync(path.join(root, "ui", "shared.css"), "utf8");
 
-async function buildUi(entry, title, outFile) {
+async function buildUi(entry, title, outFile, bodyClass) {
 	const result = await esbuild.build({
 		entryPoints: [path.join(root, "ui", entry)],
 		bundle: true,
@@ -29,6 +29,7 @@ async function buildUi(entry, title, outFile) {
 		platform: "browser",
 		target: "es2022",
 		format: "iife",
+		charset: "utf8",
 		minify: true,
 	});
 	const js = result.outputFiles[0].text;
@@ -40,7 +41,7 @@ async function buildUi(entry, title, outFile) {
 <title>${title}</title>
 <style>${sharedCss}</style>
 </head>
-<body>
+<body class="${bodyClass}">
 <div id="app"></div>
 <script>${js}</script>
 </body>
@@ -48,6 +49,6 @@ async function buildUi(entry, title, outFile) {
 	fs.writeFileSync(path.join(root, "dist", "ui", outFile), html, "utf8");
 }
 
-await buildUi("run-card.ts", "Pi Partner Run", "run-card.html");
-await buildUi("dashboard.ts", "Pi Partner Dashboard", "dashboard.html");
+await buildUi("run-card.ts", "Pi Partner Run", "run-card.html", "page-card");
+await buildUi("dashboard.ts", "Pi Partner", "dashboard.html", "page-dashboard");
 console.log("Built dist/mcp-server.mjs, dist/ui/run-card.html, dist/ui/dashboard.html");
