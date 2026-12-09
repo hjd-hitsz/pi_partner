@@ -1,0 +1,21 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "pi-partner",
+  "displayName": "Pi Partner",
+  "version": "0.1.0",
+  "description": "Delegate local coding execution to Pi Coding Agent using your local models with structural context sync and live MCP Apps monitoring.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Plan this feature and delegate implementation to Pi Partner",
+    "Open the Pi Partner dashboard to inspect sessions and models",
+    "Switch Pi Partner to a different local model from ~/.pi/agent"
+  ],
+  "author": {
+    "name": "hjd-hitsz",
+    "url": "https://github.com/hjd-hitsz"
+  },
+  "homepage": "https://github.com/hjd-hitsz/pi_partner",
+  "repository": "https://github.com/hjd-hitsz/pi_partner",
+  "license": "MIT",
+  "keywords": ["pi", "coding-agent", "local-models", "orchestrator", "executor"]
+}

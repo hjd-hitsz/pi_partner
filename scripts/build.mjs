@@ -1,0 +1,53 @@
+import fs from "node:fs";
+import path from "node:path";
+import * as esbuild from "esbuild";
+
+const root = path.resolve(import.meta.dirname, "..");
+
+fs.mkdirSync(path.join(root, "dist", "ui"), { recursive: true });
+
+await esbuild.build({
+	entryPoints: [path.join(root, "src", "server.ts")],
+	outfile: path.join(root, "dist", "mcp-server.mjs"),
+	bundle: true,
+	platform: "node",
+	target: "node22",
+	format: "esm",
+	packages: "external",
+	banner: { js: "#!/usr/bin/env node" },
+});
+
+fs.chmodSync(path.join(root, "dist", "mcp-server.mjs"), 0o755);
+
+const sharedCss = fs.readFileSync(path.join(root, "ui", "shared.css"), "utf8");
+
+async function buildUi(entry, title, outFile) {
+	const result = await esbuild.build({
+		entryPoints: [path.join(root, "ui", entry)],
+		bundle: true,
+		write: false,
+		platform: "browser",
+		target: "es2022",
+		format: "iife",
+		minify: true,
+	});
+	const js = result.outputFiles[0].text;
+	const html = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>${title}</title>
+<style>${sharedCss}</style>
+</head>
+<body>
+<div id="app"></div>
+<script>${js}</script>
+</body>
+</html>`;
+	fs.writeFileSync(path.join(root, "dist", "ui", outFile), html, "utf8");
+}
+
+await buildUi("run-card.ts", "Pi Partner Run", "run-card.html");
+await buildUi("dashboard.ts", "Pi Partner Dashboard", "dashboard.html");
+console.log("Built dist/mcp-server.mjs, dist/ui/run-card.html, dist/ui/dashboard.html");

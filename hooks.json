@@ -1,0 +1,31 @@
+{
+  "pi-partner-context-bridge": {
+    "enabled": true,
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "node ./scripts/hook-bridge.mjs",
+        "timeout": 5
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node ./scripts/hook-bridge.mjs",
+        "timeout": 5
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "call_mcp_tool|mcp_pi-partner_.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./scripts/hook-bridge.mjs",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

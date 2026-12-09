@@ -1,0 +1,18 @@
+{
+  "mcpServers": {
+    "pi": {
+      "command": "node",
+      "args": ["${PLUGIN_ROOT}/dist/mcp-server.mjs"],
+      "env": {
+        "PI_PARTNER_DATA_DIR": "${PLUGIN_DATA}"
+      },
+      "timeoutSeconds": 600,
+      "tools": {
+        "execute": { "eager": true },
+        "status": { "eager": true },
+        "steer": { "eager": true },
+        "abort": { "eager": true }
+      }
+    }
+  }
+}
