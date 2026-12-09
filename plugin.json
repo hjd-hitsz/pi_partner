@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "pi-partner",
   "displayName": "Pi Partner",
-  "version": "0.3.0",
+  "version": "0.2.1",
   "description": "Delegate local coding execution to Pi Coding Agent using your local models with structural context sync and live MCP Apps monitoring.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
