@@ -49,7 +49,7 @@ The plugin installs enabled immediately with zero configuration prompts.
 | `abort` | Yes | Gracefully abort the active Pi run. |
 | `monitor` | No | Open the **Pi Partner** dashboard in Side Panel (`aux_pane`) or Left Sidebar (`global`). |
 | `sessions` | No | `list` sessions, `inspect` translated context, `compact` history, or `reset` a conversation mapping. |
-| `models` | No | `list` available `~/.pi/agent/` models or `set` the active model & thinking level per conversation. |
+| `models` | No | `list` models (with optional `includeDisabled`), `set_default` global model/thinking level, `set` or `use_default` per-conversation override, or `set_enabled` to toggle which models are enabled. |
 | `update` | No | Dashboard helper (`visibility: ["app"]`): `check` GitHub Releases or `install` a SHA-256 verified release archive. |
 
 Slash commands: `/pi-delegate` and `/pi-monitor`.
@@ -67,6 +67,7 @@ Slash commands: `/pi-delegate` and `/pi-monitor`.
 | `models.json` | Read-only | Optional `${PLUGIN_DATA}/agent/models.json` override |
 | `auth.json` | Read-only (no lockfile) | Writes go only to `${PLUGIN_DATA}/agent/auth-overlay.json` |
 | `settings.json` | Seeded read-only on first run | `${PLUGIN_DATA}/agent/settings.json` |
+| `model-config.json` | Untouched | `${PLUGIN_DATA}/model-config.json` (global default, enabled models, per-conversation overrides) |
 | `sessions/` | Untouched | `${PLUGIN_DATA}/sessions/<conversationId>.jsonl` |
 
 ## Security Note

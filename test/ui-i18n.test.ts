@@ -99,6 +99,12 @@ describe("Built MCP Apps UI bundles", () => {
 		expect(dashboardHtml).toContain("实时执行");
 		expect(dashboardHtml).toContain("Context Sync");
 		expect(dashboardHtml).toContain("上下文同步");
+		expect(dashboardHtml).toContain("Global Default");
+		expect(dashboardHtml).toContain("全局默认配置");
+		expect(dashboardHtml).toContain("Models");
+		expect(dashboardHtml).toContain("模型管理");
+		expect(dashboardHtml).toContain("Following Default");
+		expect(dashboardHtml).toContain("跟随默认");
 		expect(dashboardHtml).toContain("中文");
 
 		expect(cardHtml.startsWith("<!doctype html>")).toBe(true);

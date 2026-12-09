@@ -1,5 +1,16 @@
 import { App, applyDocumentTheme, applyHostStyleVariables } from "@modelcontextprotocol/ext-apps";
-import type { BridgeContext, RunState, SessionSummary, ToolTraceItem, UpdateCheckResult, UpdateInstallResult } from "../src/types.js";
+import type {
+	BridgeContext,
+	DefaultModelSource,
+	ModelInfo,
+	ModelsSnapshot,
+	RunState,
+	SessionSummary,
+	ThinkingLevelValue,
+	ToolTraceItem,
+	UpdateCheckResult,
+	UpdateInstallResult,
+} from "../src/types.js";
 import {
 	applyDocumentLang,
 	formatCompactNumber,
@@ -18,14 +29,6 @@ import { icons, toolIcon } from "./icons.js";
 
 declare const __PI_PARTNER_VERSION__: string;
 
-interface ModelItem {
-	provider: string;
-	id: string;
-	name: string;
-	reasoning: boolean;
-	contextWindow?: number;
-}
-
 interface InspectInfo {
 	conversationId: string;
 	bridge?: BridgeContext;
@@ -42,20 +45,37 @@ interface InspectInfo {
 	pendingPreview: Array<{ role: string; summary: string }>;
 }
 
-type BusyAction = "refresh" | "applyModel" | "compact" | "reset" | "steer" | "abort" | null;
+type BusyAction =
+	| "refresh"
+	| "saveDefault"
+	| "applyModel"
+	| "useDefault"
+	| "toggleModels"
+	| "compact"
+	| "reset"
+	| "steer"
+	| "abort"
+	| null;
 
-const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh"] as const;
+const THINKING_LEVELS: readonly ThinkingLevelValue[] = ["off", "minimal", "low", "medium", "high", "xhigh"];
+const FOLLOW_DEFAULT_VALUE = "__default__";
 
 const root = document.getElementById("app")!;
 const app = new App({ name: "pi-partner-dashboard", version: __PI_PARTNER_VERSION__ });
 
 let lang: Lang = getInitialLang();
 let sessions: SessionSummary[] = [];
-let models: ModelItem[] = [];
+let allModels: ModelInfo[] = [];
+let defaultModel: string | undefined;
+let defaultSource: DefaultModelSource = "none";
+let defaultThinkingLevel: ThinkingLevelValue = "medium";
+let enabledCount = 0;
+let totalCount = 0;
+
 let selectedCid: string | undefined;
 let activeRun: RunState | undefined;
 let inspectData: InspectInfo | undefined;
-let tab: "live" | "context" = "live";
+let tab: "live" | "context" | "models" = "live";
 let polling = false;
 let initialLoaded = false;
 
@@ -67,9 +87,17 @@ let installingUpdate = false;
 let updateNoticeVisible = false;
 let installError: string | undefined;
 
-let draftModel = "";
-let draftThinking = "medium";
-let modelDirty = false;
+let draftDefaultModel = "";
+let draftDefaultThinking: ThinkingLevelValue = "medium";
+let defaultDirty = false;
+
+let draftSessionModel = FOLLOW_DEFAULT_VALUE;
+let draftSessionThinking = "medium";
+let sessionModelDirty = false;
+
+let modelSearch = "";
+let modelFilter: "all" | "enabled" | "disabled" = "all";
+
 let steerDraft = "";
 let deliveryDraft: "steer" | "followUp" = "steer";
 const openToolIds = new Set<string>();
@@ -135,19 +163,68 @@ async function copyText(value: string, key: string) {
 	}
 }
 
+function getEnabledModels(): ModelInfo[] {
+	return allModels.filter((m) => m.enabled);
+}
+
+function parseModelKey(key: string): { provider: string; model: string } | undefined {
+	const idx = key.indexOf("/");
+	if (idx <= 0 || idx >= key.length - 1) return undefined;
+	return { provider: key.slice(0, idx), model: key.slice(idx + 1) };
+}
+
+function hydrateModelsState(payload: Record<string, unknown>) {
+	if (Array.isArray(payload.models)) {
+		allModels = payload.models as ModelInfo[];
+		enabledCount =
+			typeof payload.enabledCount === "number"
+				? payload.enabledCount
+				: allModels.filter((m) => m.enabled !== false).length;
+		totalCount = typeof payload.totalCount === "number" ? payload.totalCount : allModels.length;
+	}
+	if ("defaultModel" in payload) {
+		defaultModel = typeof payload.defaultModel === "string" ? payload.defaultModel : undefined;
+	}
+	if (typeof payload.defaultSource === "string") {
+		defaultSource = payload.defaultSource as DefaultModelSource;
+	}
+	if (typeof payload.defaultThinkingLevel === "string") {
+		defaultThinkingLevel = payload.defaultThinkingLevel as ThinkingLevelValue;
+	}
+}
+
 function getEffectiveModelAndThinking() {
 	const currentSession = sessions.find((s) => s.conversationId === selectedCid);
-	const fallbackModel = models[0] ? `${models[0].provider}/${models[0].id}` : "";
+	const enabled = getEnabledModels();
+	const fallbackModel = defaultModel ?? enabled[0]?.key ?? "";
+	const isOverride = currentSession?.modelSource === "override" && Boolean(currentSession.overrideModel);
 	const effectiveModel = activeRun?.model ?? currentSession?.model ?? fallbackModel;
-	const effectiveThinking = activeRun?.thinkingLevel ?? currentSession?.thinkingLevel ?? "medium";
-	return { currentSession, effectiveModel, effectiveThinking };
+	const effectiveThinking = activeRun?.thinkingLevel ?? currentSession?.thinkingLevel ?? defaultThinkingLevel;
+	const committedSessionModel = isOverride ? currentSession!.overrideModel! : FOLLOW_DEFAULT_VALUE;
+	const committedSessionThinking = isOverride
+		? currentSession?.overrideThinkingLevel ?? currentSession?.thinkingLevel ?? defaultThinkingLevel
+		: defaultThinkingLevel;
+	return {
+		currentSession,
+		isOverride,
+		effectiveModel,
+		effectiveThinking,
+		committedSessionModel,
+		committedSessionThinking,
+	};
 }
 
 function syncDraftsFromEffective() {
-	if (modelDirty) return;
-	const { effectiveModel, effectiveThinking } = getEffectiveModelAndThinking();
-	draftModel = effectiveModel;
-	draftThinking = effectiveThinking;
+	const enabled = getEnabledModels();
+	if (!defaultDirty) {
+		draftDefaultModel = defaultModel ?? enabled[0]?.key ?? "";
+		draftDefaultThinking = defaultThinkingLevel;
+	}
+	if (!sessionModelDirty) {
+		const { committedSessionModel, committedSessionThinking } = getEffectiveModelAndThinking();
+		draftSessionModel = committedSessionModel;
+		draftSessionThinking = committedSessionThinking;
+	}
 }
 
 function splitModelLabel(modelKey: string): { provider?: string; name: string } {
@@ -186,9 +263,9 @@ function renderStatusPill(status: string | undefined): string {
 }
 
 function renderOverviewStrip(): string {
-	const { currentSession, effectiveModel, effectiveThinking } = getEffectiveModelAndThinking();
+	const { currentSession, isOverride, effectiveModel, effectiveThinking } = getEffectiveModelAndThinking();
 	const status = activeRun?.status ?? currentSession?.lastRunStatus;
-	const modelMeta = models.find((m) => `${m.provider}/${m.id}` === effectiveModel);
+	const modelMeta = allModels.find((m) => m.key === effectiveModel);
 	const modelParts = splitModelLabel(effectiveModel);
 	const cwd = currentSession?.cwd || inspectData?.bridge?.cwd;
 	const cursorStep = inspectData?.cursor.lastSyncedStepIndex ?? currentSession?.lastSyncedStepIndex ?? -1;
@@ -200,6 +277,7 @@ function renderOverviewStrip(): string {
 			: "—";
 
 	const modelSubParts: string[] = [];
+	modelSubParts.push(t(lang, isOverride ? "overview.sourceOverride" : "overview.sourceDefault"));
 	if (modelParts.provider) modelSubParts.push(modelParts.provider);
 	modelSubParts.push(`${t(lang, "overview.reasoning")}: ${formatThinkingLevel(effectiveThinking, lang)}`);
 	if (modelMeta?.contextWindow) modelSubParts.push(formatCompactNumber(modelMeta.contextWindow));
@@ -253,6 +331,7 @@ function renderMappedSessions(): string {
 					.map((s) => {
 						const isCurrent = s.conversationId === selectedCid;
 						const modelShort = splitModelLabel(s.model ?? "").name;
+						const isCustom = s.modelSource === "override";
 						const syncText =
 							s.lastSyncedStepIndex >= 0
 								? t(lang, "overview.stepN", { n: s.lastSyncedStepIndex })
@@ -266,7 +345,10 @@ function renderMappedSessions(): string {
 									</div>
 									<span class="session-cid mono truncate" title="${esc(s.conversationId)}">${esc(s.conversationId.slice(0, 12))} · ${esc(s.cwd)}</span>
 								</div>
-								<span class="session-col-model mono muted truncate" title="${esc(s.model ?? "")}">${esc(modelShort)}</span>
+								<span class="session-col-model" title="${esc(s.model ?? "")}">
+									<span class="mono muted truncate">${esc(modelShort)}</span>
+									<span class="source-badge ${isCustom ? "is-override" : "is-default"}">${esc(t(lang, isCustom ? "overview.sourceOverride" : "overview.sourceDefault"))}</span>
+								</span>
 								<span class="meta-chip num">${esc(syncText)}</span>
 								${renderStatusPill(s.lastRunStatus)}
 								<span class="session-col-updated muted num" style="font-size:11.5px">${esc(formatRelativeTime(s.updatedAt, lang))}</span>
@@ -579,6 +661,159 @@ function renderContextTab(): string {
 	`;
 }
 
+function getFilteredModels(): ModelInfo[] {
+	const q = modelSearch.trim().toLowerCase();
+	return allModels.filter((m) => {
+		if (modelFilter === "enabled" && !m.enabled) return false;
+		if (modelFilter === "disabled" && m.enabled) return false;
+		if (!q) return true;
+		return (
+			m.provider.toLowerCase().includes(q) ||
+			m.id.toLowerCase().includes(q) ||
+			m.name.toLowerCase().includes(q) ||
+			m.key.toLowerCase().includes(q)
+		);
+	});
+}
+
+function renderModelsTab(): string {
+	if (!initialLoaded && allModels.length === 0) {
+		return `
+			<section class="surface empty-state">
+				<div class="empty-emblem">${icons.refresh(true)}</div>
+				<h2 class="empty-title">${esc(t(lang, "empty.loadingTitle"))}</h2>
+				<p class="empty-desc">${esc(t(lang, "empty.loadingDesc"))}</p>
+			</section>
+		`;
+	}
+
+	if (allModels.length === 0) {
+		return `
+			<section class="surface empty-state">
+				<div class="empty-emblem">${icons.sliders()}</div>
+				<h2 class="empty-title">${esc(t(lang, "models.emptyConfiguredTitle"))}</h2>
+				<p class="empty-desc">${esc(t(lang, "models.emptyConfiguredDesc"))}</p>
+			</section>
+		`;
+	}
+
+	const filtered = getFilteredModels();
+	const disabledCount = Math.max(0, allModels.length - enabledCount);
+	const canEnableAny = filtered.some((m) => !m.enabled);
+	const canDisableAny = filtered.some((m) => m.enabled);
+	const busy = busyAction === "toggleModels" || busyAction === "saveDefault";
+
+	const byProvider = new Map<string, ModelInfo[]>();
+	for (const m of filtered) {
+		const list = byProvider.get(m.provider);
+		if (list) list.push(m);
+		else byProvider.set(m.provider, [m]);
+	}
+	const providers = [...byProvider.keys()].sort();
+
+	return `
+		${
+			enabledCount === 0
+				? `<div class="surface warning-banner" role="alert">
+					${icons.alertCircle()}
+					<span>${esc(t(lang, "controls.allDisabledWarning"))}</span>
+				</div>`
+				: ""
+		}
+
+		<section class="surface section-card">
+			<div class="section-header">
+				<div class="section-title">
+					${icons.sliders()}
+					<span>${esc(t(lang, "models.summaryTitle"))}</span>
+				</div>
+				<span class="meta-chip num">${esc(t(lang, "models.enabledCount", { enabled: enabledCount, total: totalCount }))}</span>
+			</div>
+			<div class="model-toolbar">
+				<div class="model-search-wrap">
+					${icons.search()}
+					<input id="model-search-input" class="model-search-input" type="search" value="${esc(modelSearch)}" placeholder="${esc(t(lang, "models.searchPlaceholder"))}" />
+				</div>
+				<div class="model-toolbar-right">
+					<div class="filter-pills" role="group">
+						<button type="button" id="filter-all-btn" class="filter-pill ${modelFilter === "all" ? "active" : ""}">${esc(t(lang, "models.filterAll", { count: allModels.length }))}</button>
+						<button type="button" id="filter-enabled-btn" class="filter-pill ${modelFilter === "enabled" ? "active" : ""}">${esc(t(lang, "models.filterEnabled", { count: enabledCount }))}</button>
+						<button type="button" id="filter-disabled-btn" class="filter-pill ${modelFilter === "disabled" ? "active" : ""}">${esc(t(lang, "models.filterDisabled", { count: disabledCount }))}</button>
+					</div>
+					<div class="btn-group">
+						<button type="button" id="bulk-enable-btn" class="btn btn-xs" ${!canEnableAny || busy ? "disabled" : ""}>${esc(t(lang, "models.enableAll"))}</button>
+						<button type="button" id="bulk-disable-btn" class="btn btn-xs" ${!canDisableAny || busy ? "disabled" : ""}>${esc(t(lang, "models.disableAll"))}</button>
+					</div>
+				</div>
+			</div>
+			<div class="model-summary-note">${esc(t(lang, "models.summaryDesc"))}</div>
+		</section>
+
+		${
+			filtered.length === 0
+				? `<section class="surface empty-state">
+					<p class="empty-desc">${esc(t(lang, "models.noMatches"))}</p>
+					<button type="button" id="clear-model-filter-btn" class="btn btn-sm">${esc(t(lang, "models.clearFilter"))}</button>
+				</section>`
+				: providers
+						.map((provider) => {
+							const list = byProvider.get(provider)!;
+							const provEnabled = list.filter((m) => m.enabled).length;
+							const provCanEnable = list.some((m) => !m.enabled);
+							const provCanDisable = list.some((m) => m.enabled);
+							return `
+								<section class="surface section-card provider-group">
+									<div class="provider-header">
+										<div class="provider-title">
+											<span class="mono">${esc(provider)}</span>
+											<span class="meta-chip num">${esc(t(lang, "models.providerCount", { enabled: provEnabled, total: list.length }))}</span>
+										</div>
+										<div class="btn-group">
+											<button type="button" class="btn btn-xs provider-enable-btn" data-provider="${esc(provider)}" ${!provCanEnable || busy ? "disabled" : ""}>${esc(t(lang, "models.enableAll"))}</button>
+											<button type="button" class="btn btn-xs provider-disable-btn" data-provider="${esc(provider)}" ${!provCanDisable || busy ? "disabled" : ""}>${esc(t(lang, "models.disableAll"))}</button>
+										</div>
+									</div>
+									<div class="model-list">
+										${list
+											.map(
+												(m) => `
+													<div class="model-row ${m.enabled ? "" : "is-disabled"}">
+														<div class="model-row-left">
+															<label class="toggle-switch" title="${esc(t(lang, "models.toggleAria", { model: m.key }))}">
+																<input type="checkbox" class="model-toggle-input" data-model-key="${esc(m.key)}" data-provider="${esc(m.provider)}" data-model-id="${esc(m.id)}" ${m.enabled ? "checked" : ""} ${busy ? "disabled" : ""} aria-label="${esc(t(lang, "models.toggleAria", { model: m.key }))}" />
+																<span class="toggle-track"><span class="toggle-thumb"></span></span>
+															</label>
+															<div class="model-info">
+																<div class="model-title-line">
+																	<span class="model-id mono truncate">${esc(m.id)}</span>
+																	${m.name && m.name !== m.id ? `<span class="model-name truncate">${esc(m.name)}</span>` : ""}
+																</div>
+																<div class="model-meta-line">
+																	${m.contextWindow ? `<span class="meta-chip num">${esc(formatCompactNumber(m.contextWindow))}</span>` : ""}
+																	${m.reasoning ? `<span class="meta-chip">${icons.sparkles()}<span>${esc(t(lang, "models.reasoningChip"))}</span></span>` : ""}
+																</div>
+															</div>
+														</div>
+														<div class="model-row-right">
+															${
+																m.isDefault
+																	? `<span class="default-badge">${icons.star(true)}<span>${esc(t(lang, "models.defaultBadge"))}</span></span>`
+																	: `<button type="button" class="btn btn-xs set-default-row-btn" data-set-default-provider="${esc(m.provider)}" data-set-default-model="${esc(m.id)}" ${busy ? "disabled" : ""}>${icons.star(false)}<span>${esc(t(lang, "models.setDefaultBtn"))}</span></button>`
+															}
+														</div>
+													</div>
+												`,
+											)
+											.join("")}
+									</div>
+								</section>
+							`;
+						})
+						.join("")
+		}
+	`;
+}
+
 function renderUpdateBanner(): string {
 	if (installResult?.upgraded || updateInfo?.pendingRestartVersion) {
 		const targetVer = installResult?.installedVersion ?? updateInfo?.pendingRestartVersion ?? "";
@@ -704,25 +939,69 @@ function render() {
 	applyDocumentLang(lang, "page.dashboardTitle");
 	syncDraftsFromEffective();
 
-	// Preserve focus/caret and output scroll across re-renders during live polling.
+	// Preserve focus/caret and scroll positions across re-renders during live polling or toggles.
 	const prevActiveId = document.activeElement?.id ?? "";
-	const prevInput = document.getElementById("dash-steer-input") as HTMLInputElement | null;
-	const selStart = prevActiveId === "dash-steer-input" ? prevInput?.selectionStart ?? null : null;
-	const selEnd = prevActiveId === "dash-steer-input" ? prevInput?.selectionEnd ?? null : null;
+	const prevSteerInput = document.getElementById("dash-steer-input") as HTMLInputElement | null;
+	const prevSearchInput = document.getElementById("model-search-input") as HTMLInputElement | null;
+	const activeInput = prevActiveId === "model-search-input" ? prevSearchInput : prevActiveId === "dash-steer-input" ? prevSteerInput : null;
+	const selStart = activeInput?.selectionStart ?? null;
+	const selEnd = activeInput?.selectionEnd ?? null;
 	const prevOutputScroll = document.getElementById("run-output-pre")?.scrollTop ?? null;
+	const prevScrollY = window.scrollY;
 
-	const { currentSession, effectiveModel, effectiveThinking } = getEffectiveModelAndThinking();
-	const isDirty = Boolean(models.length) && (draftModel !== effectiveModel || draftThinking !== effectiveThinking);
-	const modelOptions = [...models];
-	if (draftModel && !modelOptions.some((m) => `${m.provider}/${m.id}` === draftModel)) {
-		const parts = splitModelLabel(draftModel);
-		modelOptions.unshift({
+	const enabledModels = getEnabledModels();
+	const { currentSession, isOverride, committedSessionModel, committedSessionThinking } = getEffectiveModelAndThinking();
+
+	const isDefaultDirty =
+		Boolean(enabledModels.length) &&
+		(draftDefaultModel !== (defaultModel ?? "") || draftDefaultThinking !== defaultThinkingLevel);
+	const isSessionDirty =
+		Boolean(selectedCid && sessions.length) &&
+		(draftSessionModel !== committedSessionModel ||
+			(draftSessionModel !== FOLLOW_DEFAULT_VALUE && draftSessionThinking !== committedSessionThinking));
+
+	const defaultOptions = [...enabledModels];
+	if (enabledModels.length > 0 && draftDefaultModel && !defaultOptions.some((m) => m.key === draftDefaultModel)) {
+		const parts = splitModelLabel(draftDefaultModel);
+		defaultOptions.unshift({
 			provider: parts.provider ?? "custom",
 			id: parts.name,
+			key: draftDefaultModel,
 			name: parts.name,
 			reasoning: true,
+			enabled: true,
+			isDefault: false,
 		});
 	}
+
+	const sessionModelOptions = [...enabledModels];
+	if (
+		draftSessionModel &&
+		draftSessionModel !== FOLLOW_DEFAULT_VALUE &&
+		!sessionModelOptions.some((m) => m.key === draftSessionModel)
+	) {
+		const parts = splitModelLabel(draftSessionModel);
+		sessionModelOptions.unshift({
+			provider: parts.provider ?? "custom",
+			id: parts.name,
+			key: draftSessionModel,
+			name: parts.name,
+			reasoning: true,
+			enabled: true,
+			isDefault: false,
+		});
+	}
+
+	const followDefaultLabel = defaultModel
+		? t(lang, "controls.followDefaultOption", { model: defaultModel })
+		: t(lang, "controls.followDefaultNone");
+	const sessionThinkingValue =
+		draftSessionModel === FOLLOW_DEFAULT_VALUE ? defaultThinkingLevel : draftSessionThinking;
+	const canApplySession =
+		Boolean(selectedCid && sessions.length) &&
+		busyAction !== "applyModel" &&
+		busyAction !== "useDefault" &&
+		(draftSessionModel === FOLLOW_DEFAULT_VALUE || sessionModelOptions.length > 0);
 
 	const selectedLabel = currentSession
 		? `${currentSession.conversationId.slice(0, 8)} · ${workspaceName(currentSession.cwd)}`
@@ -769,6 +1048,89 @@ function render() {
 			${renderUpdateBanner()}
 
 			<section class="surface control-panel">
+				<div class="control-section-head">
+					<div class="control-section-title">
+						${icons.star(true)}
+						<span>${esc(t(lang, "controls.defaultSection"))}</span>
+						${defaultSource === "fallback" ? `<span class="meta-chip">${esc(t(lang, "controls.defaultFallbackHint"))}</span>` : ""}
+					</div>
+					<button type="button" id="manage-models-btn" class="btn btn-xs">
+						${icons.sliders()}
+						<span>${esc(t(lang, "controls.manageModels", { enabled: enabledCount, total: totalCount }))}</span>
+					</button>
+				</div>
+
+				${
+					allModels.length > 0 && enabledModels.length === 0
+						? `<div class="warning-banner" role="alert">
+							<div class="warning-banner-copy">
+								${icons.alertCircle()}
+								<span>${esc(t(lang, "controls.allDisabledWarning"))}</span>
+							</div>
+							<button type="button" id="open-models-tab-btn" class="btn btn-xs">${esc(t(lang, "controls.openModelsTab"))}</button>
+						</div>`
+						: ""
+				}
+
+				<div class="default-grid">
+					<div class="field">
+						<label class="field-label" for="default-model-select">${esc(t(lang, "controls.defaultModel"))}</label>
+						<div class="select-wrap">
+							<select id="default-model-select" ${!defaultOptions.length ? "disabled" : ""}>
+								${
+									defaultOptions.length
+										? defaultOptions
+												.map((m) => {
+													const ctxLabel = m.contextWindow ? ` (${formatCompactNumber(m.contextWindow)})` : "";
+													return `<option value="${esc(m.key)}" ${m.key === draftDefaultModel ? "selected" : ""}>${esc(m.key)}${esc(ctxLabel)}</option>`;
+												})
+												.join("")
+										: `<option value="">${esc(t(lang, allModels.length ? "controls.noEnabledModels" : "controls.noModels"))}</option>`
+								}
+							</select>
+							${icons.chevronDown()}
+						</div>
+					</div>
+
+					<div class="field">
+						<label class="field-label" for="default-thinking-select">${esc(t(lang, "controls.defaultThinking"))}</label>
+						<div class="select-wrap">
+							<select id="default-thinking-select" ${!defaultOptions.length ? "disabled" : ""}>
+								${THINKING_LEVELS.map(
+									(lvl) => `<option value="${lvl}" ${lvl === draftDefaultThinking ? "selected" : ""}>${esc(formatThinkingLevel(lvl, lang))}</option>`,
+								).join("")}
+							</select>
+							${icons.chevronDown()}
+						</div>
+					</div>
+
+					<div class="control-apply">
+						<button type="button" id="save-default-btn" class="btn btn-primary ${isDefaultDirty ? "is-dirty" : ""}" ${!defaultOptions.length || busyAction === "saveDefault" ? "disabled" : ""}>
+							${isDefaultDirty ? `<span class="dirty-dot"></span>` : icons.star(false)}
+							<span>${esc(t(lang, busyAction === "saveDefault" ? "controls.savingDefault" : isDefaultDirty ? "controls.saveDefaultDirty" : "controls.saveDefault"))}</span>
+						</button>
+					</div>
+				</div>
+
+				<div class="control-divider"></div>
+
+				<div class="control-section-head">
+					<div class="control-section-title">
+						${icons.layers()}
+						<span>${esc(t(lang, "controls.sessionSection"))}</span>
+						${
+							currentSession
+								? `<span class="source-badge ${isOverride ? "is-override" : "is-default"}">${esc(t(lang, isOverride ? "controls.customOverrideBadge" : "controls.followDefaultBadge"))}</span>`
+								: ""
+						}
+					</div>
+					${
+						isOverride
+							? `<button type="button" id="use-default-btn" class="btn btn-xs" ${busyAction === "useDefault" ? "disabled" : ""}>${icons.reset()}<span>${esc(t(lang, "controls.useDefault"))}</span></button>`
+							: ""
+					}
+				</div>
+
 				<div class="control-grid">
 					<div class="field">
 						<label class="field-label" for="session-select">${esc(t(lang, "controls.session"))}</label>
@@ -792,17 +1154,19 @@ function render() {
 					<div class="field">
 						<label class="field-label" for="model-select">${esc(t(lang, "controls.model"))}</label>
 						<div class="select-wrap">
-							<select id="model-select" ${!modelOptions.length ? "disabled" : ""}>
+							<select id="model-select" ${!selectedCid || !sessions.length ? "disabled" : ""}>
+								<option value="${FOLLOW_DEFAULT_VALUE}" ${draftSessionModel === FOLLOW_DEFAULT_VALUE ? "selected" : ""}>${esc(followDefaultLabel)}</option>
 								${
-									modelOptions.length
-										? modelOptions
+									sessionModelOptions.length
+										? `<optgroup label="${esc(t(lang, "controls.enabledGroupLabel"))}">
+											${sessionModelOptions
 												.map((m) => {
-													const k = `${m.provider}/${m.id}`;
 													const ctxLabel = m.contextWindow ? ` (${formatCompactNumber(m.contextWindow)})` : "";
-													return `<option value="${esc(k)}" ${k === draftModel ? "selected" : ""}>${esc(k)}${esc(ctxLabel)}</option>`;
+													return `<option value="${esc(m.key)}" ${m.key === draftSessionModel ? "selected" : ""}>${esc(m.key)}${esc(ctxLabel)}</option>`;
 												})
-												.join("")
-										: `<option value="">${esc(t(lang, "controls.noModels"))}</option>`
+												.join("")}
+										</optgroup>`
+										: ""
 								}
 							</select>
 							${icons.chevronDown()}
@@ -812,9 +1176,9 @@ function render() {
 					<div class="field">
 						<label class="field-label" for="thinking-select">${esc(t(lang, "controls.thinking"))}</label>
 						<div class="select-wrap">
-							<select id="thinking-select" ${!modelOptions.length ? "disabled" : ""}>
+							<select id="thinking-select" ${!selectedCid || !sessions.length || draftSessionModel === FOLLOW_DEFAULT_VALUE ? "disabled" : ""}>
 								${THINKING_LEVELS.map(
-									(lvl) => `<option value="${lvl}" ${lvl === draftThinking ? "selected" : ""}>${esc(formatThinkingLevel(lvl, lang))}</option>`,
+									(lvl) => `<option value="${lvl}" ${lvl === sessionThinkingValue ? "selected" : ""}>${esc(formatThinkingLevel(lvl, lang))}</option>`,
 								).join("")}
 							</select>
 							${icons.chevronDown()}
@@ -822,9 +1186,9 @@ function render() {
 					</div>
 
 					<div class="control-apply">
-						<button type="button" id="apply-model-btn" class="btn btn-primary ${isDirty ? "is-dirty" : ""}" ${!modelOptions.length || busyAction === "applyModel" ? "disabled" : ""}>
-							${isDirty ? `<span class="dirty-dot"></span>` : icons.check()}
-							<span>${esc(t(lang, busyAction === "applyModel" ? "controls.applying" : isDirty ? "controls.applyDirty" : "controls.apply"))}</span>
+						<button type="button" id="apply-model-btn" class="btn btn-primary ${isSessionDirty ? "is-dirty" : ""}" ${!canApplySession ? "disabled" : ""}>
+							${isSessionDirty ? `<span class="dirty-dot"></span>` : icons.check()}
+							<span>${esc(t(lang, busyAction === "applyModel" ? "controls.applying" : isSessionDirty ? "controls.applyDirty" : "controls.apply"))}</span>
 						</button>
 					</div>
 				</div>
@@ -861,9 +1225,14 @@ function render() {
 					<span>${esc(t(lang, "tabs.context"))}</span>
 					${pendingCount > 0 ? `<span class="tab-count num">${pendingCount}</span>` : ""}
 				</button>
+				<button type="button" role="tab" aria-selected="${tab === "models"}" id="tab-models" class="tab-btn ${tab === "models" ? "active" : ""}">
+					${icons.sliders()}
+					<span>${esc(t(lang, "tabs.models"))}</span>
+					${totalCount > 0 ? `<span class="tab-count num">${enabledCount}/${totalCount}</span>` : ""}
+				</button>
 			</nav>
 
-			${tab === "live" ? renderLiveTab() : renderContextTab()}
+			${tab === "live" ? renderLiveTab() : tab === "context" ? renderContextTab() : renderModelsTab()}
 		</div>
 
 		${
@@ -878,8 +1247,8 @@ function render() {
 
 	bindEvents();
 
-	if (prevActiveId === "dash-steer-input") {
-		const nextInput = document.getElementById("dash-steer-input") as HTMLInputElement | null;
+	if (prevActiveId === "dash-steer-input" || prevActiveId === "model-search-input") {
+		const nextInput = document.getElementById(prevActiveId) as HTMLInputElement | null;
 		if (nextInput) {
 			nextInput.focus();
 			if (selStart !== null && selEnd !== null) {
@@ -895,6 +1264,9 @@ function render() {
 		const nextPre = document.getElementById("run-output-pre");
 		if (nextPre) nextPre.scrollTop = prevOutputScroll;
 	}
+	if (tab === "models" && prevScrollY > 0) {
+		window.scrollTo(0, prevScrollY);
+	}
 }
 
 function setLanguage(next: Lang) {
@@ -902,6 +1274,93 @@ function setLanguage(next: Lang) {
 	lang = next;
 	saveLang(lang);
 	render();
+}
+
+async function saveDefaultModelAction(provider: string, model: string, thinkingLevel: ThinkingLevelValue) {
+	busyAction = "saveDefault";
+	render();
+	try {
+		const res = await app.callServerTool({
+			name: "models",
+			arguments: { action: "set_default", provider, model, thinkingLevel },
+		});
+		const errMsg = extractToolError(res);
+		if (errMsg) throw new Error(errMsg);
+		const sc = (res.structuredContent ?? {}) as {
+			defaultModel?: string;
+			defaultThinkingLevel?: string;
+			autoEnabled?: boolean;
+		};
+		defaultDirty = false;
+		await refreshAll();
+		const targetModel = sc.defaultModel ?? `${provider}/${model}`;
+		if (sc.autoEnabled) {
+			showToast("ok", t(lang, "toast.defaultSavedAutoEnabled", { model: targetModel }));
+		} else {
+			showToast(
+				"ok",
+				t(lang, "toast.defaultSaved", {
+					model: targetModel,
+					thinking: formatThinkingLevel(sc.defaultThinkingLevel ?? thinkingLevel, lang),
+				}),
+			);
+		}
+	} catch (err) {
+		showToast("err", t(lang, "toast.error", { message: err instanceof Error ? err.message : String(err) }));
+	} finally {
+		busyAction = null;
+		render();
+	}
+}
+
+async function useSessionDefaultAction() {
+	if (!selectedCid) return;
+	busyAction = "useDefault";
+	render();
+	try {
+		const res = await app.callServerTool({
+			name: "models",
+			arguments: { action: "use_default", conversationId: selectedCid },
+		});
+		const errMsg = extractToolError(res);
+		if (errMsg) throw new Error(errMsg);
+		const sc = (res.structuredContent ?? {}) as { model?: string };
+		sessionModelDirty = false;
+		await refreshAll();
+		showToast("ok", t(lang, "toast.sessionUseDefault", { model: sc.model ?? defaultModel ?? "—" }));
+	} catch (err) {
+		showToast("err", t(lang, "toast.error", { message: err instanceof Error ? err.message : String(err) }));
+	} finally {
+		busyAction = null;
+		render();
+	}
+}
+
+async function updateEnabledModelsAction(
+	args: Record<string, unknown>,
+	toastBuilder: (res: Record<string, unknown>) => string,
+) {
+	busyAction = "toggleModels";
+	render();
+	try {
+		const res = await app.callServerTool({
+			name: "models",
+			arguments: { action: "set_enabled", ...args },
+		});
+		const errMsg = extractToolError(res);
+		if (errMsg) throw new Error(errMsg);
+		const sc = (res.structuredContent ?? {}) as Record<string, unknown>;
+		hydrateModelsState(sc);
+		defaultDirty = false;
+		sessionModelDirty = false;
+		await refreshAll();
+		showToast("ok", toastBuilder(sc));
+	} catch (err) {
+		showToast("err", t(lang, "toast.error", { message: err instanceof Error ? err.message : String(err) }));
+	} finally {
+		busyAction = null;
+		render();
+	}
 }
 
 function bindEvents() {
@@ -932,25 +1391,66 @@ function bindEvents() {
 		};
 	}
 
+	const openModelsTab = () => {
+		tab = "models";
+		render();
+	};
+	const manageModelsBtn = document.getElementById("manage-models-btn");
+	if (manageModelsBtn) manageModelsBtn.onclick = openModelsTab;
+	const openModelsTabBtn = document.getElementById("open-models-tab-btn");
+	if (openModelsTabBtn) openModelsTabBtn.onclick = openModelsTab;
+
+	document.getElementById("default-model-select")!.onchange = (e) => {
+		draftDefaultModel = (e.target as HTMLSelectElement).value;
+		defaultDirty = draftDefaultModel !== (defaultModel ?? "") || draftDefaultThinking !== defaultThinkingLevel;
+		render();
+	};
+
+	document.getElementById("default-thinking-select")!.onchange = (e) => {
+		draftDefaultThinking = (e.target as HTMLSelectElement).value as ThinkingLevelValue;
+		defaultDirty = draftDefaultModel !== (defaultModel ?? "") || draftDefaultThinking !== defaultThinkingLevel;
+		render();
+	};
+
+	document.getElementById("save-default-btn")!.onclick = async () => {
+		const modelVal = (document.getElementById("default-model-select") as HTMLSelectElement).value;
+		const thinking = (document.getElementById("default-thinking-select") as HTMLSelectElement).value as ThinkingLevelValue;
+		const parsed = parseModelKey(modelVal);
+		if (!parsed) return;
+		await saveDefaultModelAction(parsed.provider, parsed.model, thinking);
+	};
+
+	const useDefaultBtn = document.getElementById("use-default-btn");
+	if (useDefaultBtn) {
+		useDefaultBtn.onclick = () => void useSessionDefaultAction();
+	}
+
 	document.getElementById("session-select")!.onchange = async (e) => {
 		selectedCid = (e.target as HTMLSelectElement).value || undefined;
-		modelDirty = false;
+		sessionModelDirty = false;
 		confirmReset = false;
 		inspectData = undefined;
 		await refreshCurrent();
 	};
 
 	document.getElementById("model-select")!.onchange = (e) => {
-		draftModel = (e.target as HTMLSelectElement).value;
-		const { effectiveModel, effectiveThinking } = getEffectiveModelAndThinking();
-		modelDirty = draftModel !== effectiveModel || draftThinking !== effectiveThinking;
+		draftSessionModel = (e.target as HTMLSelectElement).value;
+		if (draftSessionModel === FOLLOW_DEFAULT_VALUE) {
+			draftSessionThinking = defaultThinkingLevel;
+		}
+		const { committedSessionModel, committedSessionThinking } = getEffectiveModelAndThinking();
+		sessionModelDirty =
+			draftSessionModel !== committedSessionModel ||
+			(draftSessionModel !== FOLLOW_DEFAULT_VALUE && draftSessionThinking !== committedSessionThinking);
 		render();
 	};
 
 	document.getElementById("thinking-select")!.onchange = (e) => {
-		draftThinking = (e.target as HTMLSelectElement).value;
-		const { effectiveModel, effectiveThinking } = getEffectiveModelAndThinking();
-		modelDirty = draftModel !== effectiveModel || draftThinking !== effectiveThinking;
+		draftSessionThinking = (e.target as HTMLSelectElement).value;
+		const { committedSessionModel, committedSessionThinking } = getEffectiveModelAndThinking();
+		sessionModelDirty =
+			draftSessionModel !== committedSessionModel ||
+			(draftSessionModel !== FOLLOW_DEFAULT_VALUE && draftSessionThinking !== committedSessionThinking);
 		render();
 	};
 
@@ -984,23 +1484,34 @@ function bindEvents() {
 		render();
 	};
 
+	document.getElementById("tab-models")!.onclick = openModelsTab;
+
 	document.getElementById("apply-model-btn")!.onclick = async () => {
+		if (!selectedCid) return;
 		const modelVal = (document.getElementById("model-select") as HTMLSelectElement).value;
+		if (modelVal === FOLLOW_DEFAULT_VALUE) {
+			await useSessionDefaultAction();
+			return;
+		}
 		const thinking = (document.getElementById("thinking-select") as HTMLSelectElement).value;
-		const idx = modelVal.indexOf("/");
-		if (idx <= 0) return;
-		const provider = modelVal.slice(0, idx);
-		const model = modelVal.slice(idx + 1);
+		const parsed = parseModelKey(modelVal);
+		if (!parsed) return;
 		busyAction = "applyModel";
 		render();
 		try {
 			const res = await app.callServerTool({
 				name: "models",
-				arguments: { action: "set", conversationId: selectedCid, provider, model, thinkingLevel: thinking },
+				arguments: {
+					action: "set",
+					conversationId: selectedCid,
+					provider: parsed.provider,
+					model: parsed.model,
+					thinkingLevel: thinking,
+				},
 			});
 			const errMsg = extractToolError(res);
 			if (errMsg) throw new Error(errMsg);
-			modelDirty = false;
+			sessionModelDirty = false;
 			await refreshAll();
 			showToast("ok", t(lang, "toast.modelApplied", { model: modelVal }));
 		} catch (err) {
@@ -1010,6 +1521,121 @@ function bindEvents() {
 			render();
 		}
 	};
+
+	const modelSearchInput = document.getElementById("model-search-input") as HTMLInputElement | null;
+	if (modelSearchInput) {
+		modelSearchInput.oninput = () => {
+			modelSearch = modelSearchInput.value;
+			render();
+		};
+	}
+
+	const filterAllBtn = document.getElementById("filter-all-btn");
+	if (filterAllBtn) filterAllBtn.onclick = () => { modelFilter = "all"; render(); };
+	const filterEnabledBtn = document.getElementById("filter-enabled-btn");
+	if (filterEnabledBtn) filterEnabledBtn.onclick = () => { modelFilter = "enabled"; render(); };
+	const filterDisabledBtn = document.getElementById("filter-disabled-btn");
+	if (filterDisabledBtn) filterDisabledBtn.onclick = () => { modelFilter = "disabled"; render(); };
+	const clearModelFilterBtn = document.getElementById("clear-model-filter-btn");
+	if (clearModelFilterBtn) {
+		clearModelFilterBtn.onclick = () => {
+			modelSearch = "";
+			modelFilter = "all";
+			render();
+		};
+	}
+
+	const bulkEnableBtn = document.getElementById("bulk-enable-btn");
+	if (bulkEnableBtn) {
+		bulkEnableBtn.onclick = () => {
+			const keys = getFilteredModels().filter((m) => !m.enabled).map((m) => m.key);
+			if (!keys.length) return;
+			void updateEnabledModelsAction({ enable: keys }, (sc) =>
+				t(lang, "toast.modelsBulkUpdated", {
+					enabled: Number(sc.enabledCount ?? enabledCount),
+					total: Number(sc.totalCount ?? totalCount),
+				}),
+			);
+		};
+	}
+
+	const bulkDisableBtn = document.getElementById("bulk-disable-btn");
+	if (bulkDisableBtn) {
+		bulkDisableBtn.onclick = () => {
+			const keys = getFilteredModels().filter((m) => m.enabled).map((m) => m.key);
+			if (!keys.length) return;
+			void updateEnabledModelsAction({ disable: keys }, (sc) => {
+				if (typeof sc.defaultChangedTo === "string" && sc.defaultChangedTo) {
+					return t(lang, "toast.defaultPromoted", { model: sc.defaultChangedTo });
+				}
+				return t(lang, "toast.modelsBulkUpdated", {
+					enabled: Number(sc.enabledCount ?? enabledCount),
+					total: Number(sc.totalCount ?? totalCount),
+				});
+			});
+		};
+	}
+
+	document.querySelectorAll<HTMLButtonElement>(".provider-enable-btn").forEach((btn) => {
+		btn.onclick = () => {
+			const provider = btn.dataset.provider;
+			if (!provider) return;
+			const keys = getFilteredModels().filter((m) => m.provider === provider && !m.enabled).map((m) => m.key);
+			if (!keys.length) return;
+			void updateEnabledModelsAction({ enable: keys }, (sc) =>
+				t(lang, "toast.modelsBulkUpdated", {
+					enabled: Number(sc.enabledCount ?? enabledCount),
+					total: Number(sc.totalCount ?? totalCount),
+				}),
+			);
+		};
+	});
+
+	document.querySelectorAll<HTMLButtonElement>(".provider-disable-btn").forEach((btn) => {
+		btn.onclick = () => {
+			const provider = btn.dataset.provider;
+			if (!provider) return;
+			const keys = getFilteredModels().filter((m) => m.provider === provider && m.enabled).map((m) => m.key);
+			if (!keys.length) return;
+			void updateEnabledModelsAction({ disable: keys }, (sc) => {
+				if (typeof sc.defaultChangedTo === "string" && sc.defaultChangedTo) {
+					return t(lang, "toast.defaultPromoted", { model: sc.defaultChangedTo });
+				}
+				return t(lang, "toast.modelsBulkUpdated", {
+					enabled: Number(sc.enabledCount ?? enabledCount),
+					total: Number(sc.totalCount ?? totalCount),
+				});
+			});
+		};
+	});
+
+	document.querySelectorAll<HTMLInputElement>(".model-toggle-input").forEach((input) => {
+		input.onchange = () => {
+			const provider = input.dataset.provider;
+			const modelId = input.dataset.modelId;
+			const key = input.dataset.modelKey ?? `${provider}/${modelId}`;
+			if (!provider || !modelId) return;
+			const nextEnabled = input.checked;
+			void updateEnabledModelsAction(
+				{ provider, model: modelId, enabled: nextEnabled },
+				(sc) => {
+					if (!nextEnabled && typeof sc.defaultChangedTo === "string" && sc.defaultChangedTo) {
+						return t(lang, "toast.defaultPromoted", { model: sc.defaultChangedTo });
+					}
+					return t(lang, nextEnabled ? "toast.modelEnabled" : "toast.modelDisabled", { model: key });
+				},
+			);
+		};
+	});
+
+	document.querySelectorAll<HTMLButtonElement>(".set-default-row-btn").forEach((btn) => {
+		btn.onclick = () => {
+			const provider = btn.dataset.setDefaultProvider;
+			const modelId = btn.dataset.setDefaultModel;
+			if (!provider || !modelId) return;
+			void saveDefaultModelAction(provider, modelId, defaultThinkingLevel);
+		};
+	});
 
 	document.getElementById("compact-btn")!.onclick = async () => {
 		if (!selectedCid) return;
@@ -1057,7 +1683,7 @@ function bindEvents() {
 				activeRun = undefined;
 				inspectData = undefined;
 				confirmReset = false;
-				modelDirty = false;
+				sessionModelDirty = false;
 				await refreshAll();
 				showToast("ok", t(lang, "toast.reset"));
 			} catch (err) {
@@ -1089,7 +1715,7 @@ function bindEvents() {
 			const cid = btn.dataset.sessionId;
 			if (!cid || cid === selectedCid) return;
 			selectedCid = cid;
-			modelDirty = false;
+			sessionModelDirty = false;
 			confirmReset = false;
 			inspectData = undefined;
 			await refreshCurrent();
@@ -1296,7 +1922,7 @@ async function refreshCurrent() {
 async function refreshAll() {
 	const [sessRes, modRes] = await Promise.all([
 		app.callServerTool({ name: "sessions", arguments: { action: "list" } }),
-		app.callServerTool({ name: "models", arguments: { action: "list" } }),
+		app.callServerTool({ name: "models", arguments: { action: "list", includeDisabled: true } }),
 	]);
 	if (sessRes.structuredContent && "sessions" in sessRes.structuredContent) {
 		sessions = sessRes.structuredContent.sessions as SessionSummary[];
@@ -1305,7 +1931,7 @@ async function refreshAll() {
 		}
 	}
 	if (modRes.structuredContent && "models" in modRes.structuredContent) {
-		models = modRes.structuredContent.models as ModelItem[];
+		hydrateModelsState(modRes.structuredContent as Record<string, unknown>);
 	}
 	initialLoaded = true;
 	await refreshCurrent();
@@ -1314,15 +1940,19 @@ async function refreshAll() {
 app.onhostcontextchanged = applyHostTheme;
 app.ontoolresult = (result) => {
 	if (result.structuredContent) {
-		if (typeof result.structuredContent.version === "string") {
-			runningVersion = result.structuredContent.version;
+		const sc = result.structuredContent as Record<string, unknown>;
+		if (typeof sc.version === "string") {
+			runningVersion = sc.version;
 		}
-		if ("sessions" in result.structuredContent) {
-			sessions = result.structuredContent.sessions as SessionSummary[];
+		if ("sessions" in sc) {
+			sessions = sc.sessions as SessionSummary[];
 			if (!selectedCid && sessions[0]) selectedCid = sessions[0].conversationId;
 		}
-		if ("active" in result.structuredContent && result.structuredContent.active) {
-			activeRun = result.structuredContent.active as RunState;
+		if ("models" in sc) {
+			hydrateModelsState(sc);
+		}
+		if ("active" in sc && sc.active) {
+			activeRun = sc.active as RunState;
 			selectedCid = activeRun.conversationId;
 		}
 		initialLoaded = true;

@@ -47,11 +47,42 @@ export interface RunState {
 	logPath: string;
 }
 
+export type ThinkingLevelValue = "off" | "minimal" | "low" | "medium" | "high" | "xhigh";
+
+export type ModelSource = "default" | "override";
+
+export type DefaultModelSource = "configured" | "fallback" | "none";
+
+export interface ModelInfo {
+	provider: string;
+	id: string;
+	key: string;
+	name: string;
+	reasoning: boolean;
+	contextWindow?: number;
+	enabled: boolean;
+	isDefault: boolean;
+}
+
+export interface ModelsSnapshot {
+	models: ModelInfo[];
+	defaultModel?: string;
+	configuredDefaultModel?: string;
+	defaultSource: DefaultModelSource;
+	defaultThinkingLevel: ThinkingLevelValue;
+	enabledCount: number;
+	totalCount: number;
+	disabledModels: string[];
+}
+
 export interface SessionSummary {
 	conversationId: string;
 	cwd: string;
 	sessionFile: string;
 	model?: string;
+	modelSource?: ModelSource;
+	overrideModel?: string;
+	overrideThinkingLevel?: string;
 	thinkingLevel?: string;
 	lastSyncedStepIndex: number;
 	lastRunStatus?: RunState["status"];

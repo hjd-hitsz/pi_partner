@@ -9,6 +9,7 @@ import { ReadOnlyHostCredentialStore } from "../src/runtime.js";
 import { SessionHub } from "../src/session-hub.js";
 
 interface RecordedRequest {
+	model?: string;
 	messages: Array<{ role: string; content?: unknown; tool_calls?: Array<{ function: { name: string } }> }>;
 }
 
@@ -39,6 +40,7 @@ function startMockOpenAIServer() {
 		req.on("end", () => {
 			const parsed = JSON.parse(body) as RecordedRequest;
 			requests.push(parsed);
+			const reqModel = parsed.model || "mock-coder";
 			const lastRole = parsed.messages.at(-1)?.role;
 
 			res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
@@ -48,7 +50,7 @@ function startMockOpenAIServer() {
 				sendChunk({
 					id: "chatcmpl-1",
 					object: "chat.completion.chunk",
-					model: "mock-coder",
+					model: reqModel,
 					choices: [
 						{
 							index: 0,
@@ -64,7 +66,7 @@ function startMockOpenAIServer() {
 				sendChunk({
 					id: "chatcmpl-1",
 					object: "chat.completion.chunk",
-					model: "mock-coder",
+					model: reqModel,
 					choices: [
 						{
 							index: 0,
@@ -83,7 +85,7 @@ function startMockOpenAIServer() {
 				sendChunk({
 					id: "chatcmpl-1",
 					object: "chat.completion.chunk",
-					model: "mock-coder",
+					model: reqModel,
 					choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
 					usage: { prompt_tokens: 20, completion_tokens: 8, total_tokens: 28 },
 				});
@@ -91,13 +93,13 @@ function startMockOpenAIServer() {
 				sendChunk({
 					id: "chatcmpl-2",
 					object: "chat.completion.chunk",
-					model: "mock-coder",
+					model: reqModel,
 					choices: [{ index: 0, delta: { role: "assistant", content: "Done writing created-by-pi.txt." }, finish_reason: null }],
 				});
 				sendChunk({
 					id: "chatcmpl-2",
 					object: "chat.completion.chunk",
-					model: "mock-coder",
+					model: reqModel,
 					choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
 					usage: { prompt_tokens: 30, completion_tokens: 6, total_tokens: 36 },
 				});
@@ -150,6 +152,7 @@ describe("Pi Partner real Pi SDK & MCP stdio integration", () => {
 	let bridgeDir: string;
 	let dataDir: string;
 	let transcriptPath: string;
+	let originalHostSettings: string;
 	const savedEnv = { ...process.env };
 
 	beforeAll(async () => {
@@ -164,11 +167,16 @@ describe("Pi Partner real Pi SDK & MCP stdio integration", () => {
 		fs.mkdirSync(path.join(bridgeDir, "conversations"), { recursive: true });
 		fs.mkdirSync(dataDir, { recursive: true });
 
-		fs.writeFileSync(path.join(hostPiDir, "auth.json"), JSON.stringify({ "mock-local": { type: "api_key", key: "k" } }));
 		fs.writeFileSync(
-			path.join(hostPiDir, "settings.json"),
-			JSON.stringify({ defaultProvider: "mock-local", defaultModel: "mock-coder", defaultThinkingLevel: "off" }),
+			path.join(hostPiDir, "auth.json"),
+			JSON.stringify({ "mock-local": { type: "api_key", key: "k" }, "mock-alt": { type: "api_key", key: "k2" } }),
 		);
+		originalHostSettings = JSON.stringify({
+			defaultProvider: "mock-local",
+			defaultModel: "mock-coder",
+			defaultThinkingLevel: "off",
+		});
+		fs.writeFileSync(path.join(hostPiDir, "settings.json"), originalHostSettings);
 		fs.writeFileSync(
 			path.join(hostPiDir, "models.json"),
 			JSON.stringify({
@@ -185,6 +193,32 @@ describe("Pi Partner real Pi SDK & MCP stdio integration", () => {
 								reasoning: false,
 								input: ["text"],
 								contextWindow: 32768,
+								maxTokens: 2048,
+								cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+							},
+							{
+								id: "mock-coder-pro",
+								name: "Mock Coder Pro",
+								reasoning: true,
+								input: ["text"],
+								contextWindow: 65536,
+								maxTokens: 4096,
+								cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+							},
+						],
+					},
+					"mock-alt": {
+						baseUrl: mockServer.url,
+						api: "openai-completions",
+						apiKey: "k2",
+						authHeader: true,
+						models: [
+							{
+								id: "alt-model",
+								name: "Alt Model",
+								reasoning: false,
+								input: ["text"],
+								contextWindow: 16384,
 								maxTokens: 2048,
 								cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 							},
@@ -342,4 +376,199 @@ describe("Pi Partner real Pi SDK & MCP stdio integration", () => {
 			await client.close();
 		}
 	});
+
+	it("manages global default model, per-conversation overrides, and enabled/disabled model filtering", async () => {
+		const hubDataDir = path.join(tempRoot, "data-hub-models");
+		fs.mkdirSync(hubDataDir, { recursive: true });
+		const prevDataDir = process.env.PI_PARTNER_DATA_DIR;
+		process.env.PI_PARTNER_DATA_DIR = hubDataDir;
+
+		const hub = new SessionHub();
+		try {
+			const reqStart = mockServer.requests.length;
+			const runInitial = await hub.execute({ conversationId: "conv-follow", task: "Run with seeded default" });
+			expect(runInitial.model).toBe("mock-local/mock-coder");
+			expect(mockServer.requests.slice(reqStart).some((r) => r.model === "mock-coder")).toBe(true);
+
+			// Pin conv-pinned to mock-alt/alt-model
+			const pinnedSet = await hub.setModel("conv-pinned", "mock-alt", "alt-model", "off");
+			expect(pinnedSet).toMatchObject({
+				conversationId: "conv-pinned",
+				model: "mock-alt/alt-model",
+				modelSource: "override",
+			});
+
+			const reqPinnedStart = mockServer.requests.length;
+			const runPinned1 = await hub.execute({ conversationId: "conv-pinned", task: "Run with pinned model" });
+			expect(runPinned1.model).toBe("mock-alt/alt-model");
+			expect(mockServer.requests.slice(reqPinnedStart).some((r) => r.model === "alt-model")).toBe(true);
+
+			// Change global default to mock-local/mock-coder-pro (high thinking)
+			const defRes = await hub.setDefaultModel({
+				provider: "mock-local",
+				model: "mock-coder-pro",
+				thinkingLevel: "high",
+			});
+			expect(defRes).toMatchObject({
+				defaultModel: "mock-local/mock-coder-pro",
+				defaultThinkingLevel: "high",
+				defaultSource: "configured",
+			});
+
+			// Previously-run follower conversation switches immediately on next execute
+			const reqFollow2 = mockServer.requests.length;
+			const runFollow2 = await hub.execute({ conversationId: "conv-follow", task: "Follow new global default" });
+			expect(runFollow2.model).toBe("mock-local/mock-coder-pro");
+			expect(runFollow2.thinkingLevel).toBe("high");
+			expect(mockServer.requests.slice(reqFollow2).some((r) => r.model === "mock-coder-pro")).toBe(true);
+
+			// Brand-new conversation also uses the new global default
+			const runBrandNew = await hub.execute({ conversationId: "conv-new", task: "Brand new default check" });
+			expect(runBrandNew.model).toBe("mock-local/mock-coder-pro");
+
+			// Pinned conversation stays on mock-alt/alt-model
+			const runPinned2 = await hub.execute({ conversationId: "conv-pinned", task: "Still pinned" });
+			expect(runPinned2.model).toBe("mock-alt/alt-model");
+
+			// Clear override so conv-pinned follows global default again
+			const cleared = await hub.clearSessionModel("conv-pinned");
+			expect(cleared).toMatchObject({
+				conversationId: "conv-pinned",
+				model: "mock-local/mock-coder-pro",
+				modelSource: "default",
+				cleared: true,
+			});
+			const runPinned3 = await hub.execute({ conversationId: "conv-pinned", task: "Now follows default" });
+			expect(runPinned3.model).toBe("mock-local/mock-coder-pro");
+
+			const sessions = await hub.listSessions();
+			const followSummary = sessions.find((s) => s.conversationId === "conv-follow");
+			expect(followSummary?.modelSource).toBe("default");
+			expect(followSummary?.model).toBe("mock-local/mock-coder-pro");
+		} finally {
+			hub.disposeAll();
+			process.env.PI_PARTNER_DATA_DIR = prevDataDir;
+		}
+
+		// Verify full MCP stdio models workflows in a clean isolated dataDir
+		const mcpDataDir = path.join(tempRoot, "data-mcp-models");
+		fs.mkdirSync(mcpDataDir, { recursive: true });
+		const distServer = path.resolve(import.meta.dirname, "..", "dist", "mcp-server.mjs");
+		const transport = new StdioClientTransport({
+			command: "node",
+			args: [distServer],
+			env: {
+				...process.env,
+				PI_PARTNER_HOST_PI_DIR: hostPiDir,
+				PI_PARTNER_BRIDGE_DIR: bridgeDir,
+				PI_PARTNER_DATA_DIR: mcpDataDir,
+				PI_PARTNER_UPDATE_API_BASE: mockServer.origin,
+			},
+		});
+		const client = new Client({ name: "models-test-client", version: "0.1.0" });
+		await client.connect(transport);
+
+		try {
+			const list1 = await client.callTool({ name: "models", arguments: { action: "list" } });
+			expect(list1.structuredContent).toMatchObject({
+				defaultModel: "mock-local/mock-coder",
+				enabledCount: 3,
+				totalCount: 3,
+			});
+
+			// Disable mock-alt/alt-model
+			const disableAlt = await client.callTool({
+				name: "models",
+				arguments: { action: "set_enabled", provider: "mock-alt", model: "alt-model", enabled: false },
+			});
+			expect(disableAlt.structuredContent).toMatchObject({ enabledCount: 2, totalCount: 3 });
+
+			const listFiltered = await client.callTool({ name: "models", arguments: { action: "list" } });
+			const filteredModels = (listFiltered.structuredContent as { models: Array<{ key: string }> }).models;
+			expect(filteredModels.map((m) => m.key)).not.toContain("mock-alt/alt-model");
+
+			const listAll = await client.callTool({ name: "models", arguments: { action: "list", includeDisabled: true } });
+			const allModels = (listAll.structuredContent as { models: Array<{ key: string; enabled: boolean }> }).models;
+			expect(allModels.find((m) => m.key === "mock-alt/alt-model")?.enabled).toBe(false);
+
+			// Executing or setting a disabled model fails cleanly
+			const execDisabled = await client.callTool({
+				name: "execute",
+				arguments: { conversationId: "conv-mcp-m", task: "Try disabled", model: "mock-alt/alt-model" },
+			});
+			expect(execDisabled.isError).toBe(true);
+
+			const setDisabled = await client.callTool({
+				name: "models",
+				arguments: { action: "set", conversationId: "conv-mcp-m", provider: "mock-alt", model: "alt-model" },
+			});
+			expect(setDisabled.isError).toBe(true);
+
+			// Setting disabled model as default auto-enables it
+			const setDefDisabled = await client.callTool({
+				name: "models",
+				arguments: { action: "set_default", provider: "mock-alt", model: "alt-model", thinkingLevel: "off" },
+			});
+			expect(setDefDisabled.structuredContent).toMatchObject({
+				defaultModel: "mock-alt/alt-model",
+				autoEnabled: true,
+			});
+
+			// Disabling the current default auto-promotes another enabled model
+			const disableDefault = await client.callTool({
+				name: "models",
+				arguments: { action: "set_enabled", provider: "mock-alt", model: "alt-model", enabled: false },
+			});
+			expect(disableDefault.structuredContent).toMatchObject({
+				enabledCount: 2,
+				defaultChangedTo: "mock-local/mock-coder",
+			});
+
+			// Disabling all models prevents execute cleanly
+			const disableAll = await client.callTool({
+				name: "models",
+				arguments: { action: "set_enabled", enabledModels: [] },
+			});
+			expect(disableAll.structuredContent).toMatchObject({
+				enabledCount: 0,
+				defaultChangedTo: null,
+			});
+
+			const execNone = await client.callTool({
+				name: "execute",
+				arguments: { conversationId: "conv-mcp-m", task: "No models enabled" },
+			});
+			expect(execNone.isError).toBe(true);
+
+			// Re-enable mock-local/mock-coder-pro and run
+			const reenablePro = await client.callTool({
+				name: "models",
+				arguments: { action: "set_enabled", enable: ["mock-local/mock-coder-pro"] },
+			});
+			expect(reenablePro.structuredContent).toMatchObject({
+				enabledCount: 1,
+				defaultModel: "mock-local/mock-coder-pro",
+			});
+
+			const execOk = await client.callTool({
+				name: "execute",
+				arguments: { conversationId: "conv-mcp-m", task: "Run re-enabled model" },
+			});
+			expect((execOk.structuredContent as { status: string; model: string }).status).toBe("completed");
+			expect((execOk.structuredContent as { model: string }).model).toBe("mock-local/mock-coder-pro");
+
+			const monitorRes = await client.callTool({ name: "monitor", arguments: { conversationId: "conv-mcp-m" } });
+			expect(monitorRes.structuredContent).toMatchObject({
+				defaultModel: "mock-local/mock-coder-pro",
+				enabledCount: 1,
+				totalCount: 3,
+			});
+
+			// Host settings.json must never be mutated
+			expect(fs.readFileSync(path.join(hostPiDir, "settings.json"), "utf8")).toBe(originalHostSettings);
+		} finally {
+			await client.close();
+		}
+	});
 });
+

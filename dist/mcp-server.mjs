@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 
 // src/server.ts
-import fs6 from "node:fs";
-import path6 from "node:path";
+import fs7 from "node:fs";
+import path7 from "node:path";
 import { RESOURCE_MIME_TYPE, registerAppResource, registerAppTool } from "@modelcontextprotocol/ext-apps/server";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -11,8 +11,8 @@ import { z } from "zod";
 // src/session-hub.ts
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import fs4 from "node:fs";
-import path4 from "node:path";
+import fs5 from "node:fs";
+import path5 from "node:path";
 import {
   createAgentSession,
   SessionManager
@@ -43,13 +43,240 @@ function listBridgeContexts() {
   return fs.readdirSync(convDir).filter((name) => name.endsWith(".json")).map((name) => JSON.parse(fs.readFileSync(path.join(convDir, name), "utf8"))).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
 }
 
-// src/runtime.ts
+// src/model-config.ts
 import fs2 from "node:fs";
 import path2 from "node:path";
+var VALID_THINKING_LEVELS = [
+  "off",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh"
+];
+var THINKING_SET = new Set(VALID_THINKING_LEVELS);
+function isThinkingLevel(v) {
+  return typeof v === "string" && THINKING_SET.has(v);
+}
+function modelKey(provider, id) {
+  return `${provider}/${id}`;
+}
+function parseModelKey(key) {
+  const trimmed = key.trim();
+  const idx = trimmed.indexOf("/");
+  if (idx <= 0 || idx >= trimmed.length - 1) return void 0;
+  return {
+    provider: trimmed.slice(0, idx),
+    model: trimmed.slice(idx + 1)
+  };
+}
+function readJsonObject(filePath) {
+  if (!fs2.existsSync(filePath)) return void 0;
+  try {
+    const parsed = JSON.parse(fs2.readFileSync(filePath, "utf8"));
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed;
+    }
+  } catch {
+  }
+  return void 0;
+}
+function writeJsonAtomic(filePath, data) {
+  fs2.mkdirSync(path2.dirname(filePath), { recursive: true });
+  const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    fs2.writeFileSync(tmp, JSON.stringify(data, null, 2));
+    fs2.renameSync(tmp, filePath);
+  } catch (err) {
+    try {
+      if (fs2.existsSync(tmp)) fs2.unlinkSync(tmp);
+    } catch {
+    }
+    throw err;
+  }
+}
+function normalizeModelRef(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return void 0;
+  const obj = raw;
+  if (typeof obj.provider !== "string" || typeof obj.model !== "string") return void 0;
+  const provider = obj.provider.trim();
+  const model = obj.model.trim();
+  if (!provider || !model) return void 0;
+  return { provider, model };
+}
+function dedupeStrings(values) {
+  if (!Array.isArray(values)) return [];
+  const seen = /* @__PURE__ */ new Set();
+  const out = [];
+  for (const item of values) {
+    if (typeof item !== "string") continue;
+    const trimmed = item.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
+}
+function normalizeConfig(raw) {
+  const defaultModel = normalizeModelRef(raw.defaultModel);
+  const defaultThinkingLevel = isThinkingLevel(raw.defaultThinkingLevel) ? raw.defaultThinkingLevel : void 0;
+  const disabledModels = dedupeStrings(raw.disabledModels);
+  const sessionOverrides = {};
+  if (raw.sessionOverrides && typeof raw.sessionOverrides === "object" && !Array.isArray(raw.sessionOverrides)) {
+    for (const [cid, entry] of Object.entries(raw.sessionOverrides)) {
+      if (!cid || !entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+      const obj = entry;
+      const ref = normalizeModelRef(obj);
+      if (!ref) continue;
+      const thinkingLevel = isThinkingLevel(obj.thinkingLevel) ? obj.thinkingLevel : void 0;
+      const updatedAt = typeof obj.updatedAt === "string" && obj.updatedAt ? obj.updatedAt : (/* @__PURE__ */ new Date()).toISOString();
+      sessionOverrides[cid] = {
+        provider: ref.provider,
+        model: ref.model,
+        ...thinkingLevel ? { thinkingLevel } : {},
+        updatedAt
+      };
+    }
+  }
+  return {
+    version: 1,
+    ...defaultModel ? { defaultModel } : {},
+    ...defaultThinkingLevel ? { defaultThinkingLevel } : {},
+    disabledModels,
+    sessionOverrides
+  };
+}
+var ModelConfigStore = class {
+  constructor(paths) {
+    this.paths = paths;
+    this.configPath = path2.join(paths.dataDir, "model-config.json");
+    this.localSettingsPath = path2.join(paths.agentDir, "settings.json");
+    this.hostSettingsPath = path2.join(paths.hostDir, "settings.json");
+  }
+  configPath;
+  localSettingsPath;
+  hostSettingsPath;
+  read() {
+    const existing = readJsonObject(this.configPath);
+    if (existing) {
+      return normalizeConfig(existing);
+    }
+    const seedSource = readJsonObject(this.localSettingsPath) ?? readJsonObject(this.hostSettingsPath);
+    let defaultModel;
+    let defaultThinkingLevel;
+    if (seedSource) {
+      const provider = typeof seedSource.defaultProvider === "string" ? seedSource.defaultProvider.trim() : "";
+      const model = typeof seedSource.defaultModel === "string" ? seedSource.defaultModel.trim() : "";
+      if (provider && model) {
+        defaultModel = { provider, model };
+      }
+      if (isThinkingLevel(seedSource.defaultThinkingLevel)) {
+        defaultThinkingLevel = seedSource.defaultThinkingLevel;
+      }
+    }
+    return {
+      version: 1,
+      ...defaultModel ? { defaultModel } : {},
+      ...defaultThinkingLevel ? { defaultThinkingLevel } : {},
+      disabledModels: [],
+      sessionOverrides: {}
+    };
+  }
+  write(config) {
+    const normalized = normalizeConfig(config);
+    writeJsonAtomic(this.configPath, normalized);
+    const currentSettings = readJsonObject(this.localSettingsPath) ?? {};
+    const nextSettings = { ...currentSettings };
+    if (normalized.defaultModel) {
+      nextSettings.defaultProvider = normalized.defaultModel.provider;
+      nextSettings.defaultModel = normalized.defaultModel.model;
+    } else {
+      delete nextSettings.defaultProvider;
+      delete nextSettings.defaultModel;
+    }
+    if (normalized.defaultThinkingLevel) {
+      nextSettings.defaultThinkingLevel = normalized.defaultThinkingLevel;
+    } else {
+      delete nextSettings.defaultThinkingLevel;
+    }
+    writeJsonAtomic(this.localSettingsPath, nextSettings);
+  }
+  setDefault(opts) {
+    const config = this.read();
+    let autoEnabled = false;
+    if (opts.provider && opts.model) {
+      config.defaultModel = { provider: opts.provider, model: opts.model };
+      const key = modelKey(opts.provider, opts.model);
+      const nextDisabled = config.disabledModels.filter((k) => k !== key);
+      if (nextDisabled.length !== config.disabledModels.length) {
+        config.disabledModels = nextDisabled;
+        autoEnabled = true;
+      }
+    }
+    if (opts.thinkingLevel !== void 0) {
+      config.defaultThinkingLevel = opts.thinkingLevel;
+    }
+    this.write(config);
+    return { config: this.read(), autoEnabled };
+  }
+  setSessionOverride(cid, override) {
+    const config = this.read();
+    config.sessionOverrides[cid] = {
+      provider: override.provider,
+      model: override.model,
+      ...override.thinkingLevel !== void 0 ? { thinkingLevel: override.thinkingLevel } : {},
+      updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+    };
+    this.write(config);
+    return this.read();
+  }
+  clearSessionOverride(cid) {
+    const config = this.read();
+    const existed = Object.prototype.hasOwnProperty.call(config.sessionOverrides, cid);
+    if (!existed) {
+      return { config, existed: false };
+    }
+    delete config.sessionOverrides[cid];
+    this.write(config);
+    return { config: this.read(), existed: true };
+  }
+  updateDisabledModels(disabledModels, enabledFallback) {
+    const config = this.read();
+    const deduped = dedupeStrings(disabledModels);
+    const disabledSet = new Set(deduped);
+    let defaultChangedTo;
+    if (config.defaultModel) {
+      const currentDefaultKey = modelKey(config.defaultModel.provider, config.defaultModel.model);
+      if (disabledSet.has(currentDefaultKey)) {
+        if (enabledFallback && !disabledSet.has(modelKey(enabledFallback.provider, enabledFallback.model))) {
+          config.defaultModel = { provider: enabledFallback.provider, model: enabledFallback.model };
+          defaultChangedTo = modelKey(enabledFallback.provider, enabledFallback.model);
+        } else {
+          delete config.defaultModel;
+          defaultChangedTo = null;
+        }
+      }
+    }
+    const clearedOverrides = [];
+    for (const [cid, ov] of Object.entries(config.sessionOverrides)) {
+      if (disabledSet.has(modelKey(ov.provider, ov.model))) {
+        delete config.sessionOverrides[cid];
+        clearedOverrides.push(cid);
+      }
+    }
+    config.disabledModels = deduped;
+    this.write(config);
+    return { config: this.read(), defaultChangedTo, clearedOverrides };
+  }
+};
+
+// src/runtime.ts
+import fs3 from "node:fs";
+import path3 from "node:path";
 import { DefaultResourceLoader, ModelRuntime, SettingsManager } from "@earendil-works/pi-coding-agent";
 function readJsonRecord(filePath) {
-  if (!fs2.existsSync(filePath)) return {};
-  return JSON.parse(fs2.readFileSync(filePath, "utf8"));
+  if (!fs3.existsSync(filePath)) return {};
+  return JSON.parse(fs3.readFileSync(filePath, "utf8"));
 }
 var ReadOnlyHostCredentialStore = class {
   constructor(hostAuthPath, overlayAuthPath) {
@@ -84,8 +311,8 @@ var ReadOnlyHostCredentialStore = class {
       if (next !== void 0) {
         const overlay = readJsonRecord(this.overlayAuthPath);
         overlay[providerId] = next;
-        fs2.mkdirSync(path2.dirname(this.overlayAuthPath), { recursive: true, mode: 448 });
-        fs2.writeFileSync(this.overlayAuthPath, JSON.stringify(overlay, null, 2), { mode: 384 });
+        fs3.mkdirSync(path3.dirname(this.overlayAuthPath), { recursive: true, mode: 448 });
+        fs3.writeFileSync(this.overlayAuthPath, JSON.stringify(overlay, null, 2), { mode: 384 });
       }
       return next ?? current;
     });
@@ -95,36 +322,36 @@ var ReadOnlyHostCredentialStore = class {
       options?.signal?.throwIfAborted();
       const overlay = readJsonRecord(this.overlayAuthPath);
       overlay[providerId] = null;
-      fs2.mkdirSync(path2.dirname(this.overlayAuthPath), { recursive: true, mode: 448 });
-      fs2.writeFileSync(this.overlayAuthPath, JSON.stringify(overlay, null, 2), { mode: 384 });
+      fs3.mkdirSync(path3.dirname(this.overlayAuthPath), { recursive: true, mode: 448 });
+      fs3.writeFileSync(this.overlayAuthPath, JSON.stringify(overlay, null, 2), { mode: 384 });
     });
   }
 };
 function resolveModelsPath(agentDir, hostDir) {
-  const hostModels = path2.join(hostDir, "models.json");
-  const localModels = path2.join(agentDir, "models.json");
-  if (fs2.existsSync(hostModels) && fs2.existsSync(localModels)) {
-    const hostCfg = JSON.parse(fs2.readFileSync(hostModels, "utf8"));
-    const localCfg = JSON.parse(fs2.readFileSync(localModels, "utf8"));
+  const hostModels = path3.join(hostDir, "models.json");
+  const localModels = path3.join(agentDir, "models.json");
+  if (fs3.existsSync(hostModels) && fs3.existsSync(localModels)) {
+    const hostCfg = JSON.parse(fs3.readFileSync(hostModels, "utf8"));
+    const localCfg = JSON.parse(fs3.readFileSync(localModels, "utf8"));
     const merged = { ...hostCfg, ...localCfg, providers: { ...hostCfg.providers, ...localCfg.providers } };
-    const mergedPath = path2.join(agentDir, "models.merged.json");
-    fs2.writeFileSync(mergedPath, JSON.stringify(merged, null, 2));
+    const mergedPath = path3.join(agentDir, "models.merged.json");
+    fs3.writeFileSync(mergedPath, JSON.stringify(merged, null, 2));
     return mergedPath;
   }
-  return fs2.existsSync(localModels) ? localModels : hostModels;
+  return fs3.existsSync(localModels) ? localModels : hostModels;
 }
 function collectAntigravityRules(cwd) {
   const out = [];
-  const geminiMd = path2.join(cwd, "GEMINI.md");
-  if (fs2.existsSync(geminiMd)) {
-    out.push({ path: geminiMd, content: fs2.readFileSync(geminiMd, "utf8") });
+  const geminiMd = path3.join(cwd, "GEMINI.md");
+  if (fs3.existsSync(geminiMd)) {
+    out.push({ path: geminiMd, content: fs3.readFileSync(geminiMd, "utf8") });
   }
-  const rulesDir = path2.join(cwd, ".agents", "rules");
-  if (fs2.existsSync(rulesDir)) {
-    for (const file of fs2.readdirSync(rulesDir).sort()) {
+  const rulesDir = path3.join(cwd, ".agents", "rules");
+  if (fs3.existsSync(rulesDir)) {
+    for (const file of fs3.readdirSync(rulesDir).sort()) {
       if (!file.endsWith(".md")) continue;
-      const full = path2.join(rulesDir, file);
-      const content = fs2.readFileSync(full, "utf8");
+      const full = path3.join(rulesDir, file);
+      const content = fs3.readFileSync(full, "utf8");
       const fm = content.match(/^---\r?\n([\s\S]*?)\r?\n---/);
       if (!fm || /^trigger:\s*always_on\s*$/m.test(fm[1])) {
         out.push({ path: full, content });
@@ -135,36 +362,36 @@ function collectAntigravityRules(cwd) {
 }
 function getIsolatedPaths() {
   const dataDir = getDataDir();
-  const agentDir = path2.join(dataDir, "agent");
-  const sessionsDir = path2.join(dataDir, "sessions");
-  const logsDir = path2.join(dataDir, "logs");
+  const agentDir = path3.join(dataDir, "agent");
+  const sessionsDir = path3.join(dataDir, "sessions");
+  const logsDir = path3.join(dataDir, "logs");
   for (const d of [agentDir, sessionsDir, logsDir]) {
-    fs2.mkdirSync(d, { recursive: true });
+    fs3.mkdirSync(d, { recursive: true });
   }
   return { dataDir, agentDir, sessionsDir, logsDir, hostDir: getHostPiAgentDir() };
 }
 function createIsolatedSettingsManager(cwd, paths) {
-  const localSettings = path2.join(paths.agentDir, "settings.json");
-  const hostSettings = path2.join(paths.hostDir, "settings.json");
-  if (!fs2.existsSync(localSettings) && fs2.existsSync(hostSettings)) {
-    const raw = JSON.parse(fs2.readFileSync(hostSettings, "utf8"));
+  const localSettings = path3.join(paths.agentDir, "settings.json");
+  const hostSettings = path3.join(paths.hostDir, "settings.json");
+  if (!fs3.existsSync(localSettings) && fs3.existsSync(hostSettings)) {
+    const raw = JSON.parse(fs3.readFileSync(hostSettings, "utf8"));
     const seeded = {};
     for (const key of ["defaultProvider", "defaultModel", "defaultThinkingLevel"]) {
       if (raw[key] !== void 0) seeded[key] = raw[key];
     }
-    fs2.writeFileSync(localSettings, JSON.stringify(seeded, null, 2));
+    fs3.writeFileSync(localSettings, JSON.stringify(seeded, null, 2));
   }
   return SettingsManager.create(cwd, paths.agentDir);
 }
 async function createIsolatedModelRuntime(paths = getIsolatedPaths()) {
   const credentials = new ReadOnlyHostCredentialStore(
-    path2.join(paths.hostDir, "auth.json"),
-    path2.join(paths.agentDir, "auth-overlay.json")
+    path3.join(paths.hostDir, "auth.json"),
+    path3.join(paths.agentDir, "auth-overlay.json")
   );
   return ModelRuntime.create({
     credentials,
     modelsPath: resolveModelsPath(paths.agentDir, paths.hostDir),
-    modelsStorePath: path2.join(paths.agentDir, "models-store.json")
+    modelsStorePath: path3.join(paths.agentDir, "models-store.json")
   });
 }
 async function createIsolatedResourceLoader(cwd, agentDir) {
@@ -182,8 +409,8 @@ async function createIsolatedResourceLoader(cwd, agentDir) {
 }
 
 // src/translator.ts
-import fs3 from "node:fs";
-import path3 from "node:path";
+import fs4 from "node:fs";
+import path4 from "node:path";
 var BOOKKEEPING_TYPES = /* @__PURE__ */ new Set(["CONVERSATION_HISTORY", "CHECKPOINT", "SYSTEM_MESSAGE", "GENERIC"]);
 var ZERO_USAGE = {
   input: 0,
@@ -201,9 +428,9 @@ function clipOutput(text, maxChars = 12e3) {
 ${text.slice(-half)}`;
 }
 function parseJsonl(filePath) {
-  if (!fs3.existsSync(filePath)) return [];
+  if (!fs4.existsSync(filePath)) return [];
   const steps = [];
-  const lines = fs3.readFileSync(filePath, "utf8").split("\n");
+  const lines = fs4.readFileSync(filePath, "utf8").split("\n");
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i].trim();
     if (!line) continue;
@@ -324,12 +551,12 @@ function translateTranscriptDelta(options) {
   const messages = [];
   const stats = { syncedSteps: 0, mappedToolCalls: 0, skippedEchoCalls: 0, externalNotes: 0, syncedArtifacts: 0 };
   let lastStepIndex = afterStepIndex;
-  if (transcriptPath && fs3.existsSync(transcriptPath)) {
+  if (transcriptPath && fs4.existsSync(transcriptPath)) {
     const steps = parseJsonl(transcriptPath).filter((s) => s.step_index > afterStepIndex).sort((a, b) => a.step_index - b.step_index);
     const needFull = steps.some((s) => s.truncated_fields?.includes("content"));
-    const fullPath = path3.join(path3.dirname(transcriptPath), "transcript_full.jsonl");
+    const fullPath = path4.join(path4.dirname(transcriptPath), "transcript_full.jsonl");
     const fullByIdx = /* @__PURE__ */ new Map();
-    if (needFull && fs3.existsSync(fullPath)) {
+    if (needFull && fs4.existsSync(fullPath)) {
       for (const s of parseJsonl(fullPath)) {
         if (typeof s.content === "string") fullByIdx.set(s.step_index, s.content);
       }
@@ -414,18 +641,18 @@ function translateTranscriptDelta(options) {
       messages.push(assistantMsg, ...toolResults);
     }
   }
-  if (artifactDirectoryPath && fs3.existsSync(artifactDirectoryPath)) {
+  if (artifactDirectoryPath && fs4.existsSync(artifactDirectoryPath)) {
     const artifactUpdates = [];
-    for (const file of fs3.readdirSync(artifactDirectoryPath)) {
+    for (const file of fs4.readdirSync(artifactDirectoryPath)) {
       if (!file.endsWith(".md")) continue;
-      const full = path3.join(artifactDirectoryPath, file);
-      const stat = fs3.statSync(full);
+      const full = path4.join(artifactDirectoryPath, file);
+      const stat = fs4.statSync(full);
       if (!stat.isFile()) continue;
       const sig = `${stat.size}:${Math.trunc(stat.mtimeMs)}`;
       if (artifactHashes[file] === sig) continue;
       artifactHashes[file] = sig;
       artifactUpdates.push(`### ${file}
-${clipOutput(fs3.readFileSync(full, "utf8"), 6e3)}`);
+${clipOutput(fs4.readFileSync(full, "utf8"), 6e3)}`);
       stats.syncedArtifacts++;
     }
     if (artifactUpdates.length > 0) {
@@ -466,7 +693,7 @@ function readSyncCursor(sm) {
 }
 function collectModifiedFiles(cwd, touchedByPi) {
   const files = new Set(touchedByPi);
-  if (fs4.existsSync(path4.join(cwd, ".git"))) {
+  if (fs5.existsSync(path5.join(cwd, ".git"))) {
     const out = execFileSync("git", ["status", "--short"], { cwd, encoding: "utf8" });
     for (const line of out.split("\n")) {
       const trimmed = line.trim();
@@ -477,6 +704,7 @@ function collectModifiedFiles(cwd, touchedByPi) {
 }
 var SessionHub = class {
   paths = getIsolatedPaths();
+  modelConfig = new ModelConfigStore(this.paths);
   runtimePromise;
   managed = /* @__PURE__ */ new Map();
   runs = /* @__PURE__ */ new Map();
@@ -490,21 +718,59 @@ var SessionHub = class {
     return readBridgeContext()?.conversationId ?? "default";
   }
   sessionFileFor(cid) {
-    return path4.join(this.paths.sessionsDir, `${safeId(cid)}.jsonl`);
+    return path5.join(this.paths.sessionsDir, `${safeId(cid)}.jsonl`);
   }
-  async resolveModel(provider, modelId) {
-    if (!provider && !modelId) return void 0;
-    const mr = await this.getModelRuntime();
+  findModel(avail, provider, modelId) {
     if (provider && modelId) {
-      const m = mr.getModel(provider, modelId);
+      const m = avail.find((item) => item.provider === provider && item.id === modelId);
       if (!m) throw new Error(`Model not found: ${provider}/${modelId}`);
       return m;
     }
-    const target = modelId;
-    const available = await mr.getAvailable();
-    const found = available.find((m) => m.id === target || `${m.provider}/${m.id}` === target);
-    if (!found) throw new Error(`Available model not found matching: ${target}`);
-    return found;
+    if (provider && !modelId) {
+      const m = avail.find((item) => item.provider === provider);
+      if (!m) throw new Error(`Model not found for provider: ${provider}`);
+      return m;
+    }
+    const target = (modelId ?? "").trim();
+    if (!target) {
+      throw new Error("Model ID is required.");
+    }
+    const byFullKey = avail.find((m) => modelKey(m.provider, m.id) === target);
+    if (byFullKey) return byFullKey;
+    const byId = avail.find((m) => m.id === target);
+    if (byId) return byId;
+    const parsed = parseModelKey(target);
+    if (parsed) {
+      const byParsed = avail.find((m) => m.provider === parsed.provider && m.id === parsed.model);
+      if (byParsed) return byParsed;
+    }
+    throw new Error(`Available model not found matching: ${target}`);
+  }
+  clampThinking(model, thinkingLevel) {
+    if (!model || !model.reasoning) return "off";
+    return thinkingLevel ?? "medium";
+  }
+  resolveEffectiveDefault(avail, config) {
+    const disabledSet = new Set(config.disabledModels);
+    const enabledAvail = avail.filter((m) => !disabledSet.has(modelKey(m.provider, m.id)));
+    let model;
+    let source = "none";
+    if (config.defaultModel) {
+      const configured = enabledAvail.find(
+        (m) => m.provider === config.defaultModel.provider && m.id === config.defaultModel.model
+      );
+      if (configured) {
+        model = configured;
+        source = "configured";
+      }
+    }
+    if (!model && enabledAvail.length > 0) {
+      model = enabledAvail[0];
+      source = "fallback";
+    }
+    const rawThinking = config.defaultThinkingLevel ?? (model?.reasoning ? "medium" : "off");
+    const thinkingLevel = model ? this.clampThinking(model, rawThinking) : rawThinking;
+    return { model, source, thinkingLevel };
   }
   async syncAndOpen(opts) {
     const cid = this.resolveConversationId(opts.conversationId);
@@ -516,6 +782,62 @@ var SessionHub = class {
     if (existing?.session.isStreaming) {
       throw new Error(`Pi Partner already has an active run for conversation ${cid}. Use steer, status, or abort.`);
     }
+    const modelRuntime = await this.getModelRuntime();
+    const avail = await modelRuntime.getAvailable();
+    const config = this.modelConfig.read();
+    const disabledSet = new Set(config.disabledModels);
+    const effectiveDefault = this.resolveEffectiveDefault(avail, config);
+    let targetModel;
+    let usingOverride = false;
+    let overrideThinking;
+    if (opts.provider || opts.model) {
+      if (opts.provider && !opts.model) {
+        const enabledInProvider = avail.find(
+          (m) => m.provider === opts.provider && !disabledSet.has(modelKey(m.provider, m.id))
+        );
+        if (enabledInProvider) {
+          targetModel = enabledInProvider;
+        } else {
+          const anyInProvider = avail.find((m) => m.provider === opts.provider);
+          if (anyInProvider) {
+            const k = modelKey(anyInProvider.provider, anyInProvider.id);
+            throw new Error(`Model ${k} is disabled in Pi Partner settings. Enable it first or choose an enabled model.`);
+          }
+          throw new Error(`Model not found for provider: ${opts.provider}`);
+        }
+      } else {
+        const found = this.findModel(avail, opts.provider, opts.model);
+        const k = modelKey(found.provider, found.id);
+        if (disabledSet.has(k)) {
+          throw new Error(`Model ${k} is disabled in Pi Partner settings. Enable it first or choose an enabled model.`);
+        }
+        targetModel = found;
+      }
+    } else {
+      const ov = config.sessionOverrides[cid];
+      if (ov) {
+        const ovKey = modelKey(ov.provider, ov.model);
+        if (!disabledSet.has(ovKey)) {
+          const foundOv = avail.find((m) => m.provider === ov.provider && m.id === ov.model);
+          if (foundOv) {
+            targetModel = foundOv;
+            usingOverride = true;
+            overrideThinking = ov.thinkingLevel;
+          }
+        }
+      }
+      if (!targetModel) {
+        targetModel = effectiveDefault.model;
+      }
+    }
+    if (!targetModel) {
+      if (avail.length === 0) {
+        throw new Error("No authenticated Pi model available. Configure a model/key in ~/.pi/agent/models.json or auth.json.");
+      }
+      throw new Error("All configured Pi models are disabled. Enable at least one model in Pi Partner.");
+    }
+    const rawThinking = opts.thinkingLevel ?? (usingOverride ? overrideThinking : void 0) ?? config.defaultThinkingLevel ?? (targetModel.reasoning ? "medium" : "off");
+    const effectiveThinking = this.clampThinking(targetModel, rawThinking);
     const sm = existing ? existing.session.sessionManager : SessionManager.open(this.sessionFileFor(cid), this.paths.sessionsDir, cwd);
     const cursor = readSyncCursor(sm);
     const delta = translateTranscriptDelta({
@@ -538,26 +860,29 @@ var SessionHub = class {
         artifactHashes: delta.artifactHashes
       });
     }
-    const requestedModel = await this.resolveModel(opts.provider, opts.model);
     const current = this.managed.get(cid);
     if (current && current.cwd === cwd && current.toolsKey === toolsKey) {
-      if (requestedModel) await current.session.setModel(requestedModel);
-      if (opts.thinkingLevel) current.session.setThinkingLevel(opts.thinkingLevel);
+      const modelChanged = !current.session.model || current.session.model.provider !== targetModel.provider || current.session.model.id !== targetModel.id;
+      if (modelChanged) {
+        await current.session.setModel(targetModel);
+      }
+      if (current.session.thinkingLevel !== effectiveThinking) {
+        current.session.setThinkingLevel(effectiveThinking);
+      }
       return { cid, cwd, session: current.session, delta };
     }
     if (current) {
       current.session.dispose();
       this.managed.delete(cid);
     }
-    const modelRuntime = await this.getModelRuntime();
     const settingsManager = createIsolatedSettingsManager(cwd, this.paths);
     const resourceLoader = await createIsolatedResourceLoader(cwd, this.paths.agentDir);
     const { session } = await createAgentSession({
       cwd,
       agentDir: this.paths.agentDir,
       modelRuntime,
-      model: requestedModel,
-      thinkingLevel: opts.thinkingLevel,
+      model: targetModel,
+      thinkingLevel: effectiveThinking,
       tools,
       resourceLoader,
       sessionManager: sm,
@@ -567,13 +892,19 @@ var SessionHub = class {
       session.dispose();
       throw new Error("No authenticated Pi model available. Configure a model/key in ~/.pi/agent/models.json or auth.json.");
     }
+    if (session.model.provider !== targetModel.provider || session.model.id !== targetModel.id) {
+      await session.setModel(targetModel);
+    }
+    if (session.thinkingLevel !== effectiveThinking) {
+      session.setThinkingLevel(effectiveThinking);
+    }
     this.managed.set(cid, { session, cwd, toolsKey });
     return { cid, cwd, session, delta };
   }
   async execute(params) {
     const { cid, cwd, session, delta } = await this.syncAndOpen(params);
     const runId = randomUUID().slice(0, 8);
-    const logPath = path4.join(this.paths.logsDir, `${runId}.log`);
+    const logPath = path5.join(this.paths.logsDir, `${runId}.log`);
     const touchedByPi = /* @__PURE__ */ new Set();
     const run = {
       runId,
@@ -592,7 +923,7 @@ var SessionHub = class {
     };
     this.runs.set(runId, run);
     this.latestRunByConv.set(cid, run);
-    const logStream = fs4.createWriteStream(logPath, { flags: "a" });
+    const logStream = fs5.createWriteStream(logPath, { flags: "a" });
     const log = (line) => logStream.write(`[${(/* @__PURE__ */ new Date()).toISOString()}] ${line}
 `);
     log(`RUN ${runId} cid=${cid} cwd=${cwd} model=${run.model} syncedSteps=${run.syncedSteps}`);
@@ -690,38 +1021,66 @@ ${run.outputText}`);
     await entry.session.abort();
     return { conversationId: cid, aborted: true };
   }
-  listSessions() {
+  async listSessions() {
     const bridgeMap = new Map(listBridgeContexts().map((b) => [b.conversationId, b]));
     const ids = /* @__PURE__ */ new Set([...bridgeMap.keys(), ...this.managed.keys()]);
-    if (fs4.existsSync(this.paths.sessionsDir)) {
-      for (const f of fs4.readdirSync(this.paths.sessionsDir)) {
+    if (fs5.existsSync(this.paths.sessionsDir)) {
+      for (const f of fs5.readdirSync(this.paths.sessionsDir)) {
         if (f.endsWith(".jsonl")) ids.add(f.slice(0, -6));
       }
     }
+    const mr = await this.getModelRuntime();
+    const avail = await mr.getAvailable();
+    const config = this.modelConfig.read();
+    for (const cid of Object.keys(config.sessionOverrides)) {
+      ids.add(cid);
+    }
+    const disabledSet = new Set(config.disabledModels);
+    const effectiveDefault = this.resolveEffectiveDefault(avail, config);
     const out = [];
     for (const cid of ids) {
       const file = this.sessionFileFor(cid);
       const active = this.managed.get(cid);
       const bridge = bridgeMap.get(cid);
       let lastSyncedStepIndex = -1;
-      let model = active?.session.model ? `${active.session.model.provider}/${active.session.model.id}` : void 0;
-      let thinkingLevel = active?.session.thinkingLevel;
-      if (fs4.existsSync(file)) {
+      if (fs5.existsSync(file)) {
         const sm = active?.session.sessionManager ?? SessionManager.open(file, this.paths.sessionsDir, bridge?.cwd || process.cwd());
         lastSyncedStepIndex = readSyncCursor(sm).lastSyncedStepIndex;
-        const ctx = sm.buildSessionContext();
-        if (!model && ctx.model) model = `${ctx.model.provider}/${ctx.model.modelId}`;
-        thinkingLevel ??= ctx.thinkingLevel;
+      }
+      const ov = config.sessionOverrides[cid];
+      const ovKey = ov ? modelKey(ov.provider, ov.model) : void 0;
+      const ovAvailable = ov && ovKey && !disabledSet.has(ovKey) ? avail.find((m) => m.provider === ov.provider && m.id === ov.model) : void 0;
+      let model;
+      let modelSource;
+      let overrideModel;
+      let overrideThinkingLevel;
+      let thinkingLevel;
+      if (ov && ovAvailable) {
+        modelSource = "override";
+        model = modelKey(ovAvailable.provider, ovAvailable.id);
+        overrideModel = model;
+        overrideThinkingLevel = ov.thinkingLevel;
+        thinkingLevel = this.clampThinking(
+          ovAvailable,
+          ov.thinkingLevel ?? config.defaultThinkingLevel ?? (ovAvailable.reasoning ? "medium" : "off")
+        );
+      } else {
+        modelSource = "default";
+        model = effectiveDefault.model ? modelKey(effectiveDefault.model.provider, effectiveDefault.model.id) : void 0;
+        thinkingLevel = effectiveDefault.thinkingLevel;
       }
       out.push({
         conversationId: cid,
         cwd: active?.cwd || bridge?.cwd || process.cwd(),
         sessionFile: file,
         model,
+        modelSource,
+        overrideModel,
+        overrideThinkingLevel,
         thinkingLevel,
         lastSyncedStepIndex,
         lastRunStatus: this.latestRunByConv.get(cid)?.status,
-        updatedAt: bridge?.updatedAt || (/* @__PURE__ */ new Date()).toISOString()
+        updatedAt: bridge?.updatedAt || ov?.updatedAt || (/* @__PURE__ */ new Date()).toISOString()
       });
     }
     return out.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
@@ -731,7 +1090,7 @@ ${run.outputText}`);
     const bridge = readBridgeContext(cid === "default" ? void 0 : cid) ?? readBridgeContext();
     const file = this.sessionFileFor(cid);
     const active = this.managed.get(cid);
-    const sm = active ? active.session.sessionManager : fs4.existsSync(file) ? SessionManager.open(file, this.paths.sessionsDir, bridge?.cwd || process.cwd()) : void 0;
+    const sm = active ? active.session.sessionManager : fs5.existsSync(file) ? SessionManager.open(file, this.paths.sessionsDir, bridge?.cwd || process.cwd()) : void 0;
     const cursor = sm ? readSyncCursor(sm) : { lastSyncedStepIndex: -1, artifactHashes: {} };
     const pendingDelta = translateTranscriptDelta({
       transcriptPath: bridge?.transcriptPath,
@@ -770,27 +1129,259 @@ ${run.outputText}`);
       this.managed.delete(cid);
     }
     const file = this.sessionFileFor(cid);
-    if (fs4.existsSync(file)) fs4.unlinkSync(file);
+    if (fs5.existsSync(file)) fs5.unlinkSync(file);
     this.latestRunByConv.delete(cid);
+    this.modelConfig.clearSessionOverride(cid);
     return { conversationId: cid, reset: true };
   }
-  async listModels() {
+  async getModelsSnapshot(opts) {
     const mr = await this.getModelRuntime();
     const avail = await mr.getAvailable();
-    return avail.map((m) => ({
-      provider: m.provider,
-      id: m.id,
-      name: m.name,
-      reasoning: m.reasoning,
-      contextWindow: m.contextWindow
-    }));
+    const config = this.modelConfig.read();
+    const disabledSet = new Set(config.disabledModels);
+    const effectiveDefault = this.resolveEffectiveDefault(avail, config);
+    const defaultKey = effectiveDefault.model ? modelKey(effectiveDefault.model.provider, effectiveDefault.model.id) : void 0;
+    const configuredDefaultModel = config.defaultModel ? modelKey(config.defaultModel.provider, config.defaultModel.model) : void 0;
+    const allInfos = avail.map((m) => {
+      const key = modelKey(m.provider, m.id);
+      return {
+        provider: m.provider,
+        id: m.id,
+        key,
+        name: m.name,
+        reasoning: m.reasoning,
+        contextWindow: m.contextWindow,
+        enabled: !disabledSet.has(key),
+        isDefault: key === defaultKey
+      };
+    });
+    const enabledCount = allInfos.filter((m) => m.enabled).length;
+    const models = opts?.includeDisabled ? allInfos : allInfos.filter((m) => m.enabled);
+    return {
+      models,
+      defaultModel: defaultKey,
+      configuredDefaultModel,
+      defaultSource: effectiveDefault.source,
+      defaultThinkingLevel: effectiveDefault.thinkingLevel,
+      enabledCount,
+      totalCount: allInfos.length,
+      disabledModels: config.disabledModels
+    };
+  }
+  async listModels(opts) {
+    return (await this.getModelsSnapshot(opts)).models;
+  }
+  async setDefaultModel(opts) {
+    if (!opts.provider && !opts.model && opts.thinkingLevel === void 0) {
+      throw new Error("Provide model (with optional provider) and/or thinkingLevel for action='set_default'.");
+    }
+    const mr = await this.getModelRuntime();
+    const avail = await mr.getAvailable();
+    let resolvedModel;
+    if (opts.provider || opts.model) {
+      if (!opts.model) {
+        throw new Error("model is required when provider is specified for action='set_default'.");
+      }
+      resolvedModel = this.findModel(avail, opts.provider, opts.model);
+    }
+    const { config, autoEnabled } = this.modelConfig.setDefault({
+      provider: resolvedModel?.provider,
+      model: resolvedModel?.id,
+      thinkingLevel: opts.thinkingLevel
+    });
+    const effectiveDefault = this.resolveEffectiveDefault(avail, config);
+    if (effectiveDefault.model) {
+      const target = effectiveDefault.model;
+      const targetThinking = effectiveDefault.thinkingLevel;
+      for (const [cid, entry] of this.managed.entries()) {
+        if (entry.session.isStreaming) continue;
+        if (config.sessionOverrides[cid]) continue;
+        if (!entry.session.model || entry.session.model.provider !== target.provider || entry.session.model.id !== target.id) {
+          await entry.session.setModel(target);
+        }
+        if (entry.session.thinkingLevel !== targetThinking) {
+          entry.session.setThinkingLevel(targetThinking);
+        }
+      }
+    }
+    return {
+      defaultModel: effectiveDefault.model ? modelKey(effectiveDefault.model.provider, effectiveDefault.model.id) : void 0,
+      defaultProvider: effectiveDefault.model?.provider,
+      defaultModelId: effectiveDefault.model?.id,
+      defaultThinkingLevel: effectiveDefault.thinkingLevel,
+      defaultSource: effectiveDefault.source,
+      autoEnabled
+    };
   }
   async setModel(conversationId, provider, modelId, thinkingLevel) {
-    const { cid, session } = await this.syncAndOpen({ conversationId, provider, model: modelId, thinkingLevel });
+    const cid = this.resolveConversationId(conversationId);
+    const mr = await this.getModelRuntime();
+    const avail = await mr.getAvailable();
+    const target = this.findModel(avail, provider, modelId);
+    const key = modelKey(target.provider, target.id);
+    const configBefore = this.modelConfig.read();
+    if (configBefore.disabledModels.includes(key)) {
+      throw new Error(`Model ${key} is disabled in Pi Partner settings. Enable it first or choose an enabled model.`);
+    }
+    const effectiveDefault = this.resolveEffectiveDefault(avail, configBefore);
+    const effectiveThinking = this.clampThinking(
+      target,
+      thinkingLevel ?? configBefore.defaultThinkingLevel ?? effectiveDefault.thinkingLevel
+    );
+    this.modelConfig.setSessionOverride(cid, {
+      provider: target.provider,
+      model: target.id,
+      ...thinkingLevel !== void 0 ? { thinkingLevel: effectiveThinking } : {}
+    });
+    const entry = this.managed.get(cid);
+    if (entry && !entry.session.isStreaming) {
+      if (!entry.session.model || entry.session.model.provider !== target.provider || entry.session.model.id !== target.id) {
+        await entry.session.setModel(target);
+      }
+      if (entry.session.thinkingLevel !== effectiveThinking) {
+        entry.session.setThinkingLevel(effectiveThinking);
+      }
+    }
     return {
       conversationId: cid,
-      model: session.model ? `${session.model.provider}/${session.model.id}` : void 0,
-      thinkingLevel: session.thinkingLevel
+      model: key,
+      thinkingLevel: effectiveThinking,
+      modelSource: "override"
+    };
+  }
+  async clearSessionModel(conversationId) {
+    const cid = this.resolveConversationId(conversationId);
+    const { config, existed } = this.modelConfig.clearSessionOverride(cid);
+    const mr = await this.getModelRuntime();
+    const avail = await mr.getAvailable();
+    const effectiveDefault = this.resolveEffectiveDefault(avail, config);
+    const entry = this.managed.get(cid);
+    if (entry && !entry.session.isStreaming && effectiveDefault.model) {
+      const target = effectiveDefault.model;
+      const targetThinking = effectiveDefault.thinkingLevel;
+      if (!entry.session.model || entry.session.model.provider !== target.provider || entry.session.model.id !== target.id) {
+        await entry.session.setModel(target);
+      }
+      if (entry.session.thinkingLevel !== targetThinking) {
+        entry.session.setThinkingLevel(targetThinking);
+      }
+    }
+    return {
+      conversationId: cid,
+      model: effectiveDefault.model ? modelKey(effectiveDefault.model.provider, effectiveDefault.model.id) : void 0,
+      thinkingLevel: effectiveDefault.thinkingLevel,
+      modelSource: "default",
+      cleared: existed
+    };
+  }
+  async setEnabledModels(opts) {
+    const mr = await this.getModelRuntime();
+    const avail = await mr.getAvailable();
+    const allKeys = avail.map((m) => modelKey(m.provider, m.id));
+    const allKeySet = new Set(allKeys);
+    const currentConfig = this.modelConfig.read();
+    const nextDisabled = new Set(currentConfig.disabledModels);
+    let mutated = false;
+    const resolveExplicitKey = (raw, explicitProvider) => {
+      const found = this.findModel(avail, explicitProvider, raw);
+      return modelKey(found.provider, found.id);
+    };
+    if (opts.enabledModels !== void 0) {
+      mutated = true;
+      const allowSet = new Set(opts.enabledModels.map((item) => resolveExplicitKey(item)));
+      nextDisabled.clear();
+      for (const k of allKeys) {
+        if (!allowSet.has(k)) nextDisabled.add(k);
+      }
+    }
+    if (opts.disabledModels !== void 0) {
+      mutated = true;
+      nextDisabled.clear();
+      for (const item of opts.disabledModels) {
+        const trimmed = item.trim();
+        if (!trimmed) continue;
+        if (allKeySet.has(trimmed)) {
+          nextDisabled.add(trimmed);
+        } else {
+          const match = avail.find((m) => m.id === trimmed);
+          nextDisabled.add(match ? modelKey(match.provider, match.id) : trimmed);
+        }
+      }
+    }
+    if (opts.enable !== void 0) {
+      mutated = true;
+      for (const item of opts.enable) {
+        nextDisabled.delete(resolveExplicitKey(item));
+      }
+    }
+    if (opts.disable !== void 0) {
+      mutated = true;
+      for (const item of opts.disable) {
+        const trimmed = item.trim();
+        if (!trimmed) continue;
+        if (allKeySet.has(trimmed)) {
+          nextDisabled.add(trimmed);
+        } else {
+          const match = avail.find((m) => m.id === trimmed);
+          nextDisabled.add(match ? modelKey(match.provider, match.id) : trimmed);
+        }
+      }
+    }
+    if (opts.model !== void 0) {
+      if (opts.enabled === void 0) {
+        throw new Error("enabled boolean is required when toggling a model.");
+      }
+      mutated = true;
+      const key = resolveExplicitKey(opts.model, opts.provider);
+      if (opts.enabled) nextDisabled.delete(key);
+      else nextDisabled.add(key);
+    } else if (opts.provider !== void 0) {
+      if (opts.enabled === void 0) {
+        throw new Error("enabled boolean is required when toggling a provider.");
+      }
+      mutated = true;
+      const matching = avail.filter((m) => m.provider === opts.provider);
+      if (matching.length === 0) {
+        throw new Error(`Provider not found or has no available models: ${opts.provider}`);
+      }
+      for (const m of matching) {
+        const key = modelKey(m.provider, m.id);
+        if (opts.enabled) nextDisabled.delete(key);
+        else nextDisabled.add(key);
+      }
+    }
+    if (!mutated) {
+      throw new Error("Specify enabledModels, disabledModels, enable, disable, or (provider/model + enabled) for action='set_enabled'.");
+    }
+    const firstEnabled = avail.find((m) => !nextDisabled.has(modelKey(m.provider, m.id)));
+    const enabledFallback = firstEnabled ? { provider: firstEnabled.provider, model: firstEnabled.id } : void 0;
+    const { config, defaultChangedTo, clearedOverrides } = this.modelConfig.updateDisabledModels(
+      [...nextDisabled],
+      enabledFallback
+    );
+    const effectiveDefault = this.resolveEffectiveDefault(avail, config);
+    if (effectiveDefault.model) {
+      const clearedSet = new Set(clearedOverrides);
+      const target = effectiveDefault.model;
+      const targetThinking = effectiveDefault.thinkingLevel;
+      for (const [cid, entry] of this.managed.entries()) {
+        if (entry.session.isStreaming) continue;
+        const affectedByDefault = defaultChangedTo !== void 0 && !config.sessionOverrides[cid];
+        const affectedByClear = clearedSet.has(cid);
+        if (!affectedByDefault && !affectedByClear) continue;
+        if (!entry.session.model || entry.session.model.provider !== target.provider || entry.session.model.id !== target.id) {
+          await entry.session.setModel(target);
+        }
+        if (entry.session.thinkingLevel !== targetThinking) {
+          entry.session.setThinkingLevel(targetThinking);
+        }
+      }
+    }
+    const snapshot = await this.getModelsSnapshot({ includeDisabled: true });
+    return {
+      ...snapshot,
+      defaultChangedTo,
+      clearedOverrides
     };
   }
   hasActiveRuns() {
@@ -813,8 +1404,8 @@ ${run.outputText}`);
 // src/updater.ts
 import { execFileSync as execFileSync2 } from "node:child_process";
 import crypto from "node:crypto";
-import fs5 from "node:fs";
-import path5 from "node:path";
+import fs6 from "node:fs";
+import path6 from "node:path";
 var DEFAULT_REPO = "hjd-hitsz/pi_partner";
 var DEFAULT_API_BASE = "https://api.github.com";
 var CACHE_TTL_MS = 5 * 60 * 1e3;
@@ -835,14 +1426,14 @@ var REQUIRED_PLUGIN_FILES = [
 var cachedEntry;
 var installInProgress = false;
 function getPluginRoot() {
-  return path5.resolve(
-    process.env.PI_PARTNER_PLUGIN_ROOT || process.env.PLUGIN_ROOT || path5.resolve(import.meta.dirname, "..")
+  return path6.resolve(
+    process.env.PI_PARTNER_PLUGIN_ROOT || process.env.PLUGIN_ROOT || path6.resolve(import.meta.dirname, "..")
   );
 }
 function readPluginManifest(pluginRoot = getPluginRoot()) {
-  const manifestPath = path5.join(pluginRoot, "plugin.json");
+  const manifestPath = path6.join(pluginRoot, "plugin.json");
   try {
-    const raw = JSON.parse(fs5.readFileSync(manifestPath, "utf8"));
+    const raw = JSON.parse(fs6.readFileSync(manifestPath, "utf8"));
     const repo = typeof raw.repository === "string" ? raw.repository : raw.repository && typeof raw.repository === "object" && "url" in raw.repository && typeof raw.repository.url === "string" ? raw.repository.url : void 0;
     return {
       name: typeof raw.name === "string" && raw.name.trim() ? raw.name.trim() : "pi-partner",
@@ -932,14 +1523,14 @@ function hasAgyCli() {
   }
 }
 function detectInstallEligibility(pluginRoot) {
-  if (fs5.existsSync(path5.join(pluginRoot, ".git"))) {
+  if (fs6.existsSync(path6.join(pluginRoot, ".git"))) {
     return {
       installKind: "dev-repo",
       canAutoInstall: false,
       cannotInstallReason: "Running from a Git repository checkout (.git detected). Update via git pull && npm run build && agy plugin install ."
     };
   }
-  const normalized = path5.resolve(pluginRoot).replace(/\\/g, "/");
+  const normalized = path6.resolve(pluginRoot).replace(/\\/g, "/");
   const inStandardPluginsDir = normalized.includes("/.gemini/config/plugins/") || normalized.includes("/.agents/plugins/") || normalized.includes("/.agent/plugins/") || normalized.includes("/_agents/plugins/") || normalized.includes("/_agent/plugins/");
   if (Boolean(process.env.PLUGIN_ROOT || process.env.PI_PARTNER_PLUGIN_ROOT) || inStandardPluginsDir) {
     return { installKind: "installed-plugin", canAutoInstall: true };
@@ -993,7 +1584,7 @@ function parseSha256Sums(content, assetName) {
     if (!match) continue;
     const digest = match[1].toLowerCase();
     const target = match[2].trim().replace(/\\/g, "/");
-    if (path5.posix.basename(target) === assetName) {
+    if (path6.posix.basename(target) === assetName) {
       return digest;
     }
   }
@@ -1203,14 +1794,14 @@ function assertNoUnsafeFiles(dir) {
   const stack = [dir];
   while (stack.length > 0) {
     const current = stack.pop();
-    for (const entry of fs5.readdirSync(current)) {
-      const full = path5.join(current, entry);
-      const stat = fs5.lstatSync(full);
+    for (const entry of fs6.readdirSync(current)) {
+      const full = path6.join(current, entry);
+      const stat = fs6.lstatSync(full);
       if (stat.isSymbolicLink()) {
-        throw new Error(`Refusing archive containing symbolic link: ${path5.relative(dir, full)}`);
+        throw new Error(`Refusing archive containing symbolic link: ${path6.relative(dir, full)}`);
       }
       if (stat.isFIFO() || stat.isCharacterDevice() || stat.isBlockDevice() || stat.isSocket()) {
-        throw new Error(`Refusing archive containing special file: ${path5.relative(dir, full)}`);
+        throw new Error(`Refusing archive containing special file: ${path6.relative(dir, full)}`);
       }
       if (stat.isDirectory()) {
         stack.push(full);
@@ -1219,13 +1810,13 @@ function assertNoUnsafeFiles(dir) {
   }
 }
 function resolveExtractedPluginDir(extractDir) {
-  if (fs5.existsSync(path5.join(extractDir, "plugin.json"))) {
+  if (fs6.existsSync(path6.join(extractDir, "plugin.json"))) {
     return extractDir;
   }
-  const entries = fs5.readdirSync(extractDir).filter((name) => !name.startsWith("._"));
+  const entries = fs6.readdirSync(extractDir).filter((name) => !name.startsWith("._"));
   if (entries.length === 1) {
-    const candidate = path5.join(extractDir, entries[0]);
-    if (fs5.lstatSync(candidate).isDirectory() && fs5.existsSync(path5.join(candidate, "plugin.json"))) {
+    const candidate = path6.join(extractDir, entries[0]);
+    if (fs6.lstatSync(candidate).isDirectory() && fs6.existsSync(path6.join(candidate, "plugin.json"))) {
       return candidate;
     }
   }
@@ -1238,14 +1829,14 @@ function validateExtractedBundle(pluginDir) {
     throw new Error(`Invalid extracted plugin.json manifest (name=${manifest.name}, version=${manifest.version}).`);
   }
   for (const rel of REQUIRED_PLUGIN_FILES) {
-    const full = path5.join(pluginDir, rel);
-    if (!fs5.existsSync(full) || !fs5.lstatSync(full).isFile()) {
+    const full = path6.join(pluginDir, rel);
+    if (!fs6.existsSync(full) || !fs6.lstatSync(full).isFile()) {
       throw new Error(`Invalid release archive: missing required file ${rel}`);
     }
   }
   if (process.platform !== "win32") {
-    fs5.chmodSync(path5.join(pluginDir, "dist", "mcp-server.mjs"), 493);
-    fs5.chmodSync(path5.join(pluginDir, "scripts", "hook-bridge.mjs"), 493);
+    fs6.chmodSync(path6.join(pluginDir, "dist", "mcp-server.mjs"), 493);
+    fs6.chmodSync(path6.join(pluginDir, "scripts", "hook-bridge.mjs"), 493);
   }
   return manifest;
 }
@@ -1296,13 +1887,13 @@ async function installUpdate(opts) {
       throw new Error("Latest release is missing SHA256SUMS.txt; refusing unverified upgrade.");
     }
     const userAgent = `pi-partner/${check.currentVersion}`;
-    const stagingDir = path5.join(
+    const stagingDir = path6.join(
       getDataDir(),
       "updates",
       "staging",
       `${Date.now()}-${process.pid}-${crypto.randomUUID().slice(0, 8)}`
     );
-    fs5.mkdirSync(stagingDir, { recursive: true });
+    fs6.mkdirSync(stagingDir, { recursive: true });
     try {
       const sumsBuf = await fetchWithAllowedRedirects(check.sha256Url, check.repo, userAgent, MAX_SHA256_BYTES);
       const expectedSha256 = parseSha256Sums(sumsBuf.toString("utf8"), check.assetName);
@@ -1314,11 +1905,11 @@ async function installUpdate(opts) {
       if (!crypto.timingSafeEqual(Buffer.from(actualSha256, "hex"), Buffer.from(expectedSha256, "hex"))) {
         throw new Error(`SHA-256 checksum mismatch for ${check.assetName}.`);
       }
-      const archivePath = path5.join(stagingDir, path5.basename(check.assetName));
-      fs5.writeFileSync(archivePath, archiveBuf);
+      const archivePath = path6.join(stagingDir, path6.basename(check.assetName));
+      fs6.writeFileSync(archivePath, archiveBuf);
       assertSafeTarListing(archivePath);
-      const extractDir = path5.join(stagingDir, "extracted");
-      fs5.mkdirSync(extractDir, { recursive: true });
+      const extractDir = path6.join(stagingDir, "extracted");
+      fs6.mkdirSync(extractDir, { recursive: true });
       execFileSync2("tar", ["-xzf", archivePath, "-C", extractDir], {
         timeout: 6e4,
         maxBuffer: 20 * 1024 * 1024
@@ -1334,37 +1925,37 @@ async function installUpdate(opts) {
         });
         method = "agy-cli";
       } else if (check.installKind === "installed-plugin") {
-        if (fs5.existsSync(path5.join(check.pluginRoot, ".git"))) {
+        if (fs6.existsSync(path6.join(check.pluginRoot, ".git"))) {
           throw new Error("Refusing direct-swap upgrade on a Git repository checkout.");
         }
-        const parentDir = path5.dirname(check.pluginRoot);
-        fs5.mkdirSync(parentDir, { recursive: true });
+        const parentDir = path6.dirname(check.pluginRoot);
+        fs6.mkdirSync(parentDir, { recursive: true });
         const suffix = `${Date.now()}-${process.pid}-${crypto.randomUUID().slice(0, 6)}`;
-        const siblingNew = path5.join(parentDir, `.pi-partner-new-${suffix}`);
-        const siblingBackup = path5.join(parentDir, `.pi-partner-backup-${suffix}`);
-        fs5.cpSync(extractedPluginDir, siblingNew, { recursive: true, preserveTimestamps: true });
+        const siblingNew = path6.join(parentDir, `.pi-partner-new-${suffix}`);
+        const siblingBackup = path6.join(parentDir, `.pi-partner-backup-${suffix}`);
+        fs6.cpSync(extractedPluginDir, siblingNew, { recursive: true, preserveTimestamps: true });
         if (process.platform !== "win32") {
-          fs5.chmodSync(path5.join(siblingNew, "dist", "mcp-server.mjs"), 493);
-          fs5.chmodSync(path5.join(siblingNew, "scripts", "hook-bridge.mjs"), 493);
+          fs6.chmodSync(path6.join(siblingNew, "dist", "mcp-server.mjs"), 493);
+          fs6.chmodSync(path6.join(siblingNew, "scripts", "hook-bridge.mjs"), 493);
         }
-        const hadExisting = fs5.existsSync(check.pluginRoot);
+        const hadExisting = fs6.existsSync(check.pluginRoot);
         try {
           if (hadExisting) {
-            fs5.renameSync(check.pluginRoot, siblingBackup);
+            fs6.renameSync(check.pluginRoot, siblingBackup);
           }
           try {
-            fs5.renameSync(siblingNew, check.pluginRoot);
+            fs6.renameSync(siblingNew, check.pluginRoot);
           } catch (swapErr) {
-            if (hadExisting && fs5.existsSync(siblingBackup) && !fs5.existsSync(check.pluginRoot)) {
+            if (hadExisting && fs6.existsSync(siblingBackup) && !fs6.existsSync(check.pluginRoot)) {
               try {
-                fs5.renameSync(siblingBackup, check.pluginRoot);
+                fs6.renameSync(siblingBackup, check.pluginRoot);
               } catch {
               }
             }
             throw swapErr;
           }
         } catch (err) {
-          fs5.rmSync(siblingNew, { recursive: true, force: true });
+          fs6.rmSync(siblingNew, { recursive: true, force: true });
           const code = err?.code;
           if (code === "EBUSY" || code === "EPERM") {
             throw new Error(
@@ -1374,7 +1965,7 @@ async function installUpdate(opts) {
           throw err;
         }
         if (hadExisting) {
-          fs5.rmSync(siblingBackup, { recursive: true, force: true });
+          fs6.rmSync(siblingBackup, { recursive: true, force: true });
         }
         method = "direct-swap";
       } else {
@@ -1393,7 +1984,7 @@ async function installUpdate(opts) {
         restartHint: "Restart the MCP server via Customizations > Installed > Pi Partner > MCP > \u22EE > Restart (or restart Antigravity App if skills, rules, or hooks changed)."
       };
     } finally {
-      fs5.rmSync(stagingDir, { recursive: true, force: true });
+      fs6.rmSync(stagingDir, { recursive: true, force: true });
     }
   } finally {
     installInProgress = false;
@@ -1401,7 +1992,7 @@ async function installUpdate(opts) {
 }
 
 // src/server.ts
-var uiDir = path6.resolve(import.meta.dirname, "ui");
+var uiDir = path7.resolve(import.meta.dirname, "ui");
 var hub = new SessionHub();
 var server = new McpServer({
   name: "pi-partner",
@@ -1425,7 +2016,7 @@ function registerHtmlUi(name, uri, file) {
       {
         uri,
         mimeType: RESOURCE_MIME_TYPE,
-        text: fs6.readFileSync(path6.join(uiDir, file), "utf8")
+        text: fs7.readFileSync(path7.join(uiDir, file), "utf8")
       }
     ]
   }));
@@ -1542,18 +2133,31 @@ registerAppTool(
     }
   },
   async ({ conversationId }) => {
-    const sessions = hub.listSessions();
+    const [sessions, modelsSnapshot] = await Promise.all([
+      hub.listSessions(),
+      hub.getModelsSnapshot({ includeDisabled: true })
+    ]);
     const active = hub.getStatus(conversationId);
     const version = getRunningVersion();
     return {
       content: [
         {
           type: "text",
-          text: `Pi Partner Dashboard v${version} (${sessions.length} session(s)).${active ? `
+          text: `Pi Partner Dashboard v${version} (${sessions.length} session(s), default=${modelsSnapshot.defaultModel ?? "none"}, enabled=${modelsSnapshot.enabledCount}/${modelsSnapshot.totalCount}).${active ? `
 ${formatRunText(active)}` : ""}`
         }
       ],
-      structuredContent: { version, sessions, active }
+      structuredContent: {
+        version,
+        sessions,
+        active,
+        models: modelsSnapshot.models,
+        defaultModel: modelsSnapshot.defaultModel,
+        defaultSource: modelsSnapshot.defaultSource,
+        defaultThinkingLevel: modelsSnapshot.defaultThinkingLevel,
+        enabledCount: modelsSnapshot.enabledCount,
+        totalCount: modelsSnapshot.totalCount
+      }
     };
   }
 );
@@ -1569,7 +2173,7 @@ server.registerTool(
   },
   async ({ action, conversationId }) => {
     if (action === "list") {
-      const sessions = hub.listSessions();
+      const sessions = await hub.listSessions();
       return {
         content: [{ type: "text", text: JSON.stringify(sessions, null, 2) }],
         structuredContent: { sessions }
@@ -1596,33 +2200,130 @@ server.registerTool(
     };
   }
 );
+function formatModelsListText(snapshot, includeDisabled) {
+  const lines = [];
+  const defLabel = snapshot.defaultModel ? `${snapshot.defaultModel} (${snapshot.defaultSource}, thinking=${snapshot.defaultThinkingLevel})` : "none";
+  lines.push(`Default: ${defLabel}`);
+  lines.push(`Enabled: ${snapshot.enabledCount}/${snapshot.totalCount}`);
+  if (snapshot.models.length === 0) {
+    lines.push(
+      snapshot.totalCount > 0 ? "No enabled models. Pass includeDisabled=true or enable models with action='set_enabled'." : "No configured models found."
+    );
+    return lines.join("\n");
+  }
+  for (const m of snapshot.models) {
+    const tags = [];
+    if (m.isDefault) tags.push("default");
+    if (includeDisabled) tags.push(m.enabled ? "enabled" : "disabled");
+    const suffix = tags.length > 0 ? ` [${tags.join(", ")}]` : "";
+    lines.push(`${m.key}${suffix}`);
+  }
+  const hiddenDisabled = snapshot.totalCount - snapshot.enabledCount;
+  if (!includeDisabled && hiddenDisabled > 0) {
+    lines.push(`(${hiddenDisabled} disabled model(s) hidden; pass includeDisabled=true to show all)`);
+  }
+  return lines.join("\n");
+}
 server.registerTool(
   "models",
   {
     title: "Manage Pi Partner Models",
-    description: "List available models from ~/.pi/agent/ or switch the active model and thinking level for a conversation.",
+    description: "List models from ~/.pi/agent/, configure the global default model/thinking level, set or clear a per-conversation model override, or enable/disable models in the model list.",
     inputSchema: {
-      action: z.enum(["list", "set"]),
-      conversationId: z.string().optional(),
-      provider: z.string().optional(),
-      model: z.string().optional(),
-      thinkingLevel: thinkingEnum.optional()
+      action: z.enum(["list", "set_default", "set", "use_default", "set_enabled"]),
+      conversationId: z.string().optional().describe("Conversation UUID (used for action='set' and 'use_default')"),
+      provider: z.string().optional().describe("Pi provider ID"),
+      model: z.string().optional().describe("Model ID or provider/model key"),
+      thinkingLevel: thinkingEnum.optional().describe("Thinking level override or default"),
+      includeDisabled: z.boolean().optional().describe("Include disabled models when action='list'"),
+      enabled: z.boolean().optional().describe("Enable/disable target model or provider for action='set_enabled'"),
+      enable: z.array(z.string()).optional().describe("Model keys/IDs to enable for action='set_enabled'"),
+      disable: z.array(z.string()).optional().describe("Model keys/IDs to disable for action='set_enabled'"),
+      enabledModels: z.array(z.string()).optional().describe("Exact allowlist of model keys/IDs to keep enabled"),
+      disabledModels: z.array(z.string()).optional().describe("Exact list of model keys/IDs to disable")
     }
   },
-  async ({ action, conversationId, provider, model, thinkingLevel }) => {
+  async ({
+    action,
+    conversationId,
+    provider,
+    model,
+    thinkingLevel,
+    includeDisabled,
+    enabled,
+    enable,
+    disable,
+    enabledModels,
+    disabledModels
+  }) => {
     if (action === "list") {
-      const models = await hub.listModels();
+      const snapshot = await hub.getModelsSnapshot({ includeDisabled });
       return {
-        content: [{ type: "text", text: models.map((m) => `${m.provider}/${m.id}`).join("\n") || "No configured models found." }],
-        structuredContent: { models }
+        content: [{ type: "text", text: formatModelsListText(snapshot, includeDisabled) }],
+        structuredContent: snapshot
       };
     }
-    if (!provider || !model) {
-      throw new Error("Both provider and model are required for models action='set'.");
+    if (action === "set_default") {
+      const res2 = await hub.setDefaultModel({ provider, model, thinkingLevel });
+      const autoNote = res2.autoEnabled ? " (auto-enabled in model list)" : "";
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Global default model set to ${res2.defaultModel ?? "none"} (thinking=${res2.defaultThinkingLevel})${autoNote}.`
+          }
+        ],
+        structuredContent: res2
+      };
     }
-    const res = await hub.setModel(conversationId, provider, model, thinkingLevel);
+    if (action === "set") {
+      if (!model) {
+        throw new Error("model (with optional provider or provider/model key) is required for models action='set'.");
+      }
+      const res2 = await hub.setModel(conversationId, provider, model, thinkingLevel);
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Switched conversation ${res2.conversationId} to custom override ${res2.model} (thinking=${res2.thinkingLevel}).`
+          }
+        ],
+        structuredContent: res2
+      };
+    }
+    if (action === "use_default") {
+      const res2 = await hub.clearSessionModel(conversationId);
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Conversation ${res2.conversationId} now follows global default ${res2.model ?? "none"} (thinking=${res2.thinkingLevel}).`
+          }
+        ],
+        structuredContent: res2
+      };
+    }
+    const res = await hub.setEnabledModels({
+      provider,
+      model,
+      enabled,
+      enable,
+      disable,
+      enabledModels,
+      disabledModels
+    });
+    const notes = [];
+    if (res.defaultChangedTo === null) notes.push("global default cleared (no enabled models left)");
+    else if (res.defaultChangedTo) notes.push(`global default switched to ${res.defaultChangedTo}`);
+    if (res.clearedOverrides.length > 0) notes.push(`cleared ${res.clearedOverrides.length} session override(s)`);
+    const suffix = notes.length > 0 ? ` (${notes.join("; ")})` : "";
     return {
-      content: [{ type: "text", text: `Switched ${res.conversationId} to ${res.model} (thinking=${res.thinkingLevel}).` }],
+      content: [
+        {
+          type: "text",
+          text: `Updated enabled models: ${res.enabledCount}/${res.totalCount} enabled${suffix}.`
+        }
+      ],
       structuredContent: res
     };
   }

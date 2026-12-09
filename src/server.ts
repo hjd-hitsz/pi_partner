@@ -5,7 +5,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { SessionHub } from "./session-hub.js";
-import type { RunState, UpdateCheckResult } from "./types.js";
+import type { ModelsSnapshot, RunState, UpdateCheckResult } from "./types.js";
 import { checkForUpdate, getRunningVersion, installUpdate } from "./updater.js";
 
 const uiDir = path.resolve(import.meta.dirname, "ui");
@@ -159,17 +159,30 @@ registerAppTool(
 		},
 	},
 	async ({ conversationId }) => {
-		const sessions = hub.listSessions();
+		const [sessions, modelsSnapshot] = await Promise.all([
+			hub.listSessions(),
+			hub.getModelsSnapshot({ includeDisabled: true }),
+		]);
 		const active = hub.getStatus(conversationId);
 		const version = getRunningVersion();
 		return {
 			content: [
 				{
 					type: "text",
-					text: `Pi Partner Dashboard v${version} (${sessions.length} session(s)).${active ? `\n${formatRunText(active)}` : ""}`,
+					text: `Pi Partner Dashboard v${version} (${sessions.length} session(s), default=${modelsSnapshot.defaultModel ?? "none"}, enabled=${modelsSnapshot.enabledCount}/${modelsSnapshot.totalCount}).${active ? `\n${formatRunText(active)}` : ""}`,
 				},
 			],
-			structuredContent: { version, sessions, active },
+			structuredContent: {
+				version,
+				sessions,
+				active,
+				models: modelsSnapshot.models,
+				defaultModel: modelsSnapshot.defaultModel,
+				defaultSource: modelsSnapshot.defaultSource,
+				defaultThinkingLevel: modelsSnapshot.defaultThinkingLevel,
+				enabledCount: modelsSnapshot.enabledCount,
+				totalCount: modelsSnapshot.totalCount,
+			},
 		};
 	},
 );
@@ -186,7 +199,7 @@ server.registerTool(
 	},
 	async ({ action, conversationId }) => {
 		if (action === "list") {
-			const sessions = hub.listSessions();
+			const sessions = await hub.listSessions();
 			return {
 				content: [{ type: "text", text: JSON.stringify(sessions, null, 2) }],
 				structuredContent: { sessions },
@@ -214,34 +227,137 @@ server.registerTool(
 	},
 );
 
+function formatModelsListText(snapshot: ModelsSnapshot, includeDisabled?: boolean): string {
+	const lines: string[] = [];
+	const defLabel = snapshot.defaultModel
+		? `${snapshot.defaultModel} (${snapshot.defaultSource}, thinking=${snapshot.defaultThinkingLevel})`
+		: "none";
+	lines.push(`Default: ${defLabel}`);
+	lines.push(`Enabled: ${snapshot.enabledCount}/${snapshot.totalCount}`);
+	if (snapshot.models.length === 0) {
+		lines.push(
+			snapshot.totalCount > 0
+				? "No enabled models. Pass includeDisabled=true or enable models with action='set_enabled'."
+				: "No configured models found.",
+		);
+		return lines.join("\n");
+	}
+	for (const m of snapshot.models) {
+		const tags: string[] = [];
+		if (m.isDefault) tags.push("default");
+		if (includeDisabled) tags.push(m.enabled ? "enabled" : "disabled");
+		const suffix = tags.length > 0 ? ` [${tags.join(", ")}]` : "";
+		lines.push(`${m.key}${suffix}`);
+	}
+	const hiddenDisabled = snapshot.totalCount - snapshot.enabledCount;
+	if (!includeDisabled && hiddenDisabled > 0) {
+		lines.push(`(${hiddenDisabled} disabled model(s) hidden; pass includeDisabled=true to show all)`);
+	}
+	return lines.join("\n");
+}
+
 server.registerTool(
 	"models",
 	{
 		title: "Manage Pi Partner Models",
-		description: "List available models from ~/.pi/agent/ or switch the active model and thinking level for a conversation.",
+		description:
+			"List models from ~/.pi/agent/, configure the global default model/thinking level, set or clear a per-conversation model override, or enable/disable models in the model list.",
 		inputSchema: {
-			action: z.enum(["list", "set"]),
-			conversationId: z.string().optional(),
-			provider: z.string().optional(),
-			model: z.string().optional(),
-			thinkingLevel: thinkingEnum.optional(),
+			action: z.enum(["list", "set_default", "set", "use_default", "set_enabled"]),
+			conversationId: z.string().optional().describe("Conversation UUID (used for action='set' and 'use_default')"),
+			provider: z.string().optional().describe("Pi provider ID"),
+			model: z.string().optional().describe("Model ID or provider/model key"),
+			thinkingLevel: thinkingEnum.optional().describe("Thinking level override or default"),
+			includeDisabled: z.boolean().optional().describe("Include disabled models when action='list'"),
+			enabled: z.boolean().optional().describe("Enable/disable target model or provider for action='set_enabled'"),
+			enable: z.array(z.string()).optional().describe("Model keys/IDs to enable for action='set_enabled'"),
+			disable: z.array(z.string()).optional().describe("Model keys/IDs to disable for action='set_enabled'"),
+			enabledModels: z.array(z.string()).optional().describe("Exact allowlist of model keys/IDs to keep enabled"),
+			disabledModels: z.array(z.string()).optional().describe("Exact list of model keys/IDs to disable"),
 		},
 	},
-	async ({ action, conversationId, provider, model, thinkingLevel }) => {
+	async ({
+		action,
+		conversationId,
+		provider,
+		model,
+		thinkingLevel,
+		includeDisabled,
+		enabled,
+		enable,
+		disable,
+		enabledModels,
+		disabledModels,
+	}) => {
 		if (action === "list") {
-			const models = await hub.listModels();
+			const snapshot = await hub.getModelsSnapshot({ includeDisabled });
 			return {
-				content: [{ type: "text", text: models.map((m) => `${m.provider}/${m.id}`).join("\n") || "No configured models found." }],
-				structuredContent: { models },
+				content: [{ type: "text", text: formatModelsListText(snapshot, includeDisabled) }],
+				structuredContent: snapshot as unknown as Record<string, unknown>,
 			};
 		}
-		if (!provider || !model) {
-			throw new Error("Both provider and model are required for models action='set'.");
+		if (action === "set_default") {
+			const res = await hub.setDefaultModel({ provider, model, thinkingLevel });
+			const autoNote = res.autoEnabled ? " (auto-enabled in model list)" : "";
+			return {
+				content: [
+					{
+						type: "text",
+						text: `Global default model set to ${res.defaultModel ?? "none"} (thinking=${res.defaultThinkingLevel})${autoNote}.`,
+					},
+				],
+				structuredContent: res as unknown as Record<string, unknown>,
+			};
 		}
-		const res = await hub.setModel(conversationId, provider, model, thinkingLevel);
+		if (action === "set") {
+			if (!model) {
+				throw new Error("model (with optional provider or provider/model key) is required for models action='set'.");
+			}
+			const res = await hub.setModel(conversationId, provider, model, thinkingLevel);
+			return {
+				content: [
+					{
+						type: "text",
+						text: `Switched conversation ${res.conversationId} to custom override ${res.model} (thinking=${res.thinkingLevel}).`,
+					},
+				],
+				structuredContent: res as unknown as Record<string, unknown>,
+			};
+		}
+		if (action === "use_default") {
+			const res = await hub.clearSessionModel(conversationId);
+			return {
+				content: [
+					{
+						type: "text",
+						text: `Conversation ${res.conversationId} now follows global default ${res.model ?? "none"} (thinking=${res.thinkingLevel}).`,
+					},
+				],
+				structuredContent: res as unknown as Record<string, unknown>,
+			};
+		}
+		const res = await hub.setEnabledModels({
+			provider,
+			model,
+			enabled,
+			enable,
+			disable,
+			enabledModels,
+			disabledModels,
+		});
+		const notes: string[] = [];
+		if (res.defaultChangedTo === null) notes.push("global default cleared (no enabled models left)");
+		else if (res.defaultChangedTo) notes.push(`global default switched to ${res.defaultChangedTo}`);
+		if (res.clearedOverrides.length > 0) notes.push(`cleared ${res.clearedOverrides.length} session override(s)`);
+		const suffix = notes.length > 0 ? ` (${notes.join("; ")})` : "";
 		return {
-			content: [{ type: "text", text: `Switched ${res.conversationId} to ${res.model} (thinking=${res.thinkingLevel}).` }],
-			structuredContent: res,
+			content: [
+				{
+					type: "text",
+					text: `Updated enabled models: ${res.enabledCount}/${res.totalCount} enabled${suffix}.`,
+				},
+			],
+			structuredContent: res as unknown as Record<string, unknown>,
 		};
 	},
 );
