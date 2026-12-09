@@ -46,6 +46,14 @@ check(Boolean(mcp.mcpServers && typeof mcp.mcpServers === "object"), "mcp_config
 for (const [key, cfg] of Object.entries(mcp.mcpServers || {})) {
 	check(Boolean(cfg.command || cfg.serverUrl || cfg.url), `mcpServers.${key} missing command or url`);
 	check(!("PLUGIN_ROOT" in (cfg.env || {})) && !("PLUGIN_DATA" in (cfg.env || {})), `mcpServers.${key}.env must not duplicate PLUGIN_ROOT/PLUGIN_DATA`);
+	for (const [toolName, toolCfg] of Object.entries(cfg.tools || {})) {
+		if (toolCfg && typeof toolCfg === "object" && "background" in toolCfg && toolCfg.background !== undefined) {
+			check(
+				toolCfg.background === "off" || toolCfg.background === "always",
+				`mcpServers.${key}.tools.${toolName}.background must be "off" or "always"`,
+			);
+		}
+	}
 }
 
 const hooks = JSON.parse(fs.readFileSync(path.join(root, "hooks.json"), "utf8"));
@@ -78,6 +86,30 @@ for (const file of fs.readdirSync(rulesDir)) {
 	if (file === "AGENTS.md" || file === "GEMINI.md") continue;
 	const md = fs.readFileSync(path.join(rulesDir, file), "utf8");
 	check(/^---\r?\ntrigger:\s*(always_on|model_decision|glob|manual)/m.test(md), `rules/${file} missing valid trigger frontmatter`);
+}
+
+const agentsDir = path.join(root, "agents");
+if (fs.existsSync(agentsDir)) {
+	for (const entry of fs.readdirSync(agentsDir)) {
+		if (!entry.endsWith(".md")) continue;
+		const base = entry.slice(0, -3);
+		const md = fs.readFileSync(path.join(agentsDir, entry), "utf8");
+		const m = md.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+		check(Boolean(m), `agents/${entry} missing YAML frontmatter`);
+		if (m) {
+			const fm = m[1];
+			check(new RegExp(`^name:\\s*${base}\\s*$`, "m").test(fm), `agents/${entry} frontmatter name must match filename (${base})`);
+			check(/^description:\s*\S+/m.test(fm), `agents/${entry} missing non-empty description`);
+			const mainMatch = fm.match(/^mainAgent:\s*(.+)$/m);
+			if (mainMatch) {
+				check(/^(true|false)\s*$/.test(mainMatch[1].trim()), `agents/${entry} mainAgent must be a boolean`);
+			}
+			const subMatch = fm.match(/^subagent:\s*(.+)$/m);
+			if (subMatch) {
+				check(/^(true|false)\s*$/.test(subMatch[1].trim()), `agents/${entry} subagent must be a boolean`);
+			}
+		}
+	}
 }
 
 for (const built of ["dist/mcp-server.mjs", "dist/ui/run-card.html", "dist/ui/dashboard.html"]) {

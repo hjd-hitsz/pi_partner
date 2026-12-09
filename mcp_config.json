@@ -6,9 +6,9 @@
       "env": {
         "PI_PARTNER_DATA_DIR": "${PLUGIN_DATA}"
       },
-      "timeoutSeconds": 600,
+      "timeoutSeconds": -1,
       "tools": {
-        "execute": { "eager": true },
+        "execute": { "eager": true, "background": "always" },
         "status": { "eager": true },
         "steer": { "eager": true },
         "abort": { "eager": true }

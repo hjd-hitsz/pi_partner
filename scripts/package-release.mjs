@@ -14,6 +14,7 @@ const REQUIRED_BUILT_FILES = [
 
 const RUNTIME_FILES = ["plugin.json", "mcp_config.json", "hooks.json", "package.json", "README.md", "README.zh-CN.md"];
 const RUNTIME_DIRS = ["assets", "rules", "skills", "dist"];
+const OPTIONAL_RUNTIME_DIRS = ["agents"];
 
 function removeSymlinksSafely(stageDir) {
 	const realStage = fs.realpathSync(stageDir);
@@ -126,6 +127,13 @@ export async function packageRelease(options = {}) {
 				throw new Error(`Missing required runtime directory: ${dir}`);
 			}
 			fs.cpSync(src, path.join(stageDir, dir), { recursive: true });
+		}
+
+		for (const dir of OPTIONAL_RUNTIME_DIRS) {
+			const src = path.join(root, dir);
+			if (fs.existsSync(src)) {
+				fs.cpSync(src, path.join(stageDir, dir), { recursive: true });
+			}
 		}
 
 		fs.mkdirSync(path.join(stageDir, "scripts"), { recursive: true });

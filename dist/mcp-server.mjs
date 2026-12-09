@@ -902,6 +902,9 @@ var SessionHub = class {
     return { cid, cwd, session, delta };
   }
   async execute(params) {
+    if (params.signal?.aborted) {
+      throw new Error("Pi Partner execution was aborted before start.");
+    }
     const { cid, cwd, session, delta } = await this.syncAndOpen(params);
     const runId = randomUUID().slice(0, 8);
     const logPath = path5.join(this.paths.logsDir, `${runId}.log`);
@@ -927,6 +930,26 @@ var SessionHub = class {
     const log = (line) => logStream.write(`[${(/* @__PURE__ */ new Date()).toISOString()}] ${line}
 `);
     log(`RUN ${runId} cid=${cid} cwd=${cwd} model=${run.model} syncedSteps=${run.syncedSteps}`);
+    let progressStep = 0;
+    const emitProgress = (message) => {
+      if (!params.onProgress) return;
+      try {
+        params.onProgress({ progress: progressStep, message });
+      } catch {
+      }
+    };
+    emitProgress(`Started Pi Partner run ${runId} (${run.model ?? "default"})`);
+    const onSignalAbort = () => {
+      log(`SIGNAL_ABORT cid=${cid} runId=${runId}`);
+      void this.abort(cid).catch(() => void 0);
+    };
+    if (params.signal) {
+      if (params.signal.aborted) {
+        onSignalAbort();
+      } else {
+        params.signal.addEventListener("abort", onSignalAbort, { once: true });
+      }
+    }
     let assistantAborted = false;
     const unsub = session.subscribe((event) => {
       if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") {
@@ -944,6 +967,8 @@ var SessionHub = class {
           status: "running",
           startedAt: (/* @__PURE__ */ new Date()).toISOString()
         });
+        progressStep++;
+        emitProgress(`Running ${event.toolName}: ${summarize(args, 120)}`);
         log(`TOOL_START ${event.toolName} ${preview}`);
       } else if (event.type === "tool_execution_end") {
         const item = run.toolTrace.find((t) => t.id === event.toolCallId);
@@ -953,6 +978,7 @@ var SessionHub = class {
           item.resultPreview = resPreview;
           item.endedAt = (/* @__PURE__ */ new Date()).toISOString();
         }
+        emitProgress(`Finished ${event.toolName} (${event.isError ? "error" : "ok"})`);
         log(`TOOL_END ${event.toolName} error=${event.isError} ${resPreview}`);
       } else if (event.type === "message_end" && event.message.role === "assistant") {
         const msg = event.message;
@@ -969,7 +995,11 @@ var SessionHub = class {
     });
     const runPromise = (async () => {
       try {
-        await session.prompt(params.task, { expandPromptTemplates: false });
+        if (params.signal?.aborted) {
+          run.status = "aborted";
+        } else {
+          await session.prompt(params.task, { expandPromptTemplates: false });
+        }
         run.outputText = session.getLastAssistantText() || run.outputText;
         run.modifiedFiles = collectModifiedFiles(cwd, touchedByPi);
         if (run.status === "running") {
@@ -982,14 +1012,28 @@ ${run.outputText}`);
         run.error = err instanceof Error ? err.message : String(err);
         log(`ERROR ${run.error}`);
       } finally {
+        params.signal?.removeEventListener("abort", onSignalAbort);
         run.endedAt = (/* @__PURE__ */ new Date()).toISOString();
+        emitProgress(`Completed run ${runId} [${run.status}]`);
         unsub();
         logStream.end();
       }
     })();
     if (params.mode === "async") return structuredClone(run);
-    const waitMs = Math.max(1, params.waitSeconds ?? 240) * 1e3;
-    await Promise.race([runPromise, new Promise((resolve) => setTimeout(resolve, waitMs))]);
+    if (params.waitSeconds !== void 0) {
+      const waitMs = Math.max(1, params.waitSeconds) * 1e3;
+      let timer;
+      await Promise.race([
+        runPromise,
+        new Promise((resolve) => {
+          timer = setTimeout(resolve, waitMs);
+        })
+      ]).finally(() => {
+        if (timer !== void 0) clearTimeout(timer);
+      });
+      return structuredClone(run);
+    }
+    await runPromise;
     return structuredClone(run);
   }
   getStatus(conversationId, runId) {
@@ -1994,10 +2038,21 @@ async function installUpdate(opts) {
 // src/server.ts
 var uiDir = path7.resolve(import.meta.dirname, "ui");
 var hub = new SessionHub();
-var server = new McpServer({
-  name: "pi-partner",
-  version: getRunningVersion()
-});
+var server = new McpServer(
+  {
+    name: "pi-partner",
+    version: getRunningVersion()
+  },
+  {
+    instructions: [
+      "Pi Partner delegates workspace coding, refactoring, bug fixes, test creation, and build/test verification to the user's configured local Pi Coding Agent models.",
+      "- For workspace edits or build/test loops, delegate via `execute` (`mcp_pi-partner_pi_execute`) rather than editing files directly (load the `pi-delegate` skill for structured complex tasks).",
+      "- `execute` runs automatically as a native Antigravity background task until full completion: omit `mode` and `waitSeconds`, end your turn after calling `execute`, and wait for automatic wakeup. NEVER use timers (`schedule`) or loops to poll `status`.",
+      "- Use `steer`, `abort`, or `status` only when the user explicitly asks to redirect, cancel, or inspect an active run.",
+      "- Use `monitor`, `models`, or `sessions` (or load the `pi-monitor` skill) when the user asks to open the dashboard, switch local models/thinking levels, inspect synced context, manage sessions, or check plugin updates."
+    ].join("\n")
+  }
+);
 function formatRunText(run) {
   const lines = [
     `Run ${run.runId} [${run.status}] (${run.model ?? "unknown"}, thinking=${run.thinkingLevel ?? "off"})`,
@@ -2029,13 +2084,15 @@ registerAppTool(
   "execute",
   {
     title: "Execute in Pi Partner",
-    description: "Sync active Antigravity context into Pi SessionManager and execute a coding task with the user's configured Pi model.",
+    description: "Sync active Antigravity context into Pi SessionManager and execute a coding task with the user's configured Pi model. Runs automatically as a native background task until completion\u2014do NOT set timers or poll status; yield the turn and wait for automatic wakeup.",
     inputSchema: {
       task: z.string().min(1).describe("Scoped implementation or verification prompt for Pi"),
       conversationId: z.string().optional().describe("Antigravity conversation UUID (auto-injected by hook)"),
       cwd: z.string().optional().describe("Workspace directory override"),
-      mode: z.enum(["sync", "async"]).optional().describe("sync waits up to waitSeconds; async returns immediately with runId"),
-      waitSeconds: z.number().int().min(1).max(540).optional().describe("Sync wait timeout before detaching to running state (default 240)"),
+      mode: z.enum(["sync", "async"]).optional().describe(
+        "Omit by default (runs to completion inside Antigravity's native background task). Only pass 'async' on non-Antigravity hosts lacking background MCP support."
+      ),
+      waitSeconds: z.number().int().min(1).max(3600).optional().describe("Optional explicit wait timeout in seconds before detaching; omit to wait until full completion."),
       provider: z.string().optional().describe("Optional Pi provider override"),
       model: z.string().optional().describe("Optional Pi model ID override"),
       thinkingLevel: thinkingEnum.optional().describe("Optional thinking level override"),
@@ -2045,8 +2102,23 @@ registerAppTool(
       ui: { resourceUri: "ui://pi-partner/run-card.html" }
     }
   },
-  async (args) => {
-    const run = await hub.execute(args);
+  async (args, extra) => {
+    const progressToken = extra._meta?.progressToken;
+    const onProgress = progressToken !== void 0 ? ({ progress, message }) => {
+      void extra.sendNotification({
+        method: "notifications/progress",
+        params: {
+          progressToken,
+          progress,
+          message
+        }
+      }).catch(() => void 0);
+    } : void 0;
+    const run = await hub.execute({
+      ...args,
+      signal: extra.signal,
+      onProgress
+    });
     return {
       content: [{ type: "text", text: formatRunText(run) }],
       structuredContent: run
@@ -2057,7 +2129,7 @@ server.registerTool(
   "status",
   {
     title: "Pi Partner Run Status",
-    description: "Check live or latest Pi Partner run status, tool trace, streamed output, modified files, and token usage.",
+    description: "Check live or latest Pi Partner run status, tool trace, streamed output, modified files, and token usage. Use for on-demand inspection only\u2014never poll in a timer loop while execute runs in the background.",
     inputSchema: {
       conversationId: z.string().optional(),
       runId: z.string().optional()

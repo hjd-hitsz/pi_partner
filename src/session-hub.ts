@@ -333,7 +333,12 @@ export class SessionHub {
 		model?: string;
 		thinkingLevel?: ThinkingLevel;
 		tools?: string[];
+		signal?: AbortSignal;
+		onProgress?: (info: { progress: number; message: string }) => void;
 	}): Promise<RunState> {
+		if (params.signal?.aborted) {
+			throw new Error("Pi Partner execution was aborted before start.");
+		}
 		const { cid, cwd, session, delta } = await this.syncAndOpen(params);
 		const runId = randomUUID().slice(0, 8);
 		const logPath = path.join(this.paths.logsDir, `${runId}.log`);
@@ -362,6 +367,29 @@ export class SessionHub {
 		const log = (line: string) => logStream.write(`[${new Date().toISOString()}] ${line}\n`);
 		log(`RUN ${runId} cid=${cid} cwd=${cwd} model=${run.model} syncedSteps=${run.syncedSteps}`);
 
+		let progressStep = 0;
+		const emitProgress = (message: string) => {
+			if (!params.onProgress) return;
+			try {
+				params.onProgress({ progress: progressStep, message });
+			} catch {
+				// Ignore progress notification transport failures
+			}
+		};
+		emitProgress(`Started Pi Partner run ${runId} (${run.model ?? "default"})`);
+
+		const onSignalAbort = () => {
+			log(`SIGNAL_ABORT cid=${cid} runId=${runId}`);
+			void this.abort(cid).catch(() => undefined);
+		};
+		if (params.signal) {
+			if (params.signal.aborted) {
+				onSignalAbort();
+			} else {
+				params.signal.addEventListener("abort", onSignalAbort, { once: true });
+			}
+		}
+
 		let assistantAborted = false;
 		const unsub = session.subscribe((event) => {
 			if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") {
@@ -379,6 +407,8 @@ export class SessionHub {
 					status: "running",
 					startedAt: new Date().toISOString(),
 				});
+				progressStep++;
+				emitProgress(`Running ${event.toolName}: ${summarize(args, 120)}`);
 				log(`TOOL_START ${event.toolName} ${preview}`);
 			} else if (event.type === "tool_execution_end") {
 				const item = run.toolTrace.find((t) => t.id === event.toolCallId);
@@ -388,6 +418,7 @@ export class SessionHub {
 					item.resultPreview = resPreview;
 					item.endedAt = new Date().toISOString();
 				}
+				emitProgress(`Finished ${event.toolName} (${event.isError ? "error" : "ok"})`);
 				log(`TOOL_END ${event.toolName} error=${event.isError} ${resPreview}`);
 			} else if (event.type === "message_end" && event.message.role === "assistant") {
 				const msg = event.message as AssistantMessage;
@@ -405,7 +436,11 @@ export class SessionHub {
 
 		const runPromise = (async () => {
 			try {
-				await session.prompt(params.task, { expandPromptTemplates: false });
+				if (params.signal?.aborted) {
+					run.status = "aborted";
+				} else {
+					await session.prompt(params.task, { expandPromptTemplates: false });
+				}
 				run.outputText = session.getLastAssistantText() || run.outputText;
 				run.modifiedFiles = collectModifiedFiles(cwd, touchedByPi);
 				if (run.status === "running") {
@@ -417,7 +452,9 @@ export class SessionHub {
 				run.error = err instanceof Error ? err.message : String(err);
 				log(`ERROR ${run.error}`);
 			} finally {
+				params.signal?.removeEventListener("abort", onSignalAbort);
 				run.endedAt = new Date().toISOString();
+				emitProgress(`Completed run ${runId} [${run.status}]`);
 				unsub();
 				logStream.end();
 			}
@@ -425,8 +462,21 @@ export class SessionHub {
 
 		if (params.mode === "async") return structuredClone(run);
 
-		const waitMs = Math.max(1, params.waitSeconds ?? 240) * 1000;
-		await Promise.race([runPromise, new Promise((resolve) => setTimeout(resolve, waitMs))]);
+		if (params.waitSeconds !== undefined) {
+			const waitMs = Math.max(1, params.waitSeconds) * 1000;
+			let timer: ReturnType<typeof setTimeout> | undefined;
+			await Promise.race([
+				runPromise,
+				new Promise<void>((resolve) => {
+					timer = setTimeout(resolve, waitMs);
+				}),
+			]).finally(() => {
+				if (timer !== undefined) clearTimeout(timer);
+			});
+			return structuredClone(run);
+		}
+
+		await runPromise;
 		return structuredClone(run);
 	}
 

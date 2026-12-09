@@ -23,6 +23,8 @@ let lang: Lang = getInitialLang();
 let currentRun: RunState | undefined;
 let polling = false;
 let timer: number | undefined;
+let pendingConversationId: string | undefined;
+let hasFinalResult = false;
 
 let steerDraft = "";
 let traceListOpen: boolean | undefined;
@@ -407,19 +409,30 @@ function bindLangButtons() {
 }
 
 async function pollOnce() {
-	if (polling || !currentRun) return;
+	if (polling || (!currentRun && hasFinalResult)) return;
 	polling = true;
 	try {
-		const res = await app.callServerTool({ name: "status", arguments: { runId: currentRun.runId } });
-		if (res.structuredContent && "status" in res.structuredContent) {
-			currentRun = res.structuredContent as unknown as RunState;
-			render();
+		const args = currentRun
+			? { runId: currentRun.runId }
+			: pendingConversationId
+				? { conversationId: pendingConversationId }
+				: {};
+		const res = await app.callServerTool({ name: "status", arguments: args });
+		if (res.structuredContent && "runId" in res.structuredContent && "status" in res.structuredContent) {
+			const nextRun = res.structuredContent as unknown as RunState;
+			if (!hasFinalResult && currentRun && nextRun.runId === currentRun.runId) {
+				currentRun = nextRun;
+				render();
+			} else if (hasFinalResult || nextRun.status === "running") {
+				currentRun = nextRun;
+				render();
+			}
 		}
 	} catch {
 		// Keep polling resilient across transient errors.
 	} finally {
 		polling = false;
-		if (currentRun?.status !== "running" && timer !== undefined) {
+		if (hasFinalResult && currentRun?.status !== "running" && timer !== undefined) {
 			clearInterval(timer);
 			timer = undefined;
 		}
@@ -427,14 +440,37 @@ async function pollOnce() {
 }
 
 app.onhostcontextchanged = applyHostTheme;
+app.ontoolinput = (params) => {
+	const args = params?.arguments as Record<string, unknown> | undefined;
+	if (args && typeof args.conversationId === "string" && args.conversationId.trim()) {
+		pendingConversationId = args.conversationId.trim();
+	}
+	if (!hasFinalResult && timer === undefined) {
+		timer = window.setInterval(pollOnce, 2000);
+		void pollOnce();
+	}
+};
+app.ontoolcancelled = () => {
+	hasFinalResult = true;
+	void pollOnce();
+};
 app.ontoolresult = (result) => {
+	hasFinalResult = true;
 	if (result.structuredContent && "runId" in result.structuredContent) {
 		currentRun = result.structuredContent as unknown as RunState;
 		cardError = null;
 		render();
-		if (currentRun.status === "running" && timer === undefined) {
-			timer = window.setInterval(pollOnce, 2000);
+		if (currentRun.status === "running") {
+			if (timer === undefined) {
+				timer = window.setInterval(pollOnce, 2000);
+			}
+		} else if (timer !== undefined) {
+			clearInterval(timer);
+			timer = undefined;
 		}
+	} else if (timer !== undefined) {
+		clearInterval(timer);
+		timer = undefined;
 	}
 };
 

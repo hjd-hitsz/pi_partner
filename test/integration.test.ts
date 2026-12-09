@@ -42,70 +42,107 @@ function startMockOpenAIServer() {
 			requests.push(parsed);
 			const reqModel = parsed.model || "mock-coder";
 			const lastRole = parsed.messages.at(-1)?.role;
+			const lastUser = [...parsed.messages].reverse().find((m) => m.role === "user");
+			const userText = typeof lastUser?.content === "string" ? lastUser.content : JSON.stringify(lastUser?.content ?? "");
+			const isSlow = userText.includes("[SLOW_RUN]");
+			const holdUntilAbort = userText.includes("[HOLD_UNTIL_ABORT]");
 
 			res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
-			const sendChunk = (payload: unknown) => res.write(`data: ${JSON.stringify(payload)}\n\n`);
+			const sendChunk = (payload: unknown) => {
+				if (!res.writableEnded) res.write(`data: ${JSON.stringify(payload)}\n\n`);
+			};
 
-			if (lastRole === "user") {
+			if (holdUntilAbort && lastRole === "user") {
 				sendChunk({
-					id: "chatcmpl-1",
+					id: "chatcmpl-hold",
 					object: "chat.completion.chunk",
 					model: reqModel,
-					choices: [
-						{
-							index: 0,
-							delta: {
-								role: "assistant",
-								content: null,
-								tool_calls: [{ index: 0, id: "call_w1", type: "function", function: { name: "write", arguments: "" } }],
-							},
-							finish_reason: null,
-						},
-					],
+					choices: [{ index: 0, delta: { role: "assistant", content: "Working..." }, finish_reason: null }],
 				});
-				sendChunk({
-					id: "chatcmpl-1",
-					object: "chat.completion.chunk",
-					model: reqModel,
-					choices: [
-						{
-							index: 0,
-							delta: {
-								tool_calls: [
-									{
-										index: 0,
-										function: { arguments: JSON.stringify({ path: "created-by-pi.txt", content: "hello from pi" }) },
-									},
-								],
-							},
-							finish_reason: null,
-						},
-					],
+				const safetyTimer = setTimeout(() => {
+					if (!res.writableEnded) res.end();
+				}, 5000);
+				res.on("close", () => {
+					clearTimeout(safetyTimer);
+					if (!res.writableEnded) res.end();
 				});
-				sendChunk({
-					id: "chatcmpl-1",
-					object: "chat.completion.chunk",
-					model: reqModel,
-					choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
-					usage: { prompt_tokens: 20, completion_tokens: 8, total_tokens: 28 },
+				return;
+			}
+
+			const finishResponse = () => {
+				if (res.writableEnded) return;
+				if (lastRole === "user") {
+					sendChunk({
+						id: "chatcmpl-1",
+						object: "chat.completion.chunk",
+						model: reqModel,
+						choices: [
+							{
+								index: 0,
+								delta: {
+									role: "assistant",
+									content: null,
+									tool_calls: [{ index: 0, id: "call_w1", type: "function", function: { name: "write", arguments: "" } }],
+								},
+								finish_reason: null,
+							},
+						],
+					});
+					sendChunk({
+						id: "chatcmpl-1",
+						object: "chat.completion.chunk",
+						model: reqModel,
+						choices: [
+							{
+								index: 0,
+								delta: {
+									tool_calls: [
+										{
+											index: 0,
+											function: { arguments: JSON.stringify({ path: "created-by-pi.txt", content: "hello from pi" }) },
+										},
+									],
+								},
+								finish_reason: null,
+							},
+						],
+					});
+					sendChunk({
+						id: "chatcmpl-1",
+						object: "chat.completion.chunk",
+						model: reqModel,
+						choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
+						usage: { prompt_tokens: 20, completion_tokens: 8, total_tokens: 28 },
+					});
+				} else {
+					sendChunk({
+						id: "chatcmpl-2",
+						object: "chat.completion.chunk",
+						model: reqModel,
+						choices: [{ index: 0, delta: { role: "assistant", content: "Done writing created-by-pi.txt." }, finish_reason: null }],
+					});
+					sendChunk({
+						id: "chatcmpl-2",
+						object: "chat.completion.chunk",
+						model: reqModel,
+						choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+						usage: { prompt_tokens: 30, completion_tokens: 6, total_tokens: 36 },
+					});
+				}
+				if (!res.writableEnded) {
+					res.write("data: [DONE]\n\n");
+					res.end();
+				}
+			};
+
+			if (isSlow) {
+				const delayTimer = setTimeout(finishResponse, 120);
+				res.on("close", () => {
+					if (!res.writableEnded) clearTimeout(delayTimer);
 				});
 			} else {
-				sendChunk({
-					id: "chatcmpl-2",
-					object: "chat.completion.chunk",
-					model: reqModel,
-					choices: [{ index: 0, delta: { role: "assistant", content: "Done writing created-by-pi.txt." }, finish_reason: null }],
-				});
-				sendChunk({
-					id: "chatcmpl-2",
-					object: "chat.completion.chunk",
-					model: reqModel,
-					choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
-					usage: { prompt_tokens: 30, completion_tokens: 6, total_tokens: 36 },
-				});
+				finishResponse();
 			}
-			res.write("data: [DONE]\n\n");
-			res.end();
 		});
 	});
 
@@ -116,7 +153,10 @@ function startMockOpenAIServer() {
 				url: `http://127.0.0.1:${addr.port}/v1`,
 				origin: `http://127.0.0.1:${addr.port}`,
 				requests,
-				close: () => new Promise((r) => server.close(() => r())),
+				close: () => {
+					server.closeAllConnections?.();
+					return new Promise((r) => server.close(() => r()));
+				},
 			});
 		});
 	});
@@ -570,5 +610,115 @@ describe("Pi Partner real Pi SDK & MCP stdio integration", () => {
 			await client.close();
 		}
 	});
-});
 
+	it("configures native background execution, emits MCP progress notifications, and propagates AbortSignal", async () => {
+		const mcpCfg = JSON.parse(
+			fs.readFileSync(path.resolve(import.meta.dirname, "..", "mcp_config.json"), "utf8"),
+		) as { mcpServers: { pi: { timeoutSeconds?: number; tools?: Record<string, { background?: string }> } } };
+		expect(mcpCfg.mcpServers.pi.timeoutSeconds).toBe(-1);
+		expect(mcpCfg.mcpServers.pi.tools?.execute?.background).toBe("always");
+
+		// 1. Direct SessionHub.execute AbortSignal propagation
+		const hubDataDir = path.join(tempRoot, "data-hub-abort");
+		fs.mkdirSync(hubDataDir, { recursive: true });
+		const prevDataDir = process.env.PI_PARTNER_DATA_DIR;
+		process.env.PI_PARTNER_DATA_DIR = hubDataDir;
+		const hub = new SessionHub();
+		try {
+			const hubAbort = new AbortController();
+			let hubTriggerTimer: ReturnType<typeof setTimeout> | undefined;
+			const hubFallbackTimer = setTimeout(() => hubAbort.abort(), 1500);
+			const abortedRun = await hub.execute({
+				conversationId: "conv-hub-abort",
+				task: "[HOLD_UNTIL_ABORT] wait for cancel",
+				signal: hubAbort.signal,
+				onProgress: () => {
+					if (!hubAbort.signal.aborted && !hubTriggerTimer) {
+						hubTriggerTimer = setTimeout(() => hubAbort.abort(), 50);
+					}
+				},
+			});
+			clearTimeout(hubFallbackTimer);
+			if (hubTriggerTimer) clearTimeout(hubTriggerTimer);
+			expect(abortedRun.status).toBe("aborted");
+		} finally {
+			hub.disposeAll();
+			process.env.PI_PARTNER_DATA_DIR = prevDataDir;
+		}
+
+		// 2. MCP stdio progress notifications & client-side AbortController cancellation
+		const mcpAbortDataDir = path.join(tempRoot, "data-mcp-progress");
+		fs.mkdirSync(mcpAbortDataDir, { recursive: true });
+		const distServer = path.resolve(import.meta.dirname, "..", "dist", "mcp-server.mjs");
+		const transport = new StdioClientTransport({
+			command: "node",
+			args: [distServer],
+			env: {
+				...process.env,
+				PI_PARTNER_HOST_PI_DIR: hostPiDir,
+				PI_PARTNER_BRIDGE_DIR: bridgeDir,
+				PI_PARTNER_DATA_DIR: mcpAbortDataDir,
+				PI_PARTNER_UPDATE_API_BASE: mockServer.origin,
+			},
+		});
+		const client = new Client({ name: "progress-abort-client", version: "0.1.0" });
+		await client.connect(transport);
+
+		try {
+			const progressUpdates: Array<{ progress: number; message?: string }> = [];
+			const slowRes = await client.callTool(
+				{
+					name: "execute",
+					arguments: { conversationId: "conv-mcp-progress", task: "[SLOW_RUN] Write via slow mock" },
+				},
+				undefined,
+				{
+					onprogress: (p) => {
+						progressUpdates.push({ progress: p.progress, message: p.message });
+					},
+				},
+			);
+			expect((slowRes.structuredContent as { status: string }).status).toBe("completed");
+			expect(progressUpdates.length).toBeGreaterThanOrEqual(2);
+			expect(progressUpdates.some((p) => (p.message ?? "").includes("Running write"))).toBe(true);
+
+			const mcpAbort = new AbortController();
+			let cancelTriggerTimer: ReturnType<typeof setTimeout> | undefined;
+			const cancelFallbackTimer = setTimeout(() => mcpAbort.abort(), 1500);
+			try {
+				await expect(
+					client.callTool(
+						{
+							name: "execute",
+							arguments: { conversationId: "conv-mcp-abort", task: "[HOLD_UNTIL_ABORT] wait forever" },
+						},
+						undefined,
+						{
+							signal: mcpAbort.signal,
+							onprogress: () => {
+								if (!mcpAbort.signal.aborted && !cancelTriggerTimer) {
+									cancelTriggerTimer = setTimeout(() => mcpAbort.abort(), 50);
+								}
+							},
+						},
+					),
+				).rejects.toThrow();
+			} finally {
+				clearTimeout(cancelFallbackTimer);
+				if (cancelTriggerTimer) clearTimeout(cancelTriggerTimer);
+			}
+
+			// Give the server a brief moment to settle abort state and check status
+			let finalStatus = "running";
+			for (let i = 0; i < 20; i++) {
+				const st = await client.callTool({ name: "status", arguments: { conversationId: "conv-mcp-abort" } });
+				finalStatus = (st.structuredContent as { status?: string }).status ?? "unknown";
+				if (finalStatus !== "running") break;
+				await new Promise((r) => setTimeout(r, 50));
+			}
+			expect(finalStatus).toBe("aborted");
+		} finally {
+			await client.close();
+		}
+	});
+});

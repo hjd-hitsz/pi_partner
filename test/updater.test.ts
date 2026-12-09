@@ -20,6 +20,7 @@ function createValidPluginFiles(dir: string, version: string, marker = "original
 	fs.mkdirSync(path.join(dir, "scripts"), { recursive: true });
 	fs.mkdirSync(path.join(dir, "assets"), { recursive: true });
 	fs.mkdirSync(path.join(dir, "rules"), { recursive: true });
+	fs.mkdirSync(path.join(dir, "agents"), { recursive: true });
 	fs.mkdirSync(path.join(dir, "skills", "pi-monitor"), { recursive: true });
 
 	fs.writeFileSync(
@@ -40,7 +41,8 @@ function createValidPluginFiles(dir: string, version: string, marker = "original
 	fs.writeFileSync(path.join(dir, "README.md"), `# ${marker}\n`);
 	fs.writeFileSync(path.join(dir, "README.zh-CN.md"), `# ${marker}\n`);
 	fs.writeFileSync(path.join(dir, "assets", "logo.svg"), "<svg></svg>");
-	fs.writeFileSync(path.join(dir, "rules", "pi-orchestrator.md"), "---\ntrigger: always_on\n---\n");
+	fs.writeFileSync(path.join(dir, "rules", "AGENTS.md"), "# Protocol\n");
+	fs.writeFileSync(path.join(dir, "agents", "pi-partner.md"), "---\nname: pi-partner\ndescription: d\n---\n");
 	fs.writeFileSync(path.join(dir, "skills", "pi-monitor", "SKILL.md"), "---\nname: pi-monitor\ndescription: d\n---\n");
 	fs.writeFileSync(path.join(dir, "dist", "mcp-server.mjs"), `// ${marker}\n`);
 	fs.writeFileSync(path.join(dir, "dist", "ui", "dashboard.html"), `<!doctype html><!-- ${marker} -->`);
@@ -445,6 +447,8 @@ describe("package-release.mjs", () => {
 			expect(lines.some((l) => l.startsWith("l"))).toBe(false);
 			expect(lines.some((l) => l.includes("node_modules/.bin"))).toBe(false);
 			expect(lines.some((l) => l.includes("node_modules/example-dep/alias.js"))).toBe(true);
+			expect(lines.some((l) => l.includes("pi-partner/agents/pi-partner.md"))).toBe(true);
+			expect(lines.some((l) => l.includes("pi-partner/rules/AGENTS.md"))).toBe(true);
 
 			// Version mismatch rejection
 			fs.writeFileSync(path.join(fixture, "package.json"), JSON.stringify({ name: "pi-partner", version: "0.3.0" }));

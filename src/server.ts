@@ -11,10 +11,21 @@ import { checkForUpdate, getRunningVersion, installUpdate } from "./updater.js";
 const uiDir = path.resolve(import.meta.dirname, "ui");
 const hub = new SessionHub();
 
-const server = new McpServer({
-	name: "pi-partner",
-	version: getRunningVersion(),
-});
+const server = new McpServer(
+	{
+		name: "pi-partner",
+		version: getRunningVersion(),
+	},
+	{
+		instructions: [
+			"Pi Partner delegates workspace coding, refactoring, bug fixes, test creation, and build/test verification to the user's configured local Pi Coding Agent models.",
+			"- For workspace edits or build/test loops, delegate via `execute` (`mcp_pi-partner_pi_execute`) rather than editing files directly (load the `pi-delegate` skill for structured complex tasks).",
+			"- `execute` runs automatically as a native Antigravity background task until full completion: omit `mode` and `waitSeconds`, end your turn after calling `execute`, and wait for automatic wakeup. NEVER use timers (`schedule`) or loops to poll `status`.",
+			"- Use `steer`, `abort`, or `status` only when the user explicitly asks to redirect, cancel, or inspect an active run.",
+			"- Use `monitor`, `models`, or `sessions` (or load the `pi-monitor` skill) when the user asks to open the dashboard, switch local models/thinking levels, inspect synced context, manage sessions, or check plugin updates.",
+		].join("\n"),
+	},
+);
 
 function formatRunText(run: RunState): string {
 	const lines = [
@@ -51,13 +62,25 @@ registerAppTool(
 	"execute",
 	{
 		title: "Execute in Pi Partner",
-		description: "Sync active Antigravity context into Pi SessionManager and execute a coding task with the user's configured Pi model.",
+		description:
+			"Sync active Antigravity context into Pi SessionManager and execute a coding task with the user's configured Pi model. Runs automatically as a native background task until completion—do NOT set timers or poll status; yield the turn and wait for automatic wakeup.",
 		inputSchema: {
 			task: z.string().min(1).describe("Scoped implementation or verification prompt for Pi"),
 			conversationId: z.string().optional().describe("Antigravity conversation UUID (auto-injected by hook)"),
 			cwd: z.string().optional().describe("Workspace directory override"),
-			mode: z.enum(["sync", "async"]).optional().describe("sync waits up to waitSeconds; async returns immediately with runId"),
-			waitSeconds: z.number().int().min(1).max(540).optional().describe("Sync wait timeout before detaching to running state (default 240)"),
+			mode: z
+				.enum(["sync", "async"])
+				.optional()
+				.describe(
+					"Omit by default (runs to completion inside Antigravity's native background task). Only pass 'async' on non-Antigravity hosts lacking background MCP support.",
+				),
+			waitSeconds: z
+				.number()
+				.int()
+				.min(1)
+				.max(3600)
+				.optional()
+				.describe("Optional explicit wait timeout in seconds before detaching; omit to wait until full completion."),
 			provider: z.string().optional().describe("Optional Pi provider override"),
 			model: z.string().optional().describe("Optional Pi model ID override"),
 			thinkingLevel: thinkingEnum.optional().describe("Optional thinking level override"),
@@ -67,8 +90,29 @@ registerAppTool(
 			ui: { resourceUri: "ui://pi-partner/run-card.html" },
 		},
 	},
-	async (args) => {
-		const run = await hub.execute(args);
+	async (args, extra) => {
+		const progressToken = extra._meta?.progressToken;
+		const onProgress =
+			progressToken !== undefined
+				? ({ progress, message }: { progress: number; message: string }) => {
+						void extra
+							.sendNotification({
+								method: "notifications/progress",
+								params: {
+									progressToken,
+									progress,
+									message,
+								},
+							})
+							.catch(() => undefined);
+					}
+				: undefined;
+
+		const run = await hub.execute({
+			...args,
+			signal: extra.signal,
+			onProgress,
+		});
 		return {
 			content: [{ type: "text", text: formatRunText(run) }],
 			structuredContent: run as unknown as Record<string, unknown>,
@@ -80,7 +124,8 @@ server.registerTool(
 	"status",
 	{
 		title: "Pi Partner Run Status",
-		description: "Check live or latest Pi Partner run status, tool trace, streamed output, modified files, and token usage.",
+		description:
+			"Check live or latest Pi Partner run status, tool trace, streamed output, modified files, and token usage. Use for on-demand inspection only—never poll in a timer loop while execute runs in the background.",
 		inputSchema: {
 			conversationId: z.string().optional(),
 			runId: z.string().optional(),

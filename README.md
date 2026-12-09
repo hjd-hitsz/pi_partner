@@ -8,16 +8,16 @@
 
 - **Turn-by-Turn Structural Context Sync**: Incrementally parses Antigravity's `transcript.jsonl` / `transcript_full.jsonl` and Markdown artifacts, maps Antigravity file/shell/search tools (`read_file`, `write_file`, `edit_file`, `multi_replace_file_content`, `run_command`, `grep_search`, `find_by_name`, `list_dir`) to Pi's equivalent native tools (`read`, `write`, `edit`, `bash`, `grep`, `find`, `ls`), skips `pi-partner` echo calls, and appends new turns to a persistent Pi `SessionManager` per conversation.
 - **Zero-Config Native Model Reuse + Full Data Isolation**: Reads `~/.pi/agent/models.json` and `auth.json` **strictly read-only** (never locking or modifying host Pi files), while storing all plugin state, auth overlays, sessions, and logs under `${PLUGIN_DATA}` (`~/.pi-partner/data` fallback).
-- **Mid-Run Control & Non-Blocking Long Runs**: `execute` waits up to `waitSeconds` (default `240s`) and gracefully detaches into `running` status instead of hitting MCP timeouts; control live runs with `status`, `steer`, and `abort`.
+- **Native Background Execution & Reactive Wakeup**: `execute` runs with Antigravity's `"background": "always"` and `"timeoutSeconds": -1` until completion, forwarding MCP `notifications/progress` and `AbortSignal` cancellations (`hub.abort()`), so the main model yields immediately without polling timers and automatically wakes on finish; control live runs via `status`, `steer`, and `abort`.
 - **MCP Apps Live Dashboard**: Ships an inline execution card and a Side Panel / Full-Page **Pi Partner** control center in Antigravity App (gracefully degrades to clean plain text on Antigravity CLI and IDEs).
 
 ## Architecture
 
 ```text
-Antigravity (Gemini Planner)
+Antigravity (Gemini Planner / pi-partner Read-Only Agent)
   ├── hooks.json (scripts/hook-bridge.mjs) ──▶ ~/.pi-partner/bridge/
-  ├── rules/pi-orchestrator.md
-  └── mcp_config.json (dist/mcp-server.mjs)
+  ├── rules/AGENTS.md & agents/pi-partner.md
+  └── mcp_config.json (dist/mcp-server.mjs, background: "always", timeoutSeconds: -1)
         ├── Translator (transcript.jsonl + artifacts ──▶ Pi User/Assistant/ToolResult)
         ├── ReadOnlyHostCredentialStore (host ~/.pi/agent/ read-only + ${PLUGIN_DATA} isolated)
         ├── Pi Coding Agent SDK (SessionManager + 7 native tools)
@@ -61,20 +61,21 @@ agy plugin install .tmp/release/pi-partner
 
 The plugin installs enabled immediately with zero configuration prompts.
 
-## Tools & Slash Commands
+## Tools, Agent & Slash Commands
 
 | Tool | Eager | Purpose |
 |---|---|---|
-| `execute` | Yes | Sync Antigravity context into Pi and execute a scoped coding task (`sync` or `async`). Renders inline card in Antigravity App. |
-| `status` | Yes | Query live/latest run status, synced steps, tool trace, modified files, usage, and log path. |
+| `execute` | Yes | Sync Antigravity context into Pi and execute a scoped coding task to completion inside Antigravity's native background task (`"background": "always"`, `"timeoutSeconds": -1`). |
+| `status` | Yes | Query live/latest run status, synced steps, tool trace, modified files, usage, and log path on demand. |
 | `steer` | Yes | Send mid-run `steer` or queued `followUp` instructions to an active Pi session. |
-| `abort` | Yes | Gracefully abort the active Pi run. |
+| `abort` | Yes | Gracefully abort the active Pi run (also wired automatically to MCP `AbortSignal` / Overview Cancel Task). |
 | `monitor` | No | Open the **Pi Partner** dashboard in Side Panel (`aux_pane`) or Left Sidebar (`global`). |
 | `sessions` | No | `list` sessions, `inspect` translated context, `compact` history, or `reset` a conversation mapping. |
 | `models` | No | `list` models (with optional `includeDisabled`), `set_default` global model/thinking level, `set` or `use_default` per-conversation override, or `set_enabled` to toggle which models are enabled. |
 | `update` | No | Dashboard helper (`visibility: ["app"]`): `check` GitHub Releases or `install` a SHA-256 verified release archive. |
 
-Slash commands: `/pi-delegate` and `/pi-monitor`.
+- **Bundled Read-Only Primary Agent (`agents/pi-partner.md`)**: Select **Pi Partner** as the primary conversation agent in Antigravity App, `/agents` in CLI, or `agy --agent pi-partner` to enforce strict read-only planning & review (local `write_file`/`edit_file` tools are omitted so all edits route cleanly through `mcp_pi-partner_pi_execute`).
+- **Slash commands**: `/pi-delegate` and `/pi-monitor`.
 
 ## Upgrading in Antigravity & Releases
 
@@ -85,7 +86,7 @@ Antigravity's built-in **Customizations > Installed** menu only auto-updates Mar
   - If you previously installed via `agy plugin install .` from a Git clone, `.git/` was copied into `~/.gemini/config/plugins/pi-partner/`. Remove the copied metadata directory (`rm -rf ~/.gemini/config/plugins/pi-partner/.git`) or reinstall from a GitHub Release archive, then click **Check Update** again.
   - The upgrade button only appears when the latest GitHub Release version is strictly newer than your installed version.
 - **Manual Upgrade (CLI / Folder Replace)**: Re-run the GitHub Release install commands above (`agy plugin install` atomically replaces `~/.gemini/config/plugins/pi-partner/` while keeping `${PLUGIN_DATA}` intact), or replace `~/.gemini/config/plugins/pi-partner/` manually if `agy` is unavailable. For local source checkouts, run `git pull && npm install && npm run build` and reinstall from the packaged archive.
-- **Activating the New Version (Required)**: After upgrading on disk, restart the MCP server via **Customizations > Installed > Pi Partner > MCP > ⋮ > Restart** (or restart Antigravity App if `skills/`, `rules/`, or `hooks.json` changed; in CLI, start a new `agy` session).
+- **Activating the New Version (Required)**: After upgrading on disk, restart the MCP server via **Customizations > Installed > Pi Partner > MCP > ⋮ > Restart** (or restart Antigravity App if `skills/`, `rules/`, `agents/`, `mcp_config.json`, or `hooks.json` changed; in CLI, start a new `agy` session).
 - **Cutting a Release**: Keep `version` aligned in both `plugin.json` and `package.json`, then push a matching `vX.Y.Z` tag to trigger `.github/workflows/release.yml`, which builds, tests, validates, and publishes `pi-partner-vX.Y.Z.tar.gz` + `SHA256SUMS.txt`.
 
 ## Data Isolation
