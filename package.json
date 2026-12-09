@@ -1,6 +1,6 @@
 {
   "name": "pi-partner",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Antigravity plugin embedding Pi Coding Agent as a local model executor with structural context sync and MCP Apps dashboard",
   "license": "MIT",
   "type": "module",
@@ -11,7 +11,8 @@
     "build": "node scripts/build.mjs",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "validate:plugin": "node scripts/validate-plugin.mjs"
+    "validate:plugin": "node scripts/validate-plugin.mjs",
+    "package:release": "node scripts/package-release.mjs"
   },
   "dependencies": {
     "@earendil-works/pi-agent-core": "1.8.0",

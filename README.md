@@ -50,8 +50,15 @@ The plugin installs enabled immediately with zero configuration prompts.
 | `monitor` | No | Open the **Pi Partner** dashboard in Side Panel (`aux_pane`) or Left Sidebar (`global`). |
 | `sessions` | No | `list` sessions, `inspect` translated context, `compact` history, or `reset` a conversation mapping. |
 | `models` | No | `list` available `~/.pi/agent/` models or `set` the active model & thinking level per conversation. |
+| `update` | No | Dashboard helper (`visibility: ["app"]`): `check` GitHub Releases or `install` a SHA-256 verified release archive. |
 
 Slash commands: `/pi-delegate` and `/pi-monitor`.
+
+## Upgrading from the Plugin UI / Releases
+
+- **In-UI One-Click Upgrade**: Open the **Pi Partner** dashboard (`/pi-monitor`) and click **Check Update** (or wait for the automatic startup check). When a newer GitHub Release is available, click **Upgrade to vX.Y.Z** to download the self-contained archive, verify `SHA256SUMS.txt`, and atomically install it via `agy plugin install` (or atomic directory swap).
+- **Activating the New Version**: After upgrading on disk, restart the MCP server via **Customizations > Installed > Pi Partner > MCP > ⋮ > Restart** (or restart Antigravity App if skills, rules, or hooks changed).
+- **Cutting a Release**: Keep `version` aligned in both `plugin.json` and `package.json`, then push a matching `vX.Y.Z` tag to trigger `.github/workflows/release.yml`, which builds, tests, validates, and publishes `pi-partner-vX.Y.Z.tar.gz` + `SHA256SUMS.txt`.
 
 ## Data Isolation
 

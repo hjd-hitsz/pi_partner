@@ -15,6 +15,19 @@ interface RecordedRequest {
 function startMockOpenAIServer() {
 	const requests: RecordedRequest[] = [];
 	const server = http.createServer((req, res) => {
+		if (req.method === "GET" && req.url === "/repos/hjd-hitsz/pi_partner/releases/latest") {
+			res.writeHead(200, { "Content-Type": "application/json" });
+			res.end(
+				JSON.stringify({
+					tag_name: "v9.9.9",
+					name: "v9.9.9",
+					body: "Mock release notes",
+					html_url: "https://github.com/hjd-hitsz/pi_partner/releases/tag/v9.9.9",
+					assets: [],
+				}),
+			);
+			return;
+		}
 		if (req.method !== "POST" || !req.url?.endsWith("/chat/completions")) {
 			res.writeHead(404).end();
 			return;
@@ -94,11 +107,12 @@ function startMockOpenAIServer() {
 		});
 	});
 
-	return new Promise<{ url: string; requests: RecordedRequest[]; close: () => Promise<void> }>((resolve) => {
+	return new Promise<{ url: string; origin: string; requests: RecordedRequest[]; close: () => Promise<void> }>((resolve) => {
 		server.listen(0, "127.0.0.1", () => {
 			const addr = server.address() as { port: number };
 			resolve({
 				url: `http://127.0.0.1:${addr.port}/v1`,
+				origin: `http://127.0.0.1:${addr.port}`,
 				requests,
 				close: () => new Promise((r) => server.close(() => r())),
 			});
@@ -255,6 +269,7 @@ describe("Pi Partner real Pi SDK & MCP stdio integration", () => {
 				PI_PARTNER_HOST_PI_DIR: hostPiDir,
 				PI_PARTNER_BRIDGE_DIR: bridgeDir,
 				PI_PARTNER_DATA_DIR: dataDir,
+				PI_PARTNER_UPDATE_API_BASE: mockServer.origin,
 			},
 		});
 		const client = new Client({ name: "test-client", version: "0.1.0" });
@@ -263,7 +278,7 @@ describe("Pi Partner real Pi SDK & MCP stdio integration", () => {
 		try {
 			const toolsRes = await client.listTools();
 			const names = toolsRes.tools.map((t) => t.name).sort();
-			expect(names).toEqual(["abort", "execute", "models", "monitor", "sessions", "status", "steer"]);
+			expect(names).toEqual(["abort", "execute", "models", "monitor", "sessions", "status", "steer", "update"]);
 
 			const execTool = toolsRes.tools.find((t) => t.name === "execute")!;
 			expect((execTool._meta as Record<string, unknown>)?.ui).toEqual({ resourceUri: "ui://pi-partner/run-card.html" });
@@ -271,6 +286,9 @@ describe("Pi Partner real Pi SDK & MCP stdio integration", () => {
 			const monitorTool = toolsRes.tools.find((t) => t.name === "monitor")!;
 			const agMeta = (monitorTool._meta as Record<string, unknown>)?.["com.google.antigravity/ui"] as { entrypoints: unknown[] };
 			expect(agMeta.entrypoints).toHaveLength(2);
+
+			const updateTool = toolsRes.tools.find((t) => t.name === "update")!;
+			expect((updateTool._meta as Record<string, unknown>)?.ui).toEqual({ visibility: ["app"] });
 
 			const resourcesRes = await client.listResources();
 			expect(resourcesRes.resources.map((r) => r.uri).sort()).toEqual([
@@ -303,8 +321,20 @@ describe("Pi Partner real Pi SDK & MCP stdio integration", () => {
 			const inspectRes = await client.callTool({ name: "sessions", arguments: { action: "inspect", conversationId: "conv-e2e-mcp" } });
 			expect((inspectRes.structuredContent as { persistedMessageCount: number }).persistedMessageCount).toBeGreaterThan(0);
 
+			const expectedVersion = (
+				JSON.parse(fs.readFileSync(path.resolve(import.meta.dirname, "..", "plugin.json"), "utf8")) as { version: string }
+			).version;
+
 			const monitorRes = await client.callTool({ name: "monitor", arguments: { conversationId: "conv-e2e-mcp" } });
-			expect((monitorRes.structuredContent as { sessions: unknown[] }).sessions.length).toBeGreaterThan(0);
+			expect((monitorRes.structuredContent as { sessions: unknown[]; version: string }).sessions.length).toBeGreaterThan(0);
+			expect((monitorRes.structuredContent as { version: string }).version).toBe(expectedVersion);
+
+			const updateCheckRes = await client.callTool({ name: "update", arguments: { action: "check" } });
+			expect(updateCheckRes.structuredContent).toMatchObject({
+				currentVersion: expectedVersion,
+				latestVersion: "9.9.9",
+				hasUpdate: true,
+			});
 
 			const resetRes = await client.callTool({ name: "sessions", arguments: { action: "reset", conversationId: "conv-e2e-mcp" } });
 			expect((resetRes.structuredContent as { reset: boolean }).reset).toBe(true);

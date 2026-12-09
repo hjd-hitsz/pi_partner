@@ -52,5 +52,13 @@ describe("hook-bridge.mjs", () => {
 			toolCall: { id: "t2", name: "mcp_pi-partner_pi_execute", args: { task: "hi", conversationId: "explicit" } },
 		});
 		expect(preExisting).toEqual({ decision: "allow" });
+
+		const preUpdate = runHook(bridgeDir, {
+			hookEventName: "PreToolUse",
+			conversationId: "conv-123",
+			cwd: "/tmp/repo",
+			toolCall: { id: "t3", name: "mcp_pi-partner_pi_update", args: { action: "check" } },
+		});
+		expect(preUpdate).toEqual({ decision: "allow" });
 	});
 });

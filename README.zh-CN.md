@@ -37,8 +37,15 @@ agy plugin install .
 | `monitor` | 否 | 在 Antigravity App 侧边栏或左侧 Plugins 导航打开 **Pi Partner** 控制面板 |
 | `sessions` | 否 | 列出映射会话（`list`）、预览翻译上下文（`inspect`）、压缩历史（`compact`）或重置（`reset`） |
 | `models` | 否 | 列出 `~/.pi/agent/` 可用模型（`list`）或切换当前会话模型与思考深度（`set`） |
+| `update` | 否 | 面向控制面板（`visibility: ["app"]`）：检查 GitHub Release（`check`）或下载校验 SHA-256 并原子升级插件（`install`） |
 
 斜杠命令：`/pi-delegate`、`/pi-monitor`。
+
+## 插件界面一键升级与发版
+
+- **控制面板内直接升级**：打开 **Pi Partner** 控制面板（`/pi-monitor`），面板启动时会自动静默检查更新，也可随时点击 **Check Update** 手动检查。检测到新版本后点击 **Upgrade to vX.Y.Z**，服务端会自动下载自包含压缩包、校验 `SHA256SUMS.txt`，并优先通过 `agy plugin install`（或同磁盘原子目录切换）完成替换，不影响 `${PLUGIN_DATA}` 中保存的会话与配置。
+- **让新版本生效**：升级写盘完成后，在 Antigravity 中进入 **Customizations > Installed > Pi Partner > MCP > ⋮ > Restart** 重启 MCP Server 即可生效；若新版本包含 `skills/`、`rules/` 或 `hooks.json` 变更，请重启 Antigravity App。
+- **发布新版本**：同步更新 `plugin.json` 和 `package.json` 中的 `version` 并推送 `vX.Y.Z` tag，`.github/workflows/release.yml` 会自动执行类型检查、构建、测试、插件校验并发布 `pi-partner-vX.Y.Z.tar.gz` 与 `SHA256SUMS.txt`。
 
 ## 安全说明
 

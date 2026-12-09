@@ -1,5 +1,5 @@
 import { App, applyDocumentTheme, applyHostStyleVariables } from "@modelcontextprotocol/ext-apps";
-import type { BridgeContext, RunState, SessionSummary, ToolTraceItem } from "../src/types.js";
+import type { BridgeContext, RunState, SessionSummary, ToolTraceItem, UpdateCheckResult, UpdateInstallResult } from "../src/types.js";
 import {
 	applyDocumentLang,
 	formatCompactNumber,
@@ -15,6 +15,8 @@ import {
 	type Lang,
 } from "./i18n.js";
 import { icons, toolIcon } from "./icons.js";
+
+declare const __PI_PARTNER_VERSION__: string;
 
 interface ModelItem {
 	provider: string;
@@ -45,7 +47,7 @@ type BusyAction = "refresh" | "applyModel" | "compact" | "reset" | "steer" | "ab
 const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh"] as const;
 
 const root = document.getElementById("app")!;
-const app = new App({ name: "pi-partner-dashboard", version: "0.1.0" });
+const app = new App({ name: "pi-partner-dashboard", version: __PI_PARTNER_VERSION__ });
 
 let lang: Lang = getInitialLang();
 let sessions: SessionSummary[] = [];
@@ -56,6 +58,14 @@ let inspectData: InspectInfo | undefined;
 let tab: "live" | "context" = "live";
 let polling = false;
 let initialLoaded = false;
+
+let runningVersion = __PI_PARTNER_VERSION__;
+let updateInfo: UpdateCheckResult | undefined;
+let installResult: UpdateInstallResult | undefined;
+let checkingUpdate = false;
+let installingUpdate = false;
+let updateNoticeVisible = false;
+let installError: string | undefined;
 
 let draftModel = "";
 let draftThinking = "medium";
@@ -569,6 +579,127 @@ function renderContextTab(): string {
 	`;
 }
 
+function renderUpdateBanner(): string {
+	if (installResult?.upgraded || updateInfo?.pendingRestartVersion) {
+		const targetVer = installResult?.installedVersion ?? updateInfo?.pendingRestartVersion ?? "";
+		const methodBadge = installResult ? `<span class="meta-chip mono">${esc(installResult.method)}</span>` : "";
+		return `
+			<section class="surface update-banner is-ok" role="status">
+				<div class="update-banner-head">
+					<div class="update-banner-title">
+						${icons.check()}
+						<span>${esc(t(lang, "update.upgradedTitle", { version: targetVer }))}</span>
+						${methodBadge}
+					</div>
+					<span class="status-pill completed"><span class="status-dot"></span><span>${esc(t(lang, "update.restartBadge"))}</span></span>
+				</div>
+				<div class="update-banner-desc">${esc(t(lang, "update.restartHint"))}</div>
+			</section>
+		`;
+	}
+
+	if (installingUpdate) {
+		const targetVer = updateInfo?.latestVersion ?? "";
+		return `
+			<section class="surface update-banner is-info" role="status">
+				<div class="update-banner-head">
+					<div class="update-banner-title">
+						${icons.refresh(true)}
+						<span>${esc(t(lang, "update.upgradingTitle", { version: targetVer }))}</span>
+					</div>
+					<span class="status-pill running"><span class="status-dot"></span><span>${esc(t(lang, "update.upgradingBadge"))}</span></span>
+				</div>
+				<div class="update-banner-desc">${esc(t(lang, "update.upgradingDesc"))}</div>
+			</section>
+		`;
+	}
+
+	if (installError) {
+		return `
+			<section class="surface update-banner is-error" role="alert">
+				<div class="update-banner-head">
+					<div class="update-banner-title">
+						${icons.alertCircle()}
+						<span>${esc(t(lang, "update.failedTitle"))}</span>
+					</div>
+					<button type="button" id="dismiss-update-btn" class="btn btn-xs" title="${esc(t(lang, "update.dismiss"))}" aria-label="${esc(t(lang, "update.dismiss"))}">${icons.x()}</button>
+				</div>
+				<div class="update-banner-desc">${esc(installError)}</div>
+				<div class="update-banner-actions">
+					<button type="button" id="retry-upgrade-btn" class="btn btn-sm btn-primary">${icons.download()}<span>${esc(t(lang, "update.retry"))}</span></button>
+					<button type="button" id="dismiss-update-btn-2" class="btn btn-sm">${esc(t(lang, "update.dismiss"))}</button>
+				</div>
+			</section>
+		`;
+	}
+
+	if (updateInfo?.hasUpdate) {
+		const busy = activeRun?.status === "running";
+		const latest = updateInfo.latestVersion ?? "";
+		return `
+			<section class="surface update-banner is-info" role="status">
+				<div class="update-banner-head">
+					<div class="update-banner-title">
+						${icons.sparkles()}
+						<span>${esc(t(lang, "update.availableTitle", { current: updateInfo.currentVersion, latest }))}</span>
+						${updateInfo.releaseTag ? `<span class="meta-chip mono">${esc(updateInfo.releaseTag)}</span>` : ""}
+					</div>
+					${
+						updateInfo.releaseUrl
+							? `<button type="button" id="release-link-btn" class="btn btn-xs">${icons.externalLink()}<span>${esc(t(lang, "update.releaseLink"))}</span></button>`
+							: ""
+					}
+				</div>
+				${
+					updateInfo.releaseNotes
+						? `<details class="update-notes"><summary>${esc(t(lang, "update.releaseNotes"))}</summary><pre class="code-pre">${esc(updateInfo.releaseNotes)}</pre></details>`
+						: ""
+				}
+				${
+					updateInfo.canAutoInstall
+						? `<div class="update-banner-actions">
+							<button type="button" id="upgrade-now-btn" class="btn btn-sm btn-primary" ${busy ? "disabled" : ""}>
+								${icons.download()}
+								<span>${esc(t(lang, "update.upgradeBtn", { version: latest }))}</span>
+							</button>
+							${busy ? `<span class="update-banner-desc">${esc(t(lang, "update.busyHint"))}</span>` : ""}
+						</div>`
+						: `<div class="update-banner-desc">${esc(updateInfo.cannotInstallReason ?? t(lang, "update.unavailable"))}</div>`
+				}
+			</section>
+		`;
+	}
+
+	if (updateNoticeVisible) {
+		if (updateInfo?.error) {
+			return `
+				<section class="surface update-banner is-error" role="alert">
+					<div class="update-banner-head">
+						<div class="update-banner-title">
+							${icons.alertCircle()}
+							<span>${esc(updateInfo.error)}</span>
+						</div>
+						<button type="button" id="dismiss-update-btn" class="btn btn-xs" title="${esc(t(lang, "update.dismiss"))}" aria-label="${esc(t(lang, "update.dismiss"))}">${icons.x()}</button>
+					</div>
+				</section>
+			`;
+		}
+		const msg = updateInfo?.latestVersion
+			? t(lang, "update.upToDate", { current: runningVersion, latest: updateInfo.latestVersion })
+			: t(lang, "update.noReleases", { current: runningVersion });
+		return `
+			<section class="surface update-banner" role="status">
+				<div class="update-banner-head">
+					<div class="update-banner-desc">${esc(msg)}</div>
+					<button type="button" id="dismiss-update-btn" class="btn btn-xs" title="${esc(t(lang, "update.dismiss"))}" aria-label="${esc(t(lang, "update.dismiss"))}">${icons.x()}</button>
+				</div>
+			</section>
+		`;
+	}
+
+	return "";
+}
+
 function render() {
 	applyDocumentLang(lang, "page.dashboardTitle");
 	syncDraftsFromEffective();
@@ -605,13 +736,20 @@ function render() {
 				<div class="brand-lockup">
 					${icons.brandMark(28)}
 					<div class="brand-text">
-						<h1 class="brand-title">${esc(t(lang, "brand.name"))}</h1>
+						<div class="brand-title-row">
+							<h1 class="brand-title">${esc(t(lang, "brand.name"))}</h1>
+							<span class="meta-chip mono">v${esc(runningVersion)}</span>
+						</div>
 						<span class="brand-subtitle">${esc(t(lang, "brand.subtitle"))}</span>
 					</div>
 				</div>
 				<div class="topbar-actions">
 					${renderLangSwitch()}
 					<div class="btn-group">
+						<button type="button" id="check-update-btn" class="btn btn-sm" ${checkingUpdate || installingUpdate ? "disabled" : ""} title="${esc(t(lang, "update.check"))}">
+							${checkingUpdate ? icons.refresh(true) : icons.download()}
+							<span class="btn-label-hide-xs">${esc(t(lang, checkingUpdate ? "update.checking" : "update.check"))}</span>
+						</button>
 						<button type="button" id="refresh-btn" class="btn btn-sm" ${busyAction === "refresh" ? "disabled" : ""} title="${esc(t(lang, "controls.refresh"))}">
 							${icons.refresh(busyAction === "refresh")}
 							<span class="btn-label-hide-xs">${esc(t(lang, busyAction === "refresh" ? "controls.refreshing" : "controls.refresh"))}</span>
@@ -627,6 +765,8 @@ function render() {
 					</div>
 				</div>
 			</header>
+
+			${renderUpdateBanner()}
 
 			<section class="surface control-panel">
 				<div class="control-grid">
@@ -767,6 +907,30 @@ function setLanguage(next: Lang) {
 function bindEvents() {
 	document.getElementById("lang-en-btn")!.onclick = () => setLanguage("en");
 	document.getElementById("lang-zh-btn")!.onclick = () => setLanguage("zh");
+
+	document.getElementById("check-update-btn")!.onclick = () => void checkUpdate(true, false);
+
+	const upgradeNowBtn = document.getElementById("upgrade-now-btn");
+	if (upgradeNowBtn) upgradeNowBtn.onclick = () => void runUpgrade();
+	const retryUpgradeBtn = document.getElementById("retry-upgrade-btn");
+	if (retryUpgradeBtn) retryUpgradeBtn.onclick = () => void runUpgrade();
+
+	const dismissUpdate = () => {
+		updateNoticeVisible = false;
+		installError = undefined;
+		render();
+	};
+	const dismissBtn = document.getElementById("dismiss-update-btn");
+	if (dismissBtn) dismissBtn.onclick = dismissUpdate;
+	const dismissBtn2 = document.getElementById("dismiss-update-btn-2");
+	if (dismissBtn2) dismissBtn2.onclick = dismissUpdate;
+
+	const releaseLinkBtn = document.getElementById("release-link-btn");
+	if (releaseLinkBtn) {
+		releaseLinkBtn.onclick = () => {
+			if (updateInfo?.releaseUrl) void app.openLink({ url: updateInfo.releaseUrl }).catch(() => undefined);
+		};
+	}
 
 	document.getElementById("session-select")!.onchange = async (e) => {
 		selectedCid = (e.target as HTMLSelectElement).value || undefined;
@@ -1013,6 +1177,96 @@ function bindEvents() {
 	});
 }
 
+async function checkUpdate(force: boolean, silent: boolean) {
+	if (checkingUpdate || installingUpdate) return;
+	checkingUpdate = true;
+	if (!silent) {
+		updateNoticeVisible = true;
+		installError = undefined;
+	}
+	render();
+	try {
+		const res = await app.callServerTool({
+			name: "update",
+			arguments: { action: "check", force },
+		});
+		const errMsg = extractToolError(res);
+		if (errMsg) {
+			if (!silent) {
+				updateInfo = {
+					currentVersion: runningVersion,
+					onDiskVersion: runningVersion,
+					hasUpdate: false,
+					repo: "hjd-hitsz/pi_partner",
+					pluginRoot: "",
+					installKind: "unknown",
+					canAutoInstall: false,
+					checkedAt: new Date().toISOString(),
+					cached: false,
+					error: errMsg,
+				};
+			}
+			return;
+		}
+		if (res.structuredContent && "currentVersion" in res.structuredContent) {
+			updateInfo = res.structuredContent as unknown as UpdateCheckResult;
+			if (updateInfo.currentVersion) runningVersion = updateInfo.currentVersion;
+			if (!silent) updateNoticeVisible = true;
+		}
+	} catch (err) {
+		if (!silent) {
+			updateInfo = {
+				currentVersion: runningVersion,
+				onDiskVersion: runningVersion,
+				hasUpdate: false,
+				repo: "hjd-hitsz/pi_partner",
+				pluginRoot: "",
+				installKind: "unknown",
+				canAutoInstall: false,
+				checkedAt: new Date().toISOString(),
+				cached: false,
+				error: err instanceof Error ? err.message : String(err),
+			};
+		}
+	} finally {
+		checkingUpdate = false;
+		render();
+	}
+}
+
+async function runUpgrade() {
+	if (installingUpdate || checkingUpdate) return;
+	installingUpdate = true;
+	installError = undefined;
+	render();
+	try {
+		const res = await app.callServerTool({
+			name: "update",
+			arguments: { action: "install" },
+		});
+		const errMsg = extractToolError(res);
+		if (errMsg) {
+			installError = errMsg;
+		} else if (res.structuredContent && "upgraded" in res.structuredContent) {
+			installResult = res.structuredContent as unknown as UpdateInstallResult;
+			updateNoticeVisible = true;
+			if (updateInfo) {
+				updateInfo = {
+					...updateInfo,
+					onDiskVersion: installResult.installedVersion,
+					pendingRestartVersion: installResult.installedVersion,
+					hasUpdate: false,
+				};
+			}
+		}
+	} catch (err) {
+		installError = err instanceof Error ? err.message : String(err);
+	} finally {
+		installingUpdate = false;
+		render();
+	}
+}
+
 async function loadInspect() {
 	if (!selectedCid && !sessions.length) return;
 	const res = await app.callServerTool({ name: "sessions", arguments: { action: "inspect", conversationId: selectedCid } });
@@ -1060,6 +1314,9 @@ async function refreshAll() {
 app.onhostcontextchanged = applyHostTheme;
 app.ontoolresult = (result) => {
 	if (result.structuredContent) {
+		if (typeof result.structuredContent.version === "string") {
+			runningVersion = result.structuredContent.version;
+		}
 		if ("sessions" in result.structuredContent) {
 			sessions = result.structuredContent.sessions as SessionSummary[];
 			if (!selectedCid && sessions[0]) selectedCid = sessions[0].conversationId;
@@ -1083,6 +1340,7 @@ void (async () => {
 		initialLoaded = true;
 		showToast("err", t(lang, "toast.error", { message: err instanceof Error ? err.message : String(err) }));
 	}
+	void checkUpdate(false, true);
 	window.setInterval(() => {
 		if (activeRun?.status === "running") {
 			void refreshCurrent();

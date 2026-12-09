@@ -99,6 +99,20 @@ export const icons = {
 			22,
 			`<rect x="3" y="3" width="18" height="18" rx="5"/><path d="M9.5 8.5h5M11.2 8.5v7M14.3 8.5v5.3c0 .9.5 1.7 1.3 1.7"/>`,
 		),
+
+	download: () =>
+		svg(
+			14,
+			`<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>`,
+		),
+
+	externalLink: () =>
+		svg(
+			13,
+			`<path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/>`,
+		),
+
+	x: () => svg(14, `<line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>`),
 };
 
 export function toolIcon(name: string): string {

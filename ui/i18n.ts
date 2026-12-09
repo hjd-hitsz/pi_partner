@@ -151,6 +151,26 @@ const enMessages = {
 	"toast.noActiveRun": "No active run to abort",
 	"toast.refreshed": "Refreshed",
 	"toast.error": "Action failed: {message}",
+
+	"update.check": "Check Update",
+	"update.checking": "Checking...",
+	"update.availableTitle": "Update available: v{current} → v{latest}",
+	"update.releaseLink": "Release",
+	"update.releaseNotes": "Release notes",
+	"update.upgradeBtn": "Upgrade to v{version}",
+	"update.upgradingTitle": "Installing v{version}...",
+	"update.upgradingBadge": "Upgrading",
+	"update.upgradingDesc": "Downloading release archive, verifying SHA-256 checksum, and staging atomic install.",
+	"update.upgradedTitle": "Upgraded to v{version}",
+	"update.restartBadge": "Restart Required",
+	"update.restartHint": "Restart the MCP server via Customizations > Installed > Pi Partner > MCP > ⋮ > Restart (or restart Antigravity App if skills, rules, or hooks changed).",
+	"update.failedTitle": "Upgrade failed",
+	"update.retry": "Retry",
+	"update.dismiss": "Dismiss",
+	"update.busyHint": "Wait for the active Pi run to finish or abort before upgrading.",
+	"update.unavailable": "Automatic upgrade is unavailable for this installation.",
+	"update.upToDate": "Pi Partner v{current} is up to date (latest: v{latest}).",
+	"update.noReleases": "No GitHub releases published yet (current: v{current}).",
 } as const;
 
 export type MessageKey = keyof typeof enMessages;
@@ -304,6 +324,26 @@ const zhMessages: Record<MessageKey, string> = {
 	"toast.noActiveRun": "当前没有正在运行的任务",
 	"toast.refreshed": "已刷新",
 	"toast.error": "操作失败：{message}",
+
+	"update.check": "检查更新",
+	"update.checking": "检查中...",
+	"update.availableTitle": "发现新版本：v{current} → v{latest}",
+	"update.releaseLink": "查看发布",
+	"update.releaseNotes": "更新说明",
+	"update.upgradeBtn": "升级到 v{version}",
+	"update.upgradingTitle": "正在升级到 v{version}...",
+	"update.upgradingBadge": "升级中",
+	"update.upgradingDesc": "正在下载发布包、校验 SHA-256 哈希并执行原子安装。",
+	"update.upgradedTitle": "已升级至 v{version}",
+	"update.restartBadge": "需重启生效",
+	"update.restartHint": "请在 Antigravity 中进入 Customizations > Installed > Pi Partner > MCP > ⋮ > Restart 重启服务；若更新包含 skills、rules 或 hooks 变更，请重启 Antigravity App。",
+	"update.failedTitle": "升级失败",
+	"update.retry": "重试",
+	"update.dismiss": "关闭",
+	"update.busyHint": "请等待当前 Pi 任务完成或中止后再升级。",
+	"update.unavailable": "当前安装方式不支持自动升级。",
+	"update.upToDate": "Pi Partner v{current} 已是最新版本（最新：v{latest}）。",
+	"update.noReleases": "尚无已发布的 GitHub Release（当前：v{current}）。",
 };
 
 export const MESSAGES: Record<Lang, Record<MessageKey, string>> = {

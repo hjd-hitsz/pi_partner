@@ -3,6 +3,8 @@ import path from "node:path";
 import * as esbuild from "esbuild";
 
 const root = path.resolve(import.meta.dirname, "..");
+const pluginManifest = JSON.parse(fs.readFileSync(path.join(root, "plugin.json"), "utf8"));
+const pluginVersion = typeof pluginManifest.version === "string" ? pluginManifest.version : "0.0.0";
 
 fs.mkdirSync(path.join(root, "dist", "ui"), { recursive: true });
 
@@ -31,6 +33,9 @@ async function buildUi(entry, title, outFile, bodyClass) {
 		format: "iife",
 		charset: "utf8",
 		minify: true,
+		define: {
+			__PI_PARTNER_VERSION__: JSON.stringify(pluginVersion),
+		},
 	});
 	const js = result.outputFiles[0].text;
 	const html = `<!doctype html>

@@ -1,0 +1,745 @@
+import { execFileSync } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { getDataDir } from "./bridge.js";
+import type { UpdateCheckResult, UpdateInstallKind, UpdateInstallResult } from "./types.js";
+
+const DEFAULT_REPO = "hjd-hitsz/pi_partner";
+const DEFAULT_API_BASE = "https://api.github.com";
+const CACHE_TTL_MS = 5 * 60 * 1000;
+const FETCH_TIMEOUT_MS = 15_000;
+const DOWNLOAD_TIMEOUT_MS = 60_000;
+const MAX_ARCHIVE_BYTES = 200 * 1024 * 1024;
+const MAX_SHA256_BYTES = 1024 * 1024;
+const MAX_REDIRECTS = 5;
+
+const REQUIRED_PLUGIN_FILES = [
+	"plugin.json",
+	"mcp_config.json",
+	"hooks.json",
+	"dist/mcp-server.mjs",
+	"dist/ui/dashboard.html",
+	"dist/ui/run-card.html",
+	"scripts/hook-bridge.mjs",
+];
+
+interface PluginManifest {
+	name: string;
+	version: string;
+	repository?: string;
+}
+
+interface GitHubReleaseAsset {
+	name: string;
+	browser_download_url: string;
+	size?: number;
+}
+
+interface GitHubReleasePayload {
+	tag_name?: string;
+	name?: string;
+	body?: string;
+	html_url?: string;
+	published_at?: string;
+	assets?: GitHubReleaseAsset[];
+}
+
+interface CachedReleaseEntry {
+	key: string;
+	expiresAt: number;
+	data: {
+		latestVersion?: string;
+		releaseTag?: string;
+		releaseName?: string;
+		releaseNotes?: string;
+		releaseUrl?: string;
+		publishedAt?: string;
+		assetName?: string;
+		assetUrl?: string;
+		assetSize?: number;
+		sha256Url?: string;
+		checkedAt: string;
+	};
+}
+
+let cachedEntry: CachedReleaseEntry | undefined;
+let installInProgress = false;
+
+export function getPluginRoot(): string {
+	return path.resolve(
+		process.env.PI_PARTNER_PLUGIN_ROOT || process.env.PLUGIN_ROOT || path.resolve(import.meta.dirname, ".."),
+	);
+}
+
+export function readPluginManifest(pluginRoot = getPluginRoot()): PluginManifest {
+	const manifestPath = path.join(pluginRoot, "plugin.json");
+	try {
+		const raw = JSON.parse(fs.readFileSync(manifestPath, "utf8")) as {
+			name?: unknown;
+			version?: unknown;
+			repository?: unknown;
+		};
+		const repo =
+			typeof raw.repository === "string"
+				? raw.repository
+				: raw.repository && typeof raw.repository === "object" && "url" in raw.repository && typeof raw.repository.url === "string"
+					? raw.repository.url
+					: undefined;
+		return {
+			name: typeof raw.name === "string" && raw.name.trim() ? raw.name.trim() : "pi-partner",
+			version: typeof raw.version === "string" && raw.version.trim() ? raw.version.trim() : "0.0.0",
+			repository: repo,
+		};
+	} catch {
+		return { name: "pi-partner", version: "0.0.0" };
+	}
+}
+
+const RUNNING_VERSION = readPluginManifest().version;
+
+export function getRunningVersion(): string {
+	return RUNNING_VERSION;
+}
+
+export function resetUpdaterStateForTest(): void {
+	cachedEntry = undefined;
+	installInProgress = false;
+}
+
+export function parseGitHubRepo(repository?: string): string {
+	const override = process.env.PI_PARTNER_UPDATE_REPO?.trim();
+	if (override) {
+		const normalized = override.replace(/^https?:\/\/github\.com\//i, "").replace(/\.git$/i, "").replace(/\/+$/, "");
+		if (/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(normalized)) {
+			return normalized;
+		}
+	}
+	if (repository) {
+		const cleaned = repository.trim().replace(/^git\+/i, "").replace(/\.git$/i, "").replace(/\/+$/, "");
+		const urlMatch = cleaned.match(/^https?:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)(?:\/.*)?$/i);
+		if (urlMatch) return urlMatch[1];
+		if (/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(cleaned)) return cleaned;
+	}
+	return DEFAULT_REPO;
+}
+
+interface ParsedSemver {
+	major: number;
+	minor: number;
+	patch: number;
+	prerelease: string[];
+}
+
+function parseSemver(raw: string): ParsedSemver {
+	const cleaned = raw.trim().replace(/^v/i, "").split("+")[0] ?? "";
+	const dashIdx = cleaned.indexOf("-");
+	const coreStr = dashIdx === -1 ? cleaned : cleaned.slice(0, dashIdx);
+	const preStr = dashIdx === -1 ? "" : cleaned.slice(dashIdx + 1);
+	const parts = coreStr.split(".").map((p) => {
+		const n = Number.parseInt(p, 10);
+		return Number.isFinite(n) && n >= 0 ? n : 0;
+	});
+	return {
+		major: parts[0] ?? 0,
+		minor: parts[1] ?? 0,
+		patch: parts[2] ?? 0,
+		prerelease: preStr ? preStr.split(".") : [],
+	};
+}
+
+export function compareSemver(a: string, b: string): number {
+	const pa = parseSemver(a);
+	const pb = parseSemver(b);
+	for (const key of ["major", "minor", "patch"] as const) {
+		if (pa[key] !== pb[key]) return pa[key] > pb[key] ? 1 : -1;
+	}
+	if (pa.prerelease.length === 0 && pb.prerelease.length === 0) return 0;
+	if (pa.prerelease.length === 0) return 1;
+	if (pb.prerelease.length === 0) return -1;
+
+	const len = Math.max(pa.prerelease.length, pb.prerelease.length);
+	for (let i = 0; i < len; i++) {
+		const ia = pa.prerelease[i];
+		const ib = pb.prerelease[i];
+		if (ia === undefined) return -1;
+		if (ib === undefined) return 1;
+		if (ia === ib) continue;
+
+		const numA = /^\d+$/.test(ia);
+		const numB = /^\d+$/.test(ib);
+		if (numA && numB) {
+			const na = Number.parseInt(ia, 10);
+			const nb = Number.parseInt(ib, 10);
+			if (na !== nb) return na > nb ? 1 : -1;
+		} else if (numA !== numB) {
+			return numA ? -1 : 1;
+		} else {
+			return ia > ib ? 1 : -1;
+		}
+	}
+	return 0;
+}
+
+function getAgyBin(): string {
+	return process.env.PI_PARTNER_AGY_BIN || "agy";
+}
+
+export function hasAgyCli(): boolean {
+	if (process.env.PI_PARTNER_DISABLE_AGY_CLI === "1") return false;
+	try {
+		execFileSync(getAgyBin(), ["--version"], { stdio: "ignore", timeout: 5000 });
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+export function detectInstallEligibility(pluginRoot: string): {
+	installKind: UpdateInstallKind;
+	canAutoInstall: boolean;
+	cannotInstallReason?: string;
+} {
+	if (fs.existsSync(path.join(pluginRoot, ".git"))) {
+		return {
+			installKind: "dev-repo",
+			canAutoInstall: false,
+			cannotInstallReason:
+				"Running from a Git repository checkout (.git detected). Update via git pull && npm run build && agy plugin install .",
+		};
+	}
+
+	const normalized = path.resolve(pluginRoot).replace(/\\/g, "/");
+	const inStandardPluginsDir =
+		normalized.includes("/.gemini/config/plugins/") ||
+		normalized.includes("/.agents/plugins/") ||
+		normalized.includes("/.agent/plugins/") ||
+		normalized.includes("/_agents/plugins/") ||
+		normalized.includes("/_agent/plugins/");
+
+	if (Boolean(process.env.PLUGIN_ROOT || process.env.PI_PARTNER_PLUGIN_ROOT) || inStandardPluginsDir) {
+		return { installKind: "installed-plugin", canAutoInstall: true };
+	}
+
+	if (hasAgyCli()) {
+		return { installKind: "unknown", canAutoInstall: true };
+	}
+
+	return {
+		installKind: "unknown",
+		canAutoInstall: false,
+		cannotInstallReason: "Not running from an Antigravity plugins directory and agy CLI was not found on PATH.",
+	};
+}
+
+export function assertAllowedDownloadUrl(rawUrl: string, repo: string, stage: "initial" | "redirect" = "initial"): URL {
+	let parsed: URL;
+	try {
+		parsed = new URL(rawUrl);
+	} catch {
+		throw new Error(`Invalid download URL: ${rawUrl}`);
+	}
+
+	const customApiBase = process.env.PI_PARTNER_UPDATE_API_BASE?.trim();
+	if (customApiBase) {
+		const apiOrigin = new URL(customApiBase).origin;
+		if (parsed.origin === apiOrigin) return parsed;
+		throw new Error(`Refusing download from untrusted origin: ${parsed.origin}`);
+	}
+
+	if (parsed.protocol !== "https:") {
+		throw new Error(`Refusing non-HTTPS download URL: ${parsed.toString()}`);
+	}
+
+	if (stage === "initial") {
+		if (parsed.hostname !== "github.com" || !parsed.pathname.startsWith(`/${repo}/releases/download/`)) {
+			throw new Error(`Refusing untrusted release asset URL: ${parsed.toString()}`);
+		}
+		return parsed;
+	}
+
+	const allowedRedirectHosts = new Set([
+		"github.com",
+		"objects.githubusercontent.com",
+		"release-assets.githubusercontent.com",
+	]);
+	if (!allowedRedirectHosts.has(parsed.hostname)) {
+		throw new Error(`Refusing redirected download from untrusted host: ${parsed.hostname}`);
+	}
+	return parsed;
+}
+
+export function parseSha256Sums(content: string, assetName: string): string | undefined {
+	for (const line of content.split(/\r?\n/)) {
+		const trimmed = line.trim();
+		if (!trimmed || trimmed.startsWith("#")) continue;
+		const match = trimmed.match(/^([0-9a-fA-F]{64})\s+[* ]?(.+)$/);
+		if (!match) continue;
+		const digest = match[1].toLowerCase();
+		const target = match[2].trim().replace(/\\/g, "/");
+		if (path.posix.basename(target) === assetName) {
+			return digest;
+		}
+	}
+	return undefined;
+}
+
+function selectReleaseAssets(assets: GitHubReleaseAsset[] = []): {
+	archive?: GitHubReleaseAsset;
+	sha256?: GitHubReleaseAsset;
+} {
+	const strictArchive = assets.find((a) => /^pi-partner-v?[\d.]+(?:-[\w.-]+)?\.tar\.gz$/.test(a.name));
+	const fallbackArchive = strictArchive ?? assets.find((a) => /^pi-partner.*\.tar\.gz$/i.test(a.name));
+	const sha256 = assets.find((a) => a.name.toLowerCase() === "sha256sums.txt");
+	return { archive: fallbackArchive, sha256 };
+}
+
+function getApiBase(): string {
+	return (process.env.PI_PARTNER_UPDATE_API_BASE || DEFAULT_API_BASE).replace(/\/+$/, "");
+}
+
+async function fetchWithAllowedRedirects(
+	initialUrl: string,
+	repo: string,
+	userAgent: string,
+	maxBytes: number,
+): Promise<Buffer> {
+	let currentUrl = assertAllowedDownloadUrl(initialUrl, repo, "initial").toString();
+
+	for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+		const res = await fetch(currentUrl, {
+			redirect: "manual",
+			headers: { "User-Agent": userAgent },
+			signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS),
+		});
+
+		if (res.status >= 300 && res.status < 400) {
+			const location = res.headers.get("location");
+			if (!location) throw new Error(`Redirect response (${res.status}) missing Location header.`);
+			const nextUrl = new URL(location, currentUrl).toString();
+			currentUrl = assertAllowedDownloadUrl(nextUrl, repo, "redirect").toString();
+			continue;
+		}
+
+		if (!res.ok) {
+			throw new Error(`Download failed with HTTP ${res.status} (${res.statusText || "error"})`);
+		}
+		if (res.url) {
+			assertAllowedDownloadUrl(res.url, repo, hop === 0 ? "initial" : "redirect");
+		}
+
+		const clHeader = res.headers.get("content-length");
+		if (clHeader) {
+			const declared = Number.parseInt(clHeader, 10);
+			if (Number.isFinite(declared) && declared > maxBytes) {
+				throw new Error(`Download exceeds maximum allowed size (${declared} > ${maxBytes} bytes).`);
+			}
+		}
+
+		if (!res.body) {
+			return Buffer.alloc(0);
+		}
+		const chunks: Buffer[] = [];
+		let total = 0;
+		const reader = res.body.getReader();
+		try {
+			while (true) {
+				const { done, value } = await reader.read();
+				if (done) break;
+				total += value.byteLength;
+				if (total > maxBytes) {
+					await reader.cancel();
+					throw new Error(`Download exceeded maximum allowed size (${maxBytes} bytes).`);
+				}
+				chunks.push(Buffer.from(value));
+			}
+		} finally {
+			reader.releaseLock();
+		}
+		return Buffer.concat(chunks);
+	}
+
+	throw new Error(`Exceeded maximum redirects (${MAX_REDIRECTS}) while downloading release asset.`);
+}
+
+export async function checkForUpdate(opts?: {
+	force?: boolean;
+	runningVersion?: string;
+}): Promise<UpdateCheckResult> {
+	const pluginRoot = getPluginRoot();
+	const manifest = readPluginManifest(pluginRoot);
+	const runningVersion = opts?.runningVersion ?? RUNNING_VERSION;
+	const onDiskVersion = manifest.version;
+	const pendingRestartVersion = compareSemver(onDiskVersion, runningVersion) > 0 ? onDiskVersion : undefined;
+	const effectiveCurrent = pendingRestartVersion ?? runningVersion;
+	const repo = parseGitHubRepo(manifest.repository);
+	const apiBase = getApiBase();
+	const eligibility = detectInstallEligibility(pluginRoot);
+	const cacheKey = `${pluginRoot}|${repo}|${apiBase}`;
+
+	if (!opts?.force && cachedEntry && cachedEntry.key === cacheKey && cachedEntry.expiresAt > Date.now()) {
+		const d = cachedEntry.data;
+		const hasUpdate = Boolean(d.latestVersion && compareSemver(d.latestVersion, effectiveCurrent) > 0);
+		return {
+			currentVersion: runningVersion,
+			onDiskVersion,
+			pendingRestartVersion,
+			latestVersion: d.latestVersion,
+			hasUpdate,
+			repo,
+			pluginRoot,
+			...eligibility,
+			releaseTag: d.releaseTag,
+			releaseName: d.releaseName,
+			releaseNotes: d.releaseNotes,
+			releaseUrl: d.releaseUrl,
+			publishedAt: d.publishedAt,
+			assetName: d.assetName,
+			assetUrl: d.assetUrl,
+			assetSize: d.assetSize,
+			sha256Url: d.sha256Url,
+			checkedAt: d.checkedAt,
+			cached: true,
+		};
+	}
+
+	const checkedAt = new Date().toISOString();
+	const endpoint = `${apiBase}/repos/${repo}/releases/latest`;
+
+	try {
+		const res = await fetch(endpoint, {
+			headers: {
+				Accept: "application/vnd.github+json",
+				"User-Agent": `pi-partner/${runningVersion}`,
+			},
+			signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+		});
+
+		if (res.status === 404) {
+			cachedEntry = {
+				key: cacheKey,
+				expiresAt: Date.now() + CACHE_TTL_MS,
+				data: { checkedAt },
+			};
+			return {
+				currentVersion: runningVersion,
+				onDiskVersion,
+				pendingRestartVersion,
+				hasUpdate: false,
+				repo,
+				pluginRoot,
+				...eligibility,
+				checkedAt,
+				cached: false,
+			};
+		}
+
+		if (!res.ok) {
+			const rateHint =
+				res.status === 403 && res.headers.get("x-ratelimit-remaining") === "0"
+					? "GitHub API rate limit exceeded. Try again later."
+					: `GitHub API returned HTTP ${res.status}.`;
+			return {
+				currentVersion: runningVersion,
+				onDiskVersion,
+				pendingRestartVersion,
+				hasUpdate: false,
+				repo,
+				pluginRoot,
+				...eligibility,
+				checkedAt,
+				cached: false,
+				error: rateHint,
+			};
+		}
+
+		const payload = (await res.json()) as GitHubReleasePayload;
+		const releaseTag = typeof payload.tag_name === "string" ? payload.tag_name.trim() : undefined;
+		const latestVersion = releaseTag ? releaseTag.replace(/^v/i, "") : undefined;
+		const { archive, sha256 } = selectReleaseAssets(payload.assets);
+		const hasUpdate = Boolean(latestVersion && compareSemver(latestVersion, effectiveCurrent) > 0);
+		const releaseNotes = typeof payload.body === "string" && payload.body.trim() ? payload.body.trim() : undefined;
+
+		cachedEntry = {
+			key: cacheKey,
+			expiresAt: Date.now() + CACHE_TTL_MS,
+			data: {
+				latestVersion,
+				releaseTag,
+				releaseName: typeof payload.name === "string" ? payload.name : undefined,
+				releaseNotes,
+				releaseUrl: typeof payload.html_url === "string" ? payload.html_url : undefined,
+				publishedAt: typeof payload.published_at === "string" ? payload.published_at : undefined,
+				assetName: archive?.name,
+				assetUrl: archive?.browser_download_url,
+				assetSize: archive?.size,
+				sha256Url: sha256?.browser_download_url,
+				checkedAt,
+			},
+		};
+
+		return {
+			currentVersion: runningVersion,
+			onDiskVersion,
+			pendingRestartVersion,
+			latestVersion,
+			hasUpdate,
+			repo,
+			pluginRoot,
+			...eligibility,
+			releaseTag,
+			releaseName: cachedEntry.data.releaseName,
+			releaseNotes,
+			releaseUrl: cachedEntry.data.releaseUrl,
+			publishedAt: cachedEntry.data.publishedAt,
+			assetName: archive?.name,
+			assetUrl: archive?.browser_download_url,
+			assetSize: archive?.size,
+			sha256Url: sha256?.browser_download_url,
+			checkedAt,
+			cached: false,
+		};
+	} catch (err) {
+		const msg = err instanceof Error ? err.message : String(err);
+		return {
+			currentVersion: runningVersion,
+			onDiskVersion,
+			pendingRestartVersion,
+			hasUpdate: false,
+			repo,
+			pluginRoot,
+			...eligibility,
+			checkedAt,
+			cached: false,
+			error: `Update check failed: ${msg}`,
+		};
+	}
+}
+
+function assertNoUnsafeFiles(dir: string): void {
+	const stack = [dir];
+	while (stack.length > 0) {
+		const current = stack.pop()!;
+		for (const entry of fs.readdirSync(current)) {
+			const full = path.join(current, entry);
+			const stat = fs.lstatSync(full);
+			if (stat.isSymbolicLink()) {
+				throw new Error(`Refusing archive containing symbolic link: ${path.relative(dir, full)}`);
+			}
+			if (stat.isFIFO() || stat.isCharacterDevice() || stat.isBlockDevice() || stat.isSocket()) {
+				throw new Error(`Refusing archive containing special file: ${path.relative(dir, full)}`);
+			}
+			if (stat.isDirectory()) {
+				stack.push(full);
+			}
+		}
+	}
+}
+
+function resolveExtractedPluginDir(extractDir: string): string {
+	if (fs.existsSync(path.join(extractDir, "plugin.json"))) {
+		return extractDir;
+	}
+	const entries = fs.readdirSync(extractDir).filter((name) => !name.startsWith("._"));
+	if (entries.length === 1) {
+		const candidate = path.join(extractDir, entries[0]);
+		if (fs.lstatSync(candidate).isDirectory() && fs.existsSync(path.join(candidate, "plugin.json"))) {
+			return candidate;
+		}
+	}
+	throw new Error("Invalid release archive: missing top-level plugin directory with plugin.json.");
+}
+
+function validateExtractedBundle(pluginDir: string): PluginManifest {
+	assertNoUnsafeFiles(pluginDir);
+
+	const manifest = readPluginManifest(pluginDir);
+	if (manifest.name !== "pi-partner" || !manifest.version || manifest.version === "0.0.0") {
+		throw new Error(`Invalid extracted plugin.json manifest (name=${manifest.name}, version=${manifest.version}).`);
+	}
+
+	for (const rel of REQUIRED_PLUGIN_FILES) {
+		const full = path.join(pluginDir, rel);
+		if (!fs.existsSync(full) || !fs.lstatSync(full).isFile()) {
+			throw new Error(`Invalid release archive: missing required file ${rel}`);
+		}
+	}
+
+	if (process.platform !== "win32") {
+		fs.chmodSync(path.join(pluginDir, "dist", "mcp-server.mjs"), 0o755);
+		fs.chmodSync(path.join(pluginDir, "scripts", "hook-bridge.mjs"), 0o755);
+	}
+
+	return manifest;
+}
+
+function assertSafeTarListing(archivePath: string): void {
+	const listing = execFileSync("tar", ["-tzf", archivePath], {
+		encoding: "utf8",
+		timeout: 30_000,
+		maxBuffer: 50 * 1024 * 1024,
+	});
+	for (const line of listing.split(/\r?\n/)) {
+		const entry = line.trim();
+		if (!entry) continue;
+		const norm = entry.replace(/\\/g, "/");
+		if (norm.startsWith("/")) {
+			throw new Error(`Refusing archive with absolute path entry: ${entry}`);
+		}
+		if (norm.split("/").includes("..")) {
+			throw new Error(`Refusing archive with path traversal entry: ${entry}`);
+		}
+		if (/^[A-Za-z]:/.test(norm)) {
+			throw new Error(`Refusing archive with drive-prefixed path entry: ${entry}`);
+		}
+	}
+}
+
+export async function installUpdate(opts?: {
+	force?: boolean;
+	runningVersion?: string;
+	hasActiveRuns?: () => boolean;
+}): Promise<UpdateInstallResult> {
+	if (installInProgress) {
+		throw new Error("An upgrade is already in progress.");
+	}
+	installInProgress = true;
+
+	try {
+		if (opts?.hasActiveRuns?.()) {
+			throw new Error("Cannot upgrade while a Pi Partner task is running. Wait for it to finish or abort it first.");
+		}
+
+		const check = await checkForUpdate({ force: true, runningVersion: opts?.runningVersion });
+		if (check.error) {
+			throw new Error(check.error);
+		}
+		if (!check.canAutoInstall) {
+			throw new Error(check.cannotInstallReason || "Automatic upgrade is not available for this installation.");
+		}
+		if (!check.hasUpdate && !opts?.force) {
+			throw new Error(`Pi Partner is already up to date (v${check.onDiskVersion}).`);
+		}
+		if (!check.assetUrl || !check.assetName) {
+			throw new Error("Latest release does not provide a Pi Partner .tar.gz archive asset.");
+		}
+		if (!check.sha256Url) {
+			throw new Error("Latest release is missing SHA256SUMS.txt; refusing unverified upgrade.");
+		}
+
+		const userAgent = `pi-partner/${check.currentVersion}`;
+		const stagingDir = path.join(
+			getDataDir(),
+			"updates",
+			"staging",
+			`${Date.now()}-${process.pid}-${crypto.randomUUID().slice(0, 8)}`,
+		);
+		fs.mkdirSync(stagingDir, { recursive: true });
+
+		try {
+			const sumsBuf = await fetchWithAllowedRedirects(check.sha256Url, check.repo, userAgent, MAX_SHA256_BYTES);
+			const expectedSha256 = parseSha256Sums(sumsBuf.toString("utf8"), check.assetName);
+			if (!expectedSha256) {
+				throw new Error(`SHA256SUMS.txt does not contain an entry for ${check.assetName}.`);
+			}
+
+			const archiveBuf = await fetchWithAllowedRedirects(check.assetUrl, check.repo, userAgent, MAX_ARCHIVE_BYTES);
+			const actualSha256 = crypto.createHash("sha256").update(archiveBuf).digest("hex");
+			if (!crypto.timingSafeEqual(Buffer.from(actualSha256, "hex"), Buffer.from(expectedSha256, "hex"))) {
+				throw new Error(`SHA-256 checksum mismatch for ${check.assetName}.`);
+			}
+
+			const archivePath = path.join(stagingDir, path.basename(check.assetName));
+			fs.writeFileSync(archivePath, archiveBuf);
+			assertSafeTarListing(archivePath);
+
+			const extractDir = path.join(stagingDir, "extracted");
+			fs.mkdirSync(extractDir, { recursive: true });
+			execFileSync("tar", ["-xzf", archivePath, "-C", extractDir], {
+				timeout: 60_000,
+				maxBuffer: 20 * 1024 * 1024,
+			});
+
+			const extractedPluginDir = resolveExtractedPluginDir(extractDir);
+			const installedManifest = validateExtractedBundle(extractedPluginDir);
+
+			let method: UpdateInstallResult["method"];
+			if (hasAgyCli()) {
+				execFileSync(getAgyBin(), ["plugin", "install", extractedPluginDir], {
+					encoding: "utf8",
+					timeout: 60_000,
+					maxBuffer: 20 * 1024 * 1024,
+				});
+				method = "agy-cli";
+			} else if (check.installKind === "installed-plugin") {
+				if (fs.existsSync(path.join(check.pluginRoot, ".git"))) {
+					throw new Error("Refusing direct-swap upgrade on a Git repository checkout.");
+				}
+				const parentDir = path.dirname(check.pluginRoot);
+				fs.mkdirSync(parentDir, { recursive: true });
+				const suffix = `${Date.now()}-${process.pid}-${crypto.randomUUID().slice(0, 6)}`;
+				const siblingNew = path.join(parentDir, `.pi-partner-new-${suffix}`);
+				const siblingBackup = path.join(parentDir, `.pi-partner-backup-${suffix}`);
+
+				fs.cpSync(extractedPluginDir, siblingNew, { recursive: true, preserveTimestamps: true });
+				if (process.platform !== "win32") {
+					fs.chmodSync(path.join(siblingNew, "dist", "mcp-server.mjs"), 0o755);
+					fs.chmodSync(path.join(siblingNew, "scripts", "hook-bridge.mjs"), 0o755);
+				}
+
+				const hadExisting = fs.existsSync(check.pluginRoot);
+				try {
+					if (hadExisting) {
+						fs.renameSync(check.pluginRoot, siblingBackup);
+					}
+					try {
+						fs.renameSync(siblingNew, check.pluginRoot);
+					} catch (swapErr) {
+						if (hadExisting && fs.existsSync(siblingBackup) && !fs.existsSync(check.pluginRoot)) {
+							try {
+								fs.renameSync(siblingBackup, check.pluginRoot);
+							} catch {
+								// Best-effort rollback only
+							}
+						}
+						throw swapErr;
+					}
+				} catch (err) {
+					fs.rmSync(siblingNew, { recursive: true, force: true });
+					const code = (err as NodeJS.ErrnoException)?.code;
+					if (code === "EBUSY" || code === "EPERM") {
+						throw new Error(
+							`Failed to replace ${check.pluginRoot} because files are locked (${code}). Close Antigravity or stop running MCP processes and retry, or install agy CLI.`,
+						);
+					}
+					throw err;
+				}
+
+				if (hadExisting) {
+					fs.rmSync(siblingBackup, { recursive: true, force: true });
+				}
+				method = "direct-swap";
+			} else {
+				throw new Error("Cannot install update automatically: agy CLI is unavailable and plugin is not in an Antigravity plugins directory.");
+			}
+
+			cachedEntry = undefined;
+			return {
+				upgraded: true,
+				previousVersion: check.currentVersion,
+				installedVersion: installedManifest.version,
+				method,
+				pluginRoot: check.pluginRoot,
+				releaseTag: check.releaseTag ?? `v${installedManifest.version}`,
+				releaseUrl: check.releaseUrl,
+				restartRequired: true,
+				restartHint:
+					"Restart the MCP server via Customizations > Installed > Pi Partner > MCP > ⋮ > Restart (or restart Antigravity App if skills, rules, or hooks changed).",
+			};
+		} finally {
+			fs.rmSync(stagingDir, { recursive: true, force: true });
+		}
+	} finally {
+		installInProgress = false;
+	}
+}

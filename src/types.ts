@@ -57,3 +57,42 @@ export interface SessionSummary {
 	lastRunStatus?: RunState["status"];
 	updatedAt: string;
 }
+
+export type UpdateInstallKind = "installed-plugin" | "dev-repo" | "unknown";
+
+export interface UpdateCheckResult {
+	currentVersion: string;
+	onDiskVersion: string;
+	pendingRestartVersion?: string;
+	latestVersion?: string;
+	hasUpdate: boolean;
+	repo: string;
+	pluginRoot: string;
+	installKind: UpdateInstallKind;
+	canAutoInstall: boolean;
+	cannotInstallReason?: string;
+	releaseTag?: string;
+	releaseName?: string;
+	releaseNotes?: string;
+	releaseUrl?: string;
+	publishedAt?: string;
+	assetName?: string;
+	assetUrl?: string;
+	assetSize?: number;
+	sha256Url?: string;
+	checkedAt: string;
+	cached: boolean;
+	error?: string;
+}
+
+export interface UpdateInstallResult {
+	upgraded: boolean;
+	previousVersion: string;
+	installedVersion: string;
+	method: "agy-cli" | "direct-swap";
+	pluginRoot: string;
+	releaseTag: string;
+	releaseUrl?: string;
+	restartRequired: boolean;
+	restartHint: string;
+}

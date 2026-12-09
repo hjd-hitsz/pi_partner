@@ -441,6 +441,16 @@ export class SessionHub {
 		};
 	}
 
+	hasActiveRuns(): boolean {
+		for (const run of this.runs.values()) {
+			if (run.status === "running") return true;
+		}
+		for (const entry of this.managed.values()) {
+			if (entry.session.isStreaming) return true;
+		}
+		return false;
+	}
+
 	disposeAll() {
 		for (const entry of this.managed.values()) {
 			entry.session.dispose();

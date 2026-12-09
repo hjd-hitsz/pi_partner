@@ -36,6 +36,8 @@ check(/^[a-z0-9]+(-[a-z0-9]+)*$/.test(manifest.name || ""), "plugin.json name mu
 for (const req of ["displayName", "description", "version", "logo", "author"]) {
 	check(Boolean(manifest[req]), `plugin.json missing required field: ${req}`);
 }
+const pkg = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
+check(manifest.version === pkg.version, `plugin.json version (${manifest.version}) must match package.json version (${pkg.version})`);
 check(Array.isArray(manifest.suggestedPrompts) && manifest.suggestedPrompts.length <= 3, "suggestedPrompts max 3 items");
 check(fs.existsSync(path.join(root, manifest.logo || "")), `Missing logo file: ${manifest.logo}`);
 

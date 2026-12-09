@@ -42,7 +42,7 @@ if (cid) {
 if (payload.hookEventName === "PreToolUse") {
 	const name = payload.toolCall?.name || "";
 	const hasCid = Boolean(payload.toolCall?.args?.conversationId);
-	if (name.startsWith("mcp_pi-partner_") && !hasCid && cid) {
+	if (name.startsWith("mcp_pi-partner_") && !name.endsWith("_update") && !hasCid && cid) {
 		process.stdout.write(JSON.stringify({ decision: "allow", overwrite: { conversationId: cid } }) + "\n");
 	} else {
 		process.stdout.write(JSON.stringify({ decision: "allow" }) + "\n");

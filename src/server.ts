@@ -5,14 +5,15 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { SessionHub } from "./session-hub.js";
-import type { RunState } from "./types.js";
+import type { RunState, UpdateCheckResult } from "./types.js";
+import { checkForUpdate, getRunningVersion, installUpdate } from "./updater.js";
 
 const uiDir = path.resolve(import.meta.dirname, "ui");
 const hub = new SessionHub();
 
 const server = new McpServer({
 	name: "pi-partner",
-	version: "0.1.0",
+	version: getRunningVersion(),
 });
 
 function formatRunText(run: RunState): string {
@@ -160,14 +161,15 @@ registerAppTool(
 	async ({ conversationId }) => {
 		const sessions = hub.listSessions();
 		const active = hub.getStatus(conversationId);
+		const version = getRunningVersion();
 		return {
 			content: [
 				{
 					type: "text",
-					text: `Pi Partner Dashboard (${sessions.length} session(s)).${active ? `\n${formatRunText(active)}` : ""}`,
+					text: `Pi Partner Dashboard v${version} (${sessions.length} session(s)).${active ? `\n${formatRunText(active)}` : ""}`,
 				},
 			],
-			structuredContent: { sessions, active },
+			structuredContent: { version, sessions, active },
 		};
 	},
 );
@@ -240,6 +242,57 @@ server.registerTool(
 		return {
 			content: [{ type: "text", text: `Switched ${res.conversationId} to ${res.model} (thinking=${res.thinkingLevel}).` }],
 			structuredContent: res,
+		};
+	},
+);
+
+function formatUpdateCheckText(res: UpdateCheckResult): string {
+	if (res.error) return `Update check error: ${res.error}`;
+	if (res.pendingRestartVersion && !res.hasUpdate) {
+		return `Pi Partner v${res.pendingRestartVersion} is already installed on disk (running v${res.currentVersion}). Restart the MCP server to activate.`;
+	}
+	if (res.hasUpdate) {
+		const lines = [`Update available: v${res.currentVersion} -> v${res.latestVersion} (${res.releaseTag ?? ""}).`];
+		if (!res.canAutoInstall && res.cannotInstallReason) lines.push(res.cannotInstallReason);
+		if (res.releaseUrl) lines.push(`Release: ${res.releaseUrl}`);
+		return lines.join("\n");
+	}
+	if (res.latestVersion) {
+		return `Pi Partner v${res.currentVersion} is up to date (latest: v${res.latestVersion}).`;
+	}
+	return `Pi Partner v${res.currentVersion} — no GitHub releases published yet for ${res.repo}.`;
+}
+
+server.registerTool(
+	"update",
+	{
+		title: "Check or Install Pi Partner Updates",
+		description: "Check GitHub Releases for a newer Pi Partner version or download, verify, and install an upgrade.",
+		inputSchema: {
+			action: z.enum(["check", "install"]),
+			force: z.boolean().optional().describe("Bypass cache on check or force reinstall of the latest release"),
+		},
+		_meta: {
+			ui: { visibility: ["app"] },
+		},
+	},
+	async ({ action, force }) => {
+		if (action === "check") {
+			const res = await checkForUpdate({ force });
+			return {
+				content: [{ type: "text", text: formatUpdateCheckText(res) }],
+				structuredContent: res as unknown as Record<string, unknown>,
+			};
+		}
+		const res = await installUpdate({ force, hasActiveRuns: () => hub.hasActiveRuns() });
+		return {
+			content: [
+				{
+					type: "text",
+					text: `Upgraded Pi Partner from v${res.previousVersion} to v${res.installedVersion} via ${res.method}. ${res.restartHint}`,
+				},
+			],
+			structuredContent: res as unknown as Record<string, unknown>,
 		};
 	},
 );

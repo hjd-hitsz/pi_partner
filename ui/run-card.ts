@@ -14,8 +14,10 @@ import {
 } from "./i18n.js";
 import { icons, toolIcon } from "./icons.js";
 
+declare const __PI_PARTNER_VERSION__: string;
+
 const root = document.getElementById("app")!;
-const app = new App({ name: "pi-partner-card", version: "0.1.0" });
+const app = new App({ name: "pi-partner-card", version: __PI_PARTNER_VERSION__ });
 
 let lang: Lang = getInitialLang();
 let currentRun: RunState | undefined;
