@@ -47,7 +47,7 @@ export interface RunState {
 	logPath: string;
 }
 
-export type ThinkingLevelValue = "off" | "minimal" | "low" | "medium" | "high" | "xhigh";
+export type ThinkingLevelValue = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 
 export type ModelSource = "default" | "override";
 
@@ -59,6 +59,8 @@ export interface ModelInfo {
 	key: string;
 	name: string;
 	reasoning: boolean;
+	supportedThinkingLevels: ThinkingLevelValue[];
+	thinkingLevelsExact: boolean;
 	contextWindow?: number;
 	enabled: boolean;
 	isDefault: boolean;
@@ -127,3 +129,20 @@ export interface UpdateInstallResult {
 	restartRequired: boolean;
 	restartHint: string;
 }
+
+export interface InspectInfo {
+	conversationId: string;
+	bridge?: BridgeContext;
+	cursor: { lastSyncedStepIndex: number; artifactHashes?: Record<string, string> };
+	persistedMessageCount: number;
+	persistedPreview: Array<{ role: string; summary: string }>;
+	pendingDeltaStats: {
+		syncedSteps: number;
+		mappedToolCalls: number;
+		skippedEchoCalls: number;
+		externalNotes: number;
+		syncedArtifacts: number;
+	};
+	pendingPreview: Array<{ role: string; summary: string }>;
+}
+

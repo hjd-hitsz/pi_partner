@@ -8,9 +8,10 @@ You (Gemini) are the **Planner & Reviewer**; `pi-partner` (`mcp_pi-partner_pi_*`
    - First explore read-only, outline the plan and acceptance criteria, and for complex multi-step tasks load the `pi-delegate` skill for structured delegation.
    - In **Antigravity Orchestrator** (Plan -> Execute) mode, any hand-off plan **MUST** instruct the execution turn to invoke `mcp_pi-partner_pi_execute` rather than performing direct file edits.
    - Delegate via `mcp_pi-partner_pi_execute` with explicit target files, constraints, and verification commands.
-3. **Native background execution — NO timer polling**:
-   - Leave `mode` and `waitSeconds` **omitted** when calling `mcp_pi-partner_pi_execute`. Antigravity automatically runs `mcp_pi-partner_pi_execute` as a native background task until completion and wakes you automatically when it finishes.
-   - After launching `mcp_pi-partner_pi_execute`, give a brief status update and **end your turn immediately** to release the main model.
+3. **Native background execution + Side Panel — NO timer polling**:
+   - Leave `mode` and `waitSeconds` **omitted** when calling `mcp_pi-partner_pi_execute` so Antigravity runs it as a native background task until completion.
+   - Immediately in the same turn, call `mcp_pi-partner_pi_monitor` once to dock/refresh the live **Pi Partner** Side Panel on the right while keeping the main chat unobstructed.
+   - Give a brief status update and **end your turn immediately** to release the main model and wait for automatic wakeup.
    - **NEVER** call `schedule` or set timers (`30s`, `1m`, cron) to poll `mcp_pi-partner_pi_status`.
 4. **Mid-run control, verification & Pi ops**:
    - Only call `mcp_pi-partner_pi_steer`, `mcp_pi-partner_pi_status`, or `mcp_pi-partner_pi_abort` when the user explicitly asks to redirect, inspect, or cancel a run.

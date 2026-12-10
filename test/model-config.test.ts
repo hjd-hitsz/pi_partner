@@ -40,7 +40,7 @@ describe("modelKey & parseModelKey helpers", () => {
 	});
 
 	it("validates thinking levels accurately", () => {
-		for (const lvl of ["off", "minimal", "low", "medium", "high", "xhigh"]) {
+		for (const lvl of ["off", "minimal", "low", "medium", "high", "xhigh", "max"]) {
 			expect(isThinkingLevel(lvl)).toBe(true);
 		}
 		expect(isThinkingLevel("ultra")).toBe(false);

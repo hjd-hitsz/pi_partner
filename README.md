@@ -8,8 +8,8 @@
 
 - **Turn-by-Turn Structural Context Sync**: Incrementally parses Antigravity's `transcript.jsonl` / `transcript_full.jsonl` and Markdown artifacts, maps Antigravity file/shell/search tools (`read_file`, `write_file`, `edit_file`, `multi_replace_file_content`, `run_command`, `grep_search`, `find_by_name`, `list_dir`) to Pi's equivalent native tools (`read`, `write`, `edit`, `bash`, `grep`, `find`, `ls`), skips `pi-partner` echo calls, and appends new turns to a persistent Pi `SessionManager` per conversation.
 - **Zero-Config Native Model Reuse + Full Data Isolation**: Reads `~/.pi/agent/models.json` and `auth.json` **strictly read-only** (never locking or modifying host Pi files), while storing all plugin state, auth overlays, sessions, and logs under `${PLUGIN_DATA}` (`~/.pi-partner/data` fallback).
-- **Native Background Execution & Reactive Wakeup**: `execute` runs with Antigravity's `"background": "always"` and `"timeoutSeconds": -1` until completion, forwarding MCP `notifications/progress` and `AbortSignal` cancellations (`hub.abort()`), so the main model yields immediately without polling timers and automatically wakes on finish; control live runs via `status`, `steer`, and `abort`.
-- **MCP Apps Live Dashboard**: Ships an inline execution card and a Side Panel / Full-Page **Pi Partner** control center in Antigravity App (gracefully degrades to clean plain text on Antigravity CLI and IDEs).
+- **Native Background Execution & Right-Hand Side Panel Docking**: `execute` runs with Antigravity's `"background": "always"` and `"timeoutSeconds": -1` until completion while forwarding MCP `notifications/progress` and `AbortSignal` cancellations (`hub.abort()`), and `monitor` (`"eager": true`, `"background": "off"`) opens or refreshes the **Pi Partner** Side Panel (`aux_pane`) on the right so the main chat stays unobstructed and wakes automatically when Pi finishes; control live runs via `steer`, `abort`, or `status`.
+- **MCP Apps Live Dashboard**: Ships an Execution-First Side Panel (`aux_pane`) / Full-Page (`global`) **Pi Partner** control center and inline execution card in Antigravity App (gracefully degrades to clean plain text on Antigravity CLI and IDEs).
 
 ## Architecture
 
@@ -17,11 +17,11 @@
 Antigravity (Gemini Planner / pi-partner Read-Only Agent)
   ├── hooks.json (scripts/hook-bridge.mjs) ──▶ ~/.pi-partner/bridge/
   ├── rules/AGENTS.md & agents/pi-partner.md
-  └── mcp_config.json (dist/mcp-server.mjs, background: "always", timeoutSeconds: -1)
+  └── mcp_config.json (dist/mcp-server.mjs, execute background: "always", monitor background: "off", timeoutSeconds: -1)
         ├── Translator (transcript.jsonl + artifacts ──▶ Pi User/Assistant/ToolResult)
         ├── ReadOnlyHostCredentialStore (host ~/.pi/agent/ read-only + ${PLUGIN_DATA} isolated)
         ├── Pi Coding Agent SDK (SessionManager + 7 native tools)
-        └── MCP Apps UI (dist/ui/run-card.html & dist/ui/dashboard.html)
+        └── MCP Apps UI (dist/ui/dashboard.html & dist/ui/run-card.html)
 ```
 
 ## Installation
@@ -66,10 +66,10 @@ The plugin installs enabled immediately with zero configuration prompts.
 | Tool | Eager | Purpose |
 |---|---|---|
 | `execute` | Yes | Sync Antigravity context into Pi and execute a scoped coding task to completion inside Antigravity's native background task (`"background": "always"`, `"timeoutSeconds": -1`). |
+| `monitor` | Yes | Open or refresh the **Pi Partner** dashboard in Side Panel (`aux_pane`, `"background": "off"`) or Left Sidebar (`global`) to track live background runs without blocking chat. |
 | `status` | Yes | Query live/latest run status, synced steps, tool trace, modified files, usage, and log path on demand. |
 | `steer` | Yes | Send mid-run `steer` or queued `followUp` instructions to an active Pi session. |
 | `abort` | Yes | Gracefully abort the active Pi run (also wired automatically to MCP `AbortSignal` / Overview Cancel Task). |
-| `monitor` | No | Open the **Pi Partner** dashboard in Side Panel (`aux_pane`) or Left Sidebar (`global`). |
 | `sessions` | No | `list` sessions, `inspect` translated context, `compact` history, or `reset` a conversation mapping. |
 | `models` | No | `list` models (with optional `includeDisabled`), `set_default` global model/thinking level, `set` or `use_default` per-conversation override, or `set_enabled` to toggle which models are enabled. |
 | `update` | No | Dashboard helper (`visibility: ["app"]`): `check` GitHub Releases or `install` a SHA-256 verified release archive. |

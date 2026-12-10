@@ -614,21 +614,38 @@ describe("Pi Partner real Pi SDK & MCP stdio integration", () => {
 	it("configures native background execution, emits MCP progress notifications, and propagates AbortSignal", async () => {
 		const mcpCfg = JSON.parse(
 			fs.readFileSync(path.resolve(import.meta.dirname, "..", "mcp_config.json"), "utf8"),
-		) as { mcpServers: { pi: { timeoutSeconds?: number; tools?: Record<string, { background?: string }> } } };
+		) as {
+			mcpServers: {
+				pi: {
+					timeoutSeconds?: number;
+					tools?: Record<string, { background?: string; eager?: boolean }>;
+				};
+			};
+		};
 		expect(mcpCfg.mcpServers.pi.timeoutSeconds).toBe(-1);
 		expect(mcpCfg.mcpServers.pi.tools?.execute?.background).toBe("always");
+		expect(mcpCfg.mcpServers.pi.tools?.monitor?.eager).toBe(true);
+		expect(mcpCfg.mcpServers.pi.tools?.monitor?.background).toBe("off");
 
-		// 1. Direct SessionHub.execute AbortSignal propagation
+		// 1. Direct SessionHub.execute AbortSignal propagation & synchronous running registration
 		const hubDataDir = path.join(tempRoot, "data-hub-abort");
 		fs.mkdirSync(hubDataDir, { recursive: true });
 		const prevDataDir = process.env.PI_PARTNER_DATA_DIR;
 		process.env.PI_PARTNER_DATA_DIR = hubDataDir;
 		const hub = new SessionHub();
 		try {
+			const hubModels = await hub.getModelsSnapshot({ includeDisabled: true });
+			const coder = hubModels.models.find((m) => m.key === "mock-local/mock-coder");
+			const coderPro = hubModels.models.find((m) => m.key === "mock-local/mock-coder-pro");
+			expect(coder?.supportedThinkingLevels).toEqual(["off"]);
+			expect(coder?.thinkingLevelsExact).toBe(true);
+			expect(coderPro?.supportedThinkingLevels).toEqual(["off", "low", "medium", "high", "xhigh", "max"]);
+			expect(coderPro?.thinkingLevelsExact).toBe(false);
+
 			const hubAbort = new AbortController();
 			let hubTriggerTimer: ReturnType<typeof setTimeout> | undefined;
 			const hubFallbackTimer = setTimeout(() => hubAbort.abort(), 1500);
-			const abortedRun = await hub.execute({
+			const execPromise = hub.execute({
 				conversationId: "conv-hub-abort",
 				task: "[HOLD_UNTIL_ABORT] wait for cancel",
 				signal: hubAbort.signal,
@@ -638,6 +655,8 @@ describe("Pi Partner real Pi SDK & MCP stdio integration", () => {
 					}
 				},
 			});
+			expect(hub.getStatus("conv-hub-abort")?.status).toBe("running");
+			const abortedRun = await execPromise;
 			clearTimeout(hubFallbackTimer);
 			if (hubTriggerTimer) clearTimeout(hubTriggerTimer);
 			expect(abortedRun.status).toBe("aborted");

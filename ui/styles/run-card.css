@@ -1,0 +1,50 @@
+body.page-card {
+	background: transparent;
+}
+
+.card-shell {
+	border: 1px solid var(--border);
+	border-radius: var(--radius-lg);
+	background: var(--surface);
+	padding: 12px;
+	display: flex;
+	flex-direction: column;
+	gap: 10px;
+}
+
+.card-topbar {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+	flex-wrap: wrap;
+}
+
+.card-meta-row {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	flex-wrap: wrap;
+}
+
+.trace-disclosure summary {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+	padding: 7px 10px;
+	border: 1px solid var(--border);
+	border-radius: var(--radius-sm);
+	background: var(--surface-subtle);
+	font-size: 12px;
+	font-weight: 600;
+	cursor: pointer;
+}
+
+.trace-disclosure[open] > summary .disclosure-chevron {
+	transform: rotate(90deg);
+}
+
+.trace-disclosure .step-timeline {
+	margin-top: 8px;
+}

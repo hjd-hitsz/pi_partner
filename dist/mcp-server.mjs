@@ -1,22 +1,21 @@
 #!/usr/bin/env node
 
 // src/server.ts
-import fs7 from "node:fs";
-import path7 from "node:path";
-import { RESOURCE_MIME_TYPE, registerAppResource, registerAppTool } from "@modelcontextprotocol/ext-apps/server";
+import fs8 from "node:fs";
+import path8 from "node:path";
+import { RESOURCE_MIME_TYPE, registerAppResource } from "@modelcontextprotocol/ext-apps/server";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { z } from "zod";
 
-// src/session-hub.ts
+// src/mcp/execution-tools.ts
+import { registerAppTool } from "@modelcontextprotocol/ext-apps/server";
+import { z as z2 } from "zod";
+
+// src/updater.ts
 import { execFileSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
-import fs5 from "node:fs";
-import path5 from "node:path";
-import {
-  createAgentSession,
-  SessionManager
-} from "@earendil-works/pi-coding-agent";
+import crypto from "node:crypto";
+import fs2 from "node:fs";
+import path2 from "node:path";
 
 // src/bridge.ts
 import fs from "node:fs";
@@ -43,16 +42,1012 @@ function listBridgeContexts() {
   return fs.readdirSync(convDir).filter((name) => name.endsWith(".json")).map((name) => JSON.parse(fs.readFileSync(path.join(convDir, name), "utf8"))).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
 }
 
+// src/updater.ts
+var DEFAULT_REPO = "hjd-hitsz/pi_partner";
+var DEFAULT_API_BASE = "https://api.github.com";
+var CACHE_TTL_MS = 5 * 60 * 1e3;
+var FETCH_TIMEOUT_MS = 15e3;
+var DOWNLOAD_TIMEOUT_MS = 6e4;
+var MAX_ARCHIVE_BYTES = 200 * 1024 * 1024;
+var MAX_SHA256_BYTES = 1024 * 1024;
+var MAX_REDIRECTS = 5;
+var REQUIRED_PLUGIN_FILES = [
+  "plugin.json",
+  "mcp_config.json",
+  "hooks.json",
+  "dist/mcp-server.mjs",
+  "dist/ui/dashboard.html",
+  "dist/ui/run-card.html",
+  "scripts/hook-bridge.mjs"
+];
+var cachedEntry;
+var installInProgress = false;
+function getPluginRoot() {
+  return path2.resolve(
+    process.env.PI_PARTNER_PLUGIN_ROOT || process.env.PLUGIN_ROOT || path2.resolve(import.meta.dirname, "..")
+  );
+}
+function readPluginManifest(pluginRoot = getPluginRoot()) {
+  const manifestPath = path2.join(pluginRoot, "plugin.json");
+  try {
+    const raw = JSON.parse(fs2.readFileSync(manifestPath, "utf8"));
+    const repo = typeof raw.repository === "string" ? raw.repository : raw.repository && typeof raw.repository === "object" && "url" in raw.repository && typeof raw.repository.url === "string" ? raw.repository.url : void 0;
+    return {
+      name: typeof raw.name === "string" && raw.name.trim() ? raw.name.trim() : "pi-partner",
+      version: typeof raw.version === "string" && raw.version.trim() ? raw.version.trim() : "0.0.0",
+      repository: repo
+    };
+  } catch {
+    return { name: "pi-partner", version: "0.0.0" };
+  }
+}
+var RUNNING_VERSION = readPluginManifest().version;
+function getRunningVersion() {
+  return RUNNING_VERSION;
+}
+function parseGitHubRepo(repository) {
+  const override = process.env.PI_PARTNER_UPDATE_REPO?.trim();
+  if (override) {
+    const normalized = override.replace(/^https?:\/\/github\.com\//i, "").replace(/\.git$/i, "").replace(/\/+$/, "");
+    if (/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(normalized)) {
+      return normalized;
+    }
+  }
+  if (repository) {
+    const cleaned = repository.trim().replace(/^git\+/i, "").replace(/\.git$/i, "").replace(/\/+$/, "");
+    const urlMatch = cleaned.match(/^https?:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)(?:\/.*)?$/i);
+    if (urlMatch) return urlMatch[1];
+    if (/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(cleaned)) return cleaned;
+  }
+  return DEFAULT_REPO;
+}
+function parseSemver(raw) {
+  const cleaned = raw.trim().replace(/^v/i, "").split("+")[0] ?? "";
+  const dashIdx = cleaned.indexOf("-");
+  const coreStr = dashIdx === -1 ? cleaned : cleaned.slice(0, dashIdx);
+  const preStr = dashIdx === -1 ? "" : cleaned.slice(dashIdx + 1);
+  const parts = coreStr.split(".").map((p) => {
+    const n = Number.parseInt(p, 10);
+    return Number.isFinite(n) && n >= 0 ? n : 0;
+  });
+  return {
+    major: parts[0] ?? 0,
+    minor: parts[1] ?? 0,
+    patch: parts[2] ?? 0,
+    prerelease: preStr ? preStr.split(".") : []
+  };
+}
+function compareSemver(a, b) {
+  const pa = parseSemver(a);
+  const pb = parseSemver(b);
+  for (const key of ["major", "minor", "patch"]) {
+    if (pa[key] !== pb[key]) return pa[key] > pb[key] ? 1 : -1;
+  }
+  if (pa.prerelease.length === 0 && pb.prerelease.length === 0) return 0;
+  if (pa.prerelease.length === 0) return 1;
+  if (pb.prerelease.length === 0) return -1;
+  const len = Math.max(pa.prerelease.length, pb.prerelease.length);
+  for (let i = 0; i < len; i++) {
+    const ia = pa.prerelease[i];
+    const ib = pb.prerelease[i];
+    if (ia === void 0) return -1;
+    if (ib === void 0) return 1;
+    if (ia === ib) continue;
+    const numA = /^\d+$/.test(ia);
+    const numB = /^\d+$/.test(ib);
+    if (numA && numB) {
+      const na = Number.parseInt(ia, 10);
+      const nb = Number.parseInt(ib, 10);
+      if (na !== nb) return na > nb ? 1 : -1;
+    } else if (numA !== numB) {
+      return numA ? -1 : 1;
+    } else {
+      return ia > ib ? 1 : -1;
+    }
+  }
+  return 0;
+}
+function getAgyBin() {
+  return process.env.PI_PARTNER_AGY_BIN || "agy";
+}
+function hasAgyCli() {
+  if (process.env.PI_PARTNER_DISABLE_AGY_CLI === "1") return false;
+  try {
+    execFileSync(getAgyBin(), ["--version"], { stdio: "ignore", timeout: 5e3 });
+    return true;
+  } catch {
+    return false;
+  }
+}
+function detectInstallEligibility(pluginRoot) {
+  if (fs2.existsSync(path2.join(pluginRoot, ".git"))) {
+    return {
+      installKind: "dev-repo",
+      canAutoInstall: false,
+      cannotInstallReason: "Running from a Git repository checkout (.git detected). Update via git pull && npm run build && agy plugin install ."
+    };
+  }
+  const normalized = path2.resolve(pluginRoot).replace(/\\/g, "/");
+  const inStandardPluginsDir = normalized.includes("/.gemini/config/plugins/") || normalized.includes("/.agents/plugins/") || normalized.includes("/.agent/plugins/") || normalized.includes("/_agents/plugins/") || normalized.includes("/_agent/plugins/");
+  if (Boolean(process.env.PLUGIN_ROOT || process.env.PI_PARTNER_PLUGIN_ROOT) || inStandardPluginsDir) {
+    return { installKind: "installed-plugin", canAutoInstall: true };
+  }
+  if (hasAgyCli()) {
+    return { installKind: "unknown", canAutoInstall: true };
+  }
+  return {
+    installKind: "unknown",
+    canAutoInstall: false,
+    cannotInstallReason: "Not running from an Antigravity plugins directory and agy CLI was not found on PATH."
+  };
+}
+function assertAllowedDownloadUrl(rawUrl, repo, stage = "initial") {
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error(`Invalid download URL: ${rawUrl}`);
+  }
+  const customApiBase = process.env.PI_PARTNER_UPDATE_API_BASE?.trim();
+  if (customApiBase) {
+    const apiOrigin = new URL(customApiBase).origin;
+    if (parsed.origin === apiOrigin) return parsed;
+    throw new Error(`Refusing download from untrusted origin: ${parsed.origin}`);
+  }
+  if (parsed.protocol !== "https:") {
+    throw new Error(`Refusing non-HTTPS download URL: ${parsed.toString()}`);
+  }
+  if (stage === "initial") {
+    if (parsed.hostname !== "github.com" || !parsed.pathname.startsWith(`/${repo}/releases/download/`)) {
+      throw new Error(`Refusing untrusted release asset URL: ${parsed.toString()}`);
+    }
+    return parsed;
+  }
+  const allowedRedirectHosts = /* @__PURE__ */ new Set([
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com"
+  ]);
+  if (!allowedRedirectHosts.has(parsed.hostname)) {
+    throw new Error(`Refusing redirected download from untrusted host: ${parsed.hostname}`);
+  }
+  return parsed;
+}
+function parseSha256Sums(content, assetName) {
+  for (const line of content.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const match = trimmed.match(/^([0-9a-fA-F]{64})\s+[* ]?(.+)$/);
+    if (!match) continue;
+    const digest = match[1].toLowerCase();
+    const target = match[2].trim().replace(/\\/g, "/");
+    if (path2.posix.basename(target) === assetName) {
+      return digest;
+    }
+  }
+  return void 0;
+}
+function selectReleaseAssets(assets = []) {
+  const strictArchive = assets.find((a) => /^pi-partner-v?[\d.]+(?:-[\w.-]+)?\.tar\.gz$/.test(a.name));
+  const fallbackArchive = strictArchive ?? assets.find((a) => /^pi-partner.*\.tar\.gz$/i.test(a.name));
+  const sha256 = assets.find((a) => a.name.toLowerCase() === "sha256sums.txt");
+  return { archive: fallbackArchive, sha256 };
+}
+function getApiBase() {
+  return (process.env.PI_PARTNER_UPDATE_API_BASE || DEFAULT_API_BASE).replace(/\/+$/, "");
+}
+async function fetchWithAllowedRedirects(initialUrl, repo, userAgent, maxBytes) {
+  let currentUrl = assertAllowedDownloadUrl(initialUrl, repo, "initial").toString();
+  for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+    const res = await fetch(currentUrl, {
+      redirect: "manual",
+      headers: { "User-Agent": userAgent },
+      signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS)
+    });
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get("location");
+      if (!location) throw new Error(`Redirect response (${res.status}) missing Location header.`);
+      const nextUrl = new URL(location, currentUrl).toString();
+      currentUrl = assertAllowedDownloadUrl(nextUrl, repo, "redirect").toString();
+      continue;
+    }
+    if (!res.ok) {
+      throw new Error(`Download failed with HTTP ${res.status} (${res.statusText || "error"})`);
+    }
+    if (res.url) {
+      assertAllowedDownloadUrl(res.url, repo, hop === 0 ? "initial" : "redirect");
+    }
+    const clHeader = res.headers.get("content-length");
+    if (clHeader) {
+      const declared = Number.parseInt(clHeader, 10);
+      if (Number.isFinite(declared) && declared > maxBytes) {
+        throw new Error(`Download exceeds maximum allowed size (${declared} > ${maxBytes} bytes).`);
+      }
+    }
+    if (!res.body) {
+      return Buffer.alloc(0);
+    }
+    const chunks = [];
+    let total = 0;
+    const reader = res.body.getReader();
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel();
+          throw new Error(`Download exceeded maximum allowed size (${maxBytes} bytes).`);
+        }
+        chunks.push(Buffer.from(value));
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    return Buffer.concat(chunks);
+  }
+  throw new Error(`Exceeded maximum redirects (${MAX_REDIRECTS}) while downloading release asset.`);
+}
+async function checkForUpdate(opts) {
+  const pluginRoot = getPluginRoot();
+  const manifest = readPluginManifest(pluginRoot);
+  const runningVersion = opts?.runningVersion ?? RUNNING_VERSION;
+  const onDiskVersion = manifest.version;
+  const pendingRestartVersion = compareSemver(onDiskVersion, runningVersion) > 0 ? onDiskVersion : void 0;
+  const effectiveCurrent = pendingRestartVersion ?? runningVersion;
+  const repo = parseGitHubRepo(manifest.repository);
+  const apiBase = getApiBase();
+  const eligibility = detectInstallEligibility(pluginRoot);
+  const cacheKey = `${pluginRoot}|${repo}|${apiBase}`;
+  if (!opts?.force && cachedEntry && cachedEntry.key === cacheKey && cachedEntry.expiresAt > Date.now()) {
+    const d = cachedEntry.data;
+    const hasUpdate = Boolean(d.latestVersion && compareSemver(d.latestVersion, effectiveCurrent) > 0);
+    return {
+      currentVersion: runningVersion,
+      onDiskVersion,
+      pendingRestartVersion,
+      latestVersion: d.latestVersion,
+      hasUpdate,
+      repo,
+      pluginRoot,
+      ...eligibility,
+      releaseTag: d.releaseTag,
+      releaseName: d.releaseName,
+      releaseNotes: d.releaseNotes,
+      releaseUrl: d.releaseUrl,
+      publishedAt: d.publishedAt,
+      assetName: d.assetName,
+      assetUrl: d.assetUrl,
+      assetSize: d.assetSize,
+      sha256Url: d.sha256Url,
+      checkedAt: d.checkedAt,
+      cached: true
+    };
+  }
+  const checkedAt = (/* @__PURE__ */ new Date()).toISOString();
+  const endpoint = `${apiBase}/repos/${repo}/releases/latest`;
+  try {
+    const res = await fetch(endpoint, {
+      headers: {
+        Accept: "application/vnd.github+json",
+        "User-Agent": `pi-partner/${runningVersion}`
+      },
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS)
+    });
+    if (res.status === 404) {
+      cachedEntry = {
+        key: cacheKey,
+        expiresAt: Date.now() + CACHE_TTL_MS,
+        data: { checkedAt }
+      };
+      return {
+        currentVersion: runningVersion,
+        onDiskVersion,
+        pendingRestartVersion,
+        hasUpdate: false,
+        repo,
+        pluginRoot,
+        ...eligibility,
+        checkedAt,
+        cached: false
+      };
+    }
+    if (!res.ok) {
+      const rateHint = res.status === 403 && res.headers.get("x-ratelimit-remaining") === "0" ? "GitHub API rate limit exceeded. Try again later." : `GitHub API returned HTTP ${res.status}.`;
+      return {
+        currentVersion: runningVersion,
+        onDiskVersion,
+        pendingRestartVersion,
+        hasUpdate: false,
+        repo,
+        pluginRoot,
+        ...eligibility,
+        checkedAt,
+        cached: false,
+        error: rateHint
+      };
+    }
+    const payload = await res.json();
+    const releaseTag = typeof payload.tag_name === "string" ? payload.tag_name.trim() : void 0;
+    const latestVersion = releaseTag ? releaseTag.replace(/^v/i, "") : void 0;
+    const { archive, sha256 } = selectReleaseAssets(payload.assets);
+    const hasUpdate = Boolean(latestVersion && compareSemver(latestVersion, effectiveCurrent) > 0);
+    const releaseNotes = typeof payload.body === "string" && payload.body.trim() ? payload.body.trim() : void 0;
+    cachedEntry = {
+      key: cacheKey,
+      expiresAt: Date.now() + CACHE_TTL_MS,
+      data: {
+        latestVersion,
+        releaseTag,
+        releaseName: typeof payload.name === "string" ? payload.name : void 0,
+        releaseNotes,
+        releaseUrl: typeof payload.html_url === "string" ? payload.html_url : void 0,
+        publishedAt: typeof payload.published_at === "string" ? payload.published_at : void 0,
+        assetName: archive?.name,
+        assetUrl: archive?.browser_download_url,
+        assetSize: archive?.size,
+        sha256Url: sha256?.browser_download_url,
+        checkedAt
+      }
+    };
+    return {
+      currentVersion: runningVersion,
+      onDiskVersion,
+      pendingRestartVersion,
+      latestVersion,
+      hasUpdate,
+      repo,
+      pluginRoot,
+      ...eligibility,
+      releaseTag,
+      releaseName: cachedEntry.data.releaseName,
+      releaseNotes,
+      releaseUrl: cachedEntry.data.releaseUrl,
+      publishedAt: cachedEntry.data.publishedAt,
+      assetName: archive?.name,
+      assetUrl: archive?.browser_download_url,
+      assetSize: archive?.size,
+      sha256Url: sha256?.browser_download_url,
+      checkedAt,
+      cached: false
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      currentVersion: runningVersion,
+      onDiskVersion,
+      pendingRestartVersion,
+      hasUpdate: false,
+      repo,
+      pluginRoot,
+      ...eligibility,
+      checkedAt,
+      cached: false,
+      error: `Update check failed: ${msg}`
+    };
+  }
+}
+function assertNoUnsafeFiles(dir) {
+  const stack = [dir];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    for (const entry of fs2.readdirSync(current)) {
+      const full = path2.join(current, entry);
+      const stat = fs2.lstatSync(full);
+      if (stat.isSymbolicLink()) {
+        throw new Error(`Refusing archive containing symbolic link: ${path2.relative(dir, full)}`);
+      }
+      if (stat.isFIFO() || stat.isCharacterDevice() || stat.isBlockDevice() || stat.isSocket()) {
+        throw new Error(`Refusing archive containing special file: ${path2.relative(dir, full)}`);
+      }
+      if (stat.isDirectory()) {
+        stack.push(full);
+      }
+    }
+  }
+}
+function resolveExtractedPluginDir(extractDir) {
+  if (fs2.existsSync(path2.join(extractDir, "plugin.json"))) {
+    return extractDir;
+  }
+  const entries = fs2.readdirSync(extractDir).filter((name) => !name.startsWith("._"));
+  if (entries.length === 1) {
+    const candidate = path2.join(extractDir, entries[0]);
+    if (fs2.lstatSync(candidate).isDirectory() && fs2.existsSync(path2.join(candidate, "plugin.json"))) {
+      return candidate;
+    }
+  }
+  throw new Error("Invalid release archive: missing top-level plugin directory with plugin.json.");
+}
+function validateExtractedBundle(pluginDir) {
+  assertNoUnsafeFiles(pluginDir);
+  const manifest = readPluginManifest(pluginDir);
+  if (manifest.name !== "pi-partner" || !manifest.version || manifest.version === "0.0.0") {
+    throw new Error(`Invalid extracted plugin.json manifest (name=${manifest.name}, version=${manifest.version}).`);
+  }
+  for (const rel of REQUIRED_PLUGIN_FILES) {
+    const full = path2.join(pluginDir, rel);
+    if (!fs2.existsSync(full) || !fs2.lstatSync(full).isFile()) {
+      throw new Error(`Invalid release archive: missing required file ${rel}`);
+    }
+  }
+  if (process.platform !== "win32") {
+    fs2.chmodSync(path2.join(pluginDir, "dist", "mcp-server.mjs"), 493);
+    fs2.chmodSync(path2.join(pluginDir, "scripts", "hook-bridge.mjs"), 493);
+  }
+  return manifest;
+}
+function assertSafeTarListing(archivePath) {
+  const listing = execFileSync("tar", ["-tzf", archivePath], {
+    encoding: "utf8",
+    timeout: 3e4,
+    maxBuffer: 50 * 1024 * 1024
+  });
+  for (const line of listing.split(/\r?\n/)) {
+    const entry = line.trim();
+    if (!entry) continue;
+    const norm = entry.replace(/\\/g, "/");
+    if (norm.startsWith("/")) {
+      throw new Error(`Refusing archive with absolute path entry: ${entry}`);
+    }
+    if (norm.split("/").includes("..")) {
+      throw new Error(`Refusing archive with path traversal entry: ${entry}`);
+    }
+    if (/^[A-Za-z]:/.test(norm)) {
+      throw new Error(`Refusing archive with drive-prefixed path entry: ${entry}`);
+    }
+  }
+}
+async function installUpdate(opts) {
+  if (installInProgress) {
+    throw new Error("An upgrade is already in progress.");
+  }
+  installInProgress = true;
+  try {
+    if (opts?.hasActiveRuns?.()) {
+      throw new Error("Cannot upgrade while a Pi Partner task is running. Wait for it to finish or abort it first.");
+    }
+    const check = await checkForUpdate({ force: true, runningVersion: opts?.runningVersion });
+    if (check.error) {
+      throw new Error(check.error);
+    }
+    if (!check.canAutoInstall) {
+      throw new Error(check.cannotInstallReason || "Automatic upgrade is not available for this installation.");
+    }
+    if (!check.hasUpdate && !opts?.force) {
+      throw new Error(`Pi Partner is already up to date (v${check.onDiskVersion}).`);
+    }
+    if (!check.assetUrl || !check.assetName) {
+      throw new Error("Latest release does not provide a Pi Partner .tar.gz archive asset.");
+    }
+    if (!check.sha256Url) {
+      throw new Error("Latest release is missing SHA256SUMS.txt; refusing unverified upgrade.");
+    }
+    const userAgent = `pi-partner/${check.currentVersion}`;
+    const stagingDir = path2.join(
+      getDataDir(),
+      "updates",
+      "staging",
+      `${Date.now()}-${process.pid}-${crypto.randomUUID().slice(0, 8)}`
+    );
+    fs2.mkdirSync(stagingDir, { recursive: true });
+    try {
+      const sumsBuf = await fetchWithAllowedRedirects(check.sha256Url, check.repo, userAgent, MAX_SHA256_BYTES);
+      const expectedSha256 = parseSha256Sums(sumsBuf.toString("utf8"), check.assetName);
+      if (!expectedSha256) {
+        throw new Error(`SHA256SUMS.txt does not contain an entry for ${check.assetName}.`);
+      }
+      const archiveBuf = await fetchWithAllowedRedirects(check.assetUrl, check.repo, userAgent, MAX_ARCHIVE_BYTES);
+      const actualSha256 = crypto.createHash("sha256").update(archiveBuf).digest("hex");
+      if (!crypto.timingSafeEqual(Buffer.from(actualSha256, "hex"), Buffer.from(expectedSha256, "hex"))) {
+        throw new Error(`SHA-256 checksum mismatch for ${check.assetName}.`);
+      }
+      const archivePath = path2.join(stagingDir, path2.basename(check.assetName));
+      fs2.writeFileSync(archivePath, archiveBuf);
+      assertSafeTarListing(archivePath);
+      const extractDir = path2.join(stagingDir, "extracted");
+      fs2.mkdirSync(extractDir, { recursive: true });
+      execFileSync("tar", ["-xzf", archivePath, "-C", extractDir], {
+        timeout: 6e4,
+        maxBuffer: 20 * 1024 * 1024
+      });
+      const extractedPluginDir = resolveExtractedPluginDir(extractDir);
+      const installedManifest = validateExtractedBundle(extractedPluginDir);
+      let method;
+      if (hasAgyCli()) {
+        execFileSync(getAgyBin(), ["plugin", "install", extractedPluginDir], {
+          encoding: "utf8",
+          timeout: 6e4,
+          maxBuffer: 20 * 1024 * 1024
+        });
+        method = "agy-cli";
+      } else if (check.installKind === "installed-plugin") {
+        if (fs2.existsSync(path2.join(check.pluginRoot, ".git"))) {
+          throw new Error("Refusing direct-swap upgrade on a Git repository checkout.");
+        }
+        const parentDir = path2.dirname(check.pluginRoot);
+        fs2.mkdirSync(parentDir, { recursive: true });
+        const suffix = `${Date.now()}-${process.pid}-${crypto.randomUUID().slice(0, 6)}`;
+        const siblingNew = path2.join(parentDir, `.pi-partner-new-${suffix}`);
+        const siblingBackup = path2.join(parentDir, `.pi-partner-backup-${suffix}`);
+        fs2.cpSync(extractedPluginDir, siblingNew, { recursive: true, preserveTimestamps: true });
+        if (process.platform !== "win32") {
+          fs2.chmodSync(path2.join(siblingNew, "dist", "mcp-server.mjs"), 493);
+          fs2.chmodSync(path2.join(siblingNew, "scripts", "hook-bridge.mjs"), 493);
+        }
+        const hadExisting = fs2.existsSync(check.pluginRoot);
+        try {
+          if (hadExisting) {
+            fs2.renameSync(check.pluginRoot, siblingBackup);
+          }
+          try {
+            fs2.renameSync(siblingNew, check.pluginRoot);
+          } catch (swapErr) {
+            if (hadExisting && fs2.existsSync(siblingBackup) && !fs2.existsSync(check.pluginRoot)) {
+              try {
+                fs2.renameSync(siblingBackup, check.pluginRoot);
+              } catch {
+              }
+            }
+            throw swapErr;
+          }
+        } catch (err) {
+          fs2.rmSync(siblingNew, { recursive: true, force: true });
+          const code = err?.code;
+          if (code === "EBUSY" || code === "EPERM") {
+            throw new Error(
+              `Failed to replace ${check.pluginRoot} because files are locked (${code}). Close Antigravity or stop running MCP processes and retry, or install agy CLI.`
+            );
+          }
+          throw err;
+        }
+        if (hadExisting) {
+          fs2.rmSync(siblingBackup, { recursive: true, force: true });
+        }
+        method = "direct-swap";
+      } else {
+        throw new Error("Cannot install update automatically: agy CLI is unavailable and plugin is not in an Antigravity plugins directory.");
+      }
+      cachedEntry = void 0;
+      return {
+        upgraded: true,
+        previousVersion: check.currentVersion,
+        installedVersion: installedManifest.version,
+        method,
+        pluginRoot: check.pluginRoot,
+        releaseTag: check.releaseTag ?? `v${installedManifest.version}`,
+        releaseUrl: check.releaseUrl,
+        restartRequired: true,
+        restartHint: "Restart the MCP server via Customizations > Installed > Pi Partner > MCP > \u22EE > Restart (or restart Antigravity App if skills, rules, or hooks changed)."
+      };
+    } finally {
+      fs2.rmSync(stagingDir, { recursive: true, force: true });
+    }
+  } finally {
+    installInProgress = false;
+  }
+}
+
+// src/mcp/formatters.ts
+import { z } from "zod";
+var THINKING_LEVEL_ENUM = z.enum(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+function formatRunText(run) {
+  const lines = [
+    `Run ${run.runId} [${run.status}] (${run.model ?? "unknown"}, thinking=${run.thinkingLevel ?? "off"})`,
+    `Synced steps: ${run.syncedSteps} (${run.translatedMessages} messages), tools run: ${run.toolTrace.length}`
+  ];
+  if (run.modifiedFiles.length > 0) lines.push(`Modified files: ${run.modifiedFiles.join(", ")}`);
+  if (run.usage) lines.push(`Tokens: in=${run.usage.input} out=${run.usage.output} total=${run.usage.totalTokens}`);
+  if (run.error) lines.push(`Error: ${run.error}`);
+  lines.push(`Log: ${run.logPath}`);
+  if (run.outputText) lines.push("", run.outputText);
+  return lines.join("\n");
+}
+function formatModelsListText(snapshot, includeDisabled) {
+  const lines = [];
+  const defLabel = snapshot.defaultModel ? `${snapshot.defaultModel} (${snapshot.defaultSource}, thinking=${snapshot.defaultThinkingLevel})` : "none";
+  lines.push(`Default: ${defLabel}`);
+  lines.push(`Enabled: ${snapshot.enabledCount}/${snapshot.totalCount}`);
+  if (snapshot.models.length === 0) {
+    lines.push(
+      snapshot.totalCount > 0 ? "No enabled models. Pass includeDisabled=true or enable models with action='set_enabled'." : "No configured models found."
+    );
+    return lines.join("\n");
+  }
+  for (const m of snapshot.models) {
+    const tags = [];
+    if (m.isDefault) tags.push("default");
+    if (includeDisabled) tags.push(m.enabled ? "enabled" : "disabled");
+    const suffix = tags.length > 0 ? ` [${tags.join(", ")}]` : "";
+    lines.push(`${m.key}${suffix}`);
+  }
+  const hiddenDisabled = snapshot.totalCount - snapshot.enabledCount;
+  if (!includeDisabled && hiddenDisabled > 0) {
+    lines.push(`(${hiddenDisabled} disabled model(s) hidden; pass includeDisabled=true to show all)`);
+  }
+  return lines.join("\n");
+}
+function formatUpdateCheckText(res) {
+  if (res.error) return `Update check error: ${res.error}`;
+  if (res.pendingRestartVersion && !res.hasUpdate) {
+    return `Pi Partner v${res.pendingRestartVersion} is already installed on disk (running v${res.currentVersion}). Restart the MCP server to activate.`;
+  }
+  if (res.hasUpdate) {
+    const lines = [`Update available: v${res.currentVersion} -> v${res.latestVersion} (${res.releaseTag ?? ""}).`];
+    if (!res.canAutoInstall && res.cannotInstallReason) lines.push(res.cannotInstallReason);
+    if (res.releaseUrl) lines.push(`Release: ${res.releaseUrl}`);
+    return lines.join("\n");
+  }
+  if (res.latestVersion) {
+    return `Pi Partner v${res.currentVersion} is up to date (latest: v${res.latestVersion}).`;
+  }
+  return `Pi Partner v${res.currentVersion} \u2014 no GitHub releases published yet for ${res.repo}.`;
+}
+
+// src/mcp/execution-tools.ts
+function registerExecutionTools(server2, hub2) {
+  registerAppTool(
+    server2,
+    "execute",
+    {
+      title: "Execute in Pi Partner",
+      description: "Sync active Antigravity context into Pi SessionManager and execute a coding task with the user's configured Pi model. Runs automatically as a native background task until completion\u2014call `monitor` once in the same turn to open the right-hand live dashboard, do NOT set timers or poll status, and yield the turn to wait for automatic wakeup.",
+      inputSchema: {
+        task: z2.string().min(1).describe("Scoped implementation or verification prompt for Pi"),
+        conversationId: z2.string().optional().describe("Antigravity conversation UUID (auto-injected by hook)"),
+        cwd: z2.string().optional().describe("Workspace directory override"),
+        mode: z2.enum(["sync", "async"]).optional().describe(
+          "Omit by default (runs to completion inside Antigravity's native background task). Only pass 'async' on non-Antigravity hosts lacking background MCP support."
+        ),
+        waitSeconds: z2.number().int().min(1).max(3600).optional().describe("Optional explicit wait timeout in seconds before detaching; omit to wait until full completion."),
+        provider: z2.string().optional().describe("Optional Pi provider override"),
+        model: z2.string().optional().describe("Optional Pi model ID override"),
+        thinkingLevel: THINKING_LEVEL_ENUM.optional().describe("Optional thinking level override"),
+        tools: z2.array(z2.string()).optional().describe("Optional Pi built-in tool allowlist override")
+      },
+      _meta: {
+        ui: { resourceUri: "ui://pi-partner/run-card.html" }
+      }
+    },
+    async (args, extra) => {
+      const progressToken = extra._meta?.progressToken;
+      const onProgress = progressToken !== void 0 ? ({ progress, message }) => {
+        void extra.sendNotification({
+          method: "notifications/progress",
+          params: {
+            progressToken,
+            progress,
+            message
+          }
+        }).catch(() => void 0);
+      } : void 0;
+      const run = await hub2.execute({
+        ...args,
+        signal: extra.signal,
+        onProgress
+      });
+      return {
+        content: [{ type: "text", text: formatRunText(run) }],
+        structuredContent: run
+      };
+    }
+  );
+  server2.registerTool(
+    "status",
+    {
+      title: "Pi Partner Run Status",
+      description: "Check live or latest Pi Partner run status, tool trace, streamed output, modified files, and token usage. Use for on-demand inspection only\u2014never poll in a timer loop while execute runs in the background.",
+      inputSchema: {
+        conversationId: z2.string().optional(),
+        runId: z2.string().optional()
+      }
+    },
+    async ({ conversationId, runId }) => {
+      const run = hub2.getStatus(conversationId, runId);
+      if (!run) {
+        return {
+          content: [{ type: "text", text: "No Pi Partner runs recorded for this conversation." }],
+          structuredContent: { found: false }
+        };
+      }
+      return {
+        content: [{ type: "text", text: formatRunText(run) }],
+        structuredContent: run
+      };
+    }
+  );
+  server2.registerTool(
+    "steer",
+    {
+      title: "Steer Pi Partner",
+      description: "Send mid-run steering guidance or a follow-up prompt to the active Pi session.",
+      inputSchema: {
+        message: z2.string().min(1),
+        delivery: z2.enum(["steer", "followUp"]).optional().describe("steer interrupts after current tool; followUp queues after run"),
+        conversationId: z2.string().optional()
+      }
+    },
+    async ({ conversationId, message, delivery }) => {
+      const res = await hub2.steer(conversationId, message, delivery ?? "steer");
+      return {
+        content: [{ type: "text", text: `Sent ${res.delivery} message to conversation ${res.conversationId}.` }],
+        structuredContent: res
+      };
+    }
+  );
+  server2.registerTool(
+    "abort",
+    {
+      title: "Abort Pi Partner Run",
+      description: "Abort the currently running Pi Partner execution cleanly.",
+      inputSchema: {
+        conversationId: z2.string().optional()
+      }
+    },
+    async ({ conversationId }) => {
+      const res = await hub2.abort(conversationId);
+      return {
+        content: [
+          {
+            type: "text",
+            text: res.aborted ? `Aborted run for ${res.conversationId}.` : `No active run for ${res.conversationId}.`
+          }
+        ],
+        structuredContent: res
+      };
+    }
+  );
+  registerAppTool(
+    server2,
+    "monitor",
+    {
+      title: "Pi Partner Dashboard",
+      description: "Open or refresh the interactive Pi Partner Side Panel (aux_pane) / Full-Page dashboard. Call once immediately after starting background `execute` to keep live progress docked on the right.",
+      inputSchema: {
+        conversationId: z2.string().optional()
+      },
+      _meta: {
+        ui: { resourceUri: "ui://pi-partner/dashboard.html" },
+        "com.google.antigravity/ui": {
+          entrypoints: [
+            { type: "aux_pane", title: "Pi Partner" },
+            { type: "global", title: "Pi Partner" }
+          ]
+        }
+      }
+    },
+    async ({ conversationId }) => {
+      const [sessions, modelsSnapshot] = await Promise.all([
+        hub2.listSessions(),
+        hub2.getModelsSnapshot({ includeDisabled: true })
+      ]);
+      const active = hub2.getStatus(conversationId);
+      const version = getRunningVersion();
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Pi Partner Dashboard v${version} (${sessions.length} session(s), default=${modelsSnapshot.defaultModel ?? "none"}, enabled=${modelsSnapshot.enabledCount}/${modelsSnapshot.totalCount}).${active ? `
+${formatRunText(active)}` : ""}`
+          }
+        ],
+        structuredContent: {
+          version,
+          sessions,
+          active,
+          models: modelsSnapshot.models,
+          defaultModel: modelsSnapshot.defaultModel,
+          defaultSource: modelsSnapshot.defaultSource,
+          defaultThinkingLevel: modelsSnapshot.defaultThinkingLevel,
+          enabledCount: modelsSnapshot.enabledCount,
+          totalCount: modelsSnapshot.totalCount
+        }
+      };
+    }
+  );
+}
+
+// src/mcp/management-tools.ts
+import { z as z3 } from "zod";
+function registerManagementTools(server2, hub2) {
+  server2.registerTool(
+    "sessions",
+    {
+      title: "Manage Pi Partner Sessions",
+      description: "List mapped sessions, inspect synced Antigravity-to-Pi context, compact history, or reset a session.",
+      inputSchema: {
+        action: z3.enum(["list", "inspect", "compact", "reset"]),
+        conversationId: z3.string().optional()
+      }
+    },
+    async ({ action, conversationId }) => {
+      if (action === "list") {
+        const sessions = await hub2.listSessions();
+        return {
+          content: [{ type: "text", text: JSON.stringify(sessions, null, 2) }],
+          structuredContent: { sessions }
+        };
+      }
+      if (action === "inspect") {
+        const info = hub2.inspectSync(conversationId);
+        return {
+          content: [{ type: "text", text: JSON.stringify(info, null, 2) }],
+          structuredContent: info
+        };
+      }
+      if (action === "compact") {
+        const res2 = await hub2.compact(conversationId);
+        return {
+          content: [{ type: "text", text: `Compacted ${res2.conversationId} (${res2.tokensBefore} tokens).` }],
+          structuredContent: res2
+        };
+      }
+      const res = hub2.reset(conversationId);
+      return {
+        content: [{ type: "text", text: `Reset Pi Partner session for ${res.conversationId}.` }],
+        structuredContent: res
+      };
+    }
+  );
+  server2.registerTool(
+    "models",
+    {
+      title: "Manage Pi Partner Models",
+      description: "List models from ~/.pi/agent/, configure the global default model/thinking level, set or clear a per-conversation model override, or enable/disable models in the model list.",
+      inputSchema: {
+        action: z3.enum(["list", "set_default", "set", "use_default", "set_enabled"]),
+        conversationId: z3.string().optional().describe("Conversation UUID (used for action='set' and 'use_default')"),
+        provider: z3.string().optional().describe("Pi provider ID"),
+        model: z3.string().optional().describe("Model ID or provider/model key"),
+        thinkingLevel: THINKING_LEVEL_ENUM.optional().describe("Thinking level override or default"),
+        includeDisabled: z3.boolean().optional().describe("Include disabled models when action='list'"),
+        enabled: z3.boolean().optional().describe("Enable/disable target model or provider for action='set_enabled'"),
+        enable: z3.array(z3.string()).optional().describe("Model keys/IDs to enable for action='set_enabled'"),
+        disable: z3.array(z3.string()).optional().describe("Model keys/IDs to disable for action='set_enabled'"),
+        enabledModels: z3.array(z3.string()).optional().describe("Exact allowlist of model keys/IDs to keep enabled"),
+        disabledModels: z3.array(z3.string()).optional().describe("Exact list of model keys/IDs to disable")
+      }
+    },
+    async ({
+      action,
+      conversationId,
+      provider,
+      model,
+      thinkingLevel,
+      includeDisabled,
+      enabled,
+      enable,
+      disable,
+      enabledModels,
+      disabledModels
+    }) => {
+      if (action === "list") {
+        const snapshot = await hub2.getModelsSnapshot({ includeDisabled });
+        return {
+          content: [{ type: "text", text: formatModelsListText(snapshot, includeDisabled) }],
+          structuredContent: snapshot
+        };
+      }
+      if (action === "set_default") {
+        const res2 = await hub2.setDefaultModel({ provider, model, thinkingLevel });
+        const autoNote = res2.autoEnabled ? " (auto-enabled in model list)" : "";
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Global default model set to ${res2.defaultModel ?? "none"} (thinking=${res2.defaultThinkingLevel})${autoNote}.`
+            }
+          ],
+          structuredContent: res2
+        };
+      }
+      if (action === "set") {
+        if (!model) {
+          throw new Error("model (with optional provider or provider/model key) is required for models action='set'.");
+        }
+        const res2 = await hub2.setModel(conversationId, provider, model, thinkingLevel);
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Switched conversation ${res2.conversationId} to custom override ${res2.model} (thinking=${res2.thinkingLevel}).`
+            }
+          ],
+          structuredContent: res2
+        };
+      }
+      if (action === "use_default") {
+        const res2 = await hub2.clearSessionModel(conversationId);
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Conversation ${res2.conversationId} now follows global default ${res2.model ?? "none"} (thinking=${res2.thinkingLevel}).`
+            }
+          ],
+          structuredContent: res2
+        };
+      }
+      const res = await hub2.setEnabledModels({
+        provider,
+        model,
+        enabled,
+        enable,
+        disable,
+        enabledModels,
+        disabledModels
+      });
+      const notes = [];
+      if (res.defaultChangedTo === null) notes.push("global default cleared (no enabled models left)");
+      else if (res.defaultChangedTo) notes.push(`global default switched to ${res.defaultChangedTo}`);
+      if (res.clearedOverrides.length > 0) notes.push(`cleared ${res.clearedOverrides.length} session override(s)`);
+      const suffix = notes.length > 0 ? ` (${notes.join("; ")})` : "";
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Updated enabled models: ${res.enabledCount}/${res.totalCount} enabled${suffix}.`
+          }
+        ],
+        structuredContent: res
+      };
+    }
+  );
+  server2.registerTool(
+    "update",
+    {
+      title: "Check or Install Pi Partner Updates",
+      description: "Check GitHub Releases for a newer Pi Partner version or download, verify, and install an upgrade.",
+      inputSchema: {
+        action: z3.enum(["check", "install"]),
+        force: z3.boolean().optional().describe("Bypass cache on check or force reinstall of the latest release")
+      },
+      _meta: {
+        ui: { visibility: ["app"] }
+      }
+    },
+    async ({ action, force }) => {
+      if (action === "check") {
+        const res2 = await checkForUpdate({ force });
+        return {
+          content: [{ type: "text", text: formatUpdateCheckText(res2) }],
+          structuredContent: res2
+        };
+      }
+      const res = await installUpdate({ force, hasActiveRuns: () => hub2.hasActiveRuns() });
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Upgraded Pi Partner from v${res.previousVersion} to v${res.installedVersion} via ${res.method}. ${res.restartHint}`
+          }
+        ],
+        structuredContent: res
+      };
+    }
+  );
+}
+
+// src/session-hub.ts
+import { randomUUID } from "node:crypto";
+import fs7 from "node:fs";
+import path7 from "node:path";
+import {
+  createAgentSession,
+  SessionManager as SessionManager2
+} from "@earendil-works/pi-coding-agent";
+
 // src/model-config.ts
-import fs2 from "node:fs";
-import path2 from "node:path";
+import fs3 from "node:fs";
+import path3 from "node:path";
 var VALID_THINKING_LEVELS = [
   "off",
   "minimal",
   "low",
   "medium",
   "high",
-  "xhigh"
+  "xhigh",
+  "max"
 ];
 var THINKING_SET = new Set(VALID_THINKING_LEVELS);
 function isThinkingLevel(v) {
@@ -71,9 +1066,9 @@ function parseModelKey(key) {
   };
 }
 function readJsonObject(filePath) {
-  if (!fs2.existsSync(filePath)) return void 0;
+  if (!fs3.existsSync(filePath)) return void 0;
   try {
-    const parsed = JSON.parse(fs2.readFileSync(filePath, "utf8"));
+    const parsed = JSON.parse(fs3.readFileSync(filePath, "utf8"));
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
       return parsed;
     }
@@ -82,14 +1077,14 @@ function readJsonObject(filePath) {
   return void 0;
 }
 function writeJsonAtomic(filePath, data) {
-  fs2.mkdirSync(path2.dirname(filePath), { recursive: true });
+  fs3.mkdirSync(path3.dirname(filePath), { recursive: true });
   const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
   try {
-    fs2.writeFileSync(tmp, JSON.stringify(data, null, 2));
-    fs2.renameSync(tmp, filePath);
+    fs3.writeFileSync(tmp, JSON.stringify(data, null, 2));
+    fs3.renameSync(tmp, filePath);
   } catch (err) {
     try {
-      if (fs2.existsSync(tmp)) fs2.unlinkSync(tmp);
+      if (fs3.existsSync(tmp)) fs3.unlinkSync(tmp);
     } catch {
     }
     throw err;
@@ -149,9 +1144,9 @@ function normalizeConfig(raw) {
 var ModelConfigStore = class {
   constructor(paths) {
     this.paths = paths;
-    this.configPath = path2.join(paths.dataDir, "model-config.json");
-    this.localSettingsPath = path2.join(paths.agentDir, "settings.json");
-    this.hostSettingsPath = path2.join(paths.hostDir, "settings.json");
+    this.configPath = path3.join(paths.dataDir, "model-config.json");
+    this.localSettingsPath = path3.join(paths.agentDir, "settings.json");
+    this.hostSettingsPath = path3.join(paths.hostDir, "settings.json");
   }
   configPath;
   localSettingsPath;
@@ -270,143 +1265,389 @@ var ModelConfigStore = class {
   }
 };
 
-// src/runtime.ts
-import fs3 from "node:fs";
-import path3 from "node:path";
-import { DefaultResourceLoader, ModelRuntime, SettingsManager } from "@earendil-works/pi-coding-agent";
-function readJsonRecord(filePath) {
-  if (!fs3.existsSync(filePath)) return {};
-  return JSON.parse(fs3.readFileSync(filePath, "utf8"));
+// src/hub/model-policy.ts
+import {
+  clampThinkingLevel,
+  getSupportedThinkingLevels
+} from "@earendil-works/pi-ai";
+var FALLBACK_REASONING_LEVELS = [
+  "off",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max"
+];
+function findModel(avail, provider, modelId) {
+  if (provider && modelId) {
+    const m = avail.find((item) => item.provider === provider && item.id === modelId);
+    if (!m) throw new Error(`Model not found: ${provider}/${modelId}`);
+    return m;
+  }
+  if (provider && !modelId) {
+    const m = avail.find((item) => item.provider === provider);
+    if (!m) throw new Error(`Model not found for provider: ${provider}`);
+    return m;
+  }
+  const target = (modelId ?? "").trim();
+  if (!target) {
+    throw new Error("Model ID is required.");
+  }
+  const byFullKey = avail.find((m) => modelKey(m.provider, m.id) === target);
+  if (byFullKey) return byFullKey;
+  const byId = avail.find((m) => m.id === target);
+  if (byId) return byId;
+  const parsed = parseModelKey(target);
+  if (parsed) {
+    const byParsed = avail.find((m) => m.provider === parsed.provider && m.id === parsed.model);
+    if (byParsed) return byParsed;
+  }
+  throw new Error(`Available model not found matching: ${target}`);
 }
-var ReadOnlyHostCredentialStore = class {
-  constructor(hostAuthPath, overlayAuthPath) {
-    this.hostAuthPath = hostAuthPath;
-    this.overlayAuthPath = overlayAuthPath;
+function resolveModelThinkingMeta(model) {
+  if (!model.reasoning) {
+    return { supportedThinkingLevels: ["off"], thinkingLevelsExact: true };
   }
-  chains = /* @__PURE__ */ new Map();
-  enqueue(providerId, fn) {
-    const prev = this.chains.get(providerId) ?? Promise.resolve();
-    const next = prev.catch(() => void 0).then(fn);
-    this.chains.set(providerId, next.catch(() => void 0));
-    return next;
+  if (model.thinkingLevelMap && Object.keys(model.thinkingLevelMap).length > 0) {
+    const levels = getSupportedThinkingLevels(model);
+    return {
+      supportedThinkingLevels: levels.length > 0 ? levels : ["off"],
+      thinkingLevelsExact: true
+    };
   }
-  readMerged() {
-    const host = readJsonRecord(this.hostAuthPath);
-    const overlay = readJsonRecord(this.overlayAuthPath);
-    return { ...host, ...overlay };
+  return {
+    supportedThinkingLevels: [...FALLBACK_REASONING_LEVELS],
+    thinkingLevelsExact: false
+  };
+}
+function clampThinking(model, thinkingLevel) {
+  if (!model || !model.reasoning) return "off";
+  const requested = thinkingLevel ?? "medium";
+  if (model.thinkingLevelMap && Object.keys(model.thinkingLevelMap).length > 0) {
+    return clampThinkingLevel(model, requested);
   }
-  async read(providerId, options) {
-    options?.signal?.throwIfAborted();
-    return this.readMerged()[providerId] ?? void 0;
+  return requested;
+}
+function resolveEffectiveDefault(avail, config) {
+  const disabledSet = new Set(config.disabledModels);
+  const enabledAvail = avail.filter((m) => !disabledSet.has(modelKey(m.provider, m.id)));
+  let model;
+  let source = "none";
+  if (config.defaultModel) {
+    const configured = enabledAvail.find(
+      (m) => m.provider === config.defaultModel.provider && m.id === config.defaultModel.model
+    );
+    if (configured) {
+      model = configured;
+      source = "configured";
+    }
   }
-  async list(options) {
-    options?.signal?.throwIfAborted();
-    return Object.entries(this.readMerged()).filter((entry) => entry[1] !== null).map(([providerId, cred]) => ({ providerId, type: cred.type }));
+  if (!model && enabledAvail.length > 0) {
+    model = enabledAvail[0];
+    source = "fallback";
   }
-  modify(providerId, fn, options) {
-    return this.enqueue(providerId, async () => {
-      options?.signal?.throwIfAborted();
-      const current = this.readMerged()[providerId] ?? void 0;
-      const next = await fn(current);
-      if (next !== void 0) {
-        const overlay = readJsonRecord(this.overlayAuthPath);
-        overlay[providerId] = next;
-        fs3.mkdirSync(path3.dirname(this.overlayAuthPath), { recursive: true, mode: 448 });
-        fs3.writeFileSync(this.overlayAuthPath, JSON.stringify(overlay, null, 2), { mode: 384 });
+  const rawThinking = config.defaultThinkingLevel ?? (model?.reasoning ? "medium" : "off");
+  const thinkingLevel = model ? clampThinking(model, rawThinking) : rawThinking;
+  return { model, source, thinkingLevel };
+}
+async function applyModelToSession(session, target, thinkingLevel) {
+  if (!session.model || session.model.provider !== target.provider || session.model.id !== target.id) {
+    await session.setModel(target);
+  }
+  if (session.thinkingLevel !== thinkingLevel) {
+    session.setThinkingLevel(thinkingLevel);
+  }
+}
+function resolveTargetModelForRun(avail, config, cid, opts) {
+  const disabledSet = new Set(config.disabledModels);
+  const effectiveDefault = resolveEffectiveDefault(avail, config);
+  let targetModel;
+  let usingOverride = false;
+  let overrideThinking;
+  if (opts.provider || opts.model) {
+    if (opts.provider && !opts.model) {
+      const enabledInProvider = avail.find(
+        (m) => m.provider === opts.provider && !disabledSet.has(modelKey(m.provider, m.id))
+      );
+      if (enabledInProvider) {
+        targetModel = enabledInProvider;
+      } else {
+        const anyInProvider = avail.find((m) => m.provider === opts.provider);
+        if (anyInProvider) {
+          const k = modelKey(anyInProvider.provider, anyInProvider.id);
+          throw new Error(`Model ${k} is disabled in Pi Partner settings. Enable it first or choose an enabled model.`);
+        }
+        throw new Error(`Model not found for provider: ${opts.provider}`);
       }
-      return next ?? current;
-    });
+    } else {
+      const found = findModel(avail, opts.provider, opts.model);
+      const k = modelKey(found.provider, found.id);
+      if (disabledSet.has(k)) {
+        throw new Error(`Model ${k} is disabled in Pi Partner settings. Enable it first or choose an enabled model.`);
+      }
+      targetModel = found;
+    }
+  } else {
+    const ov = config.sessionOverrides[cid];
+    if (ov) {
+      const ovKey = modelKey(ov.provider, ov.model);
+      if (!disabledSet.has(ovKey)) {
+        const foundOv = avail.find((m) => m.provider === ov.provider && m.id === ov.model);
+        if (foundOv) {
+          targetModel = foundOv;
+          usingOverride = true;
+          overrideThinking = ov.thinkingLevel;
+        }
+      }
+    }
+    if (!targetModel) {
+      targetModel = effectiveDefault.model;
+    }
   }
-  delete(providerId, options) {
-    return this.enqueue(providerId, async () => {
-      options?.signal?.throwIfAborted();
-      const overlay = readJsonRecord(this.overlayAuthPath);
-      overlay[providerId] = null;
-      fs3.mkdirSync(path3.dirname(this.overlayAuthPath), { recursive: true, mode: 448 });
-      fs3.writeFileSync(this.overlayAuthPath, JSON.stringify(overlay, null, 2), { mode: 384 });
+  if (!targetModel) {
+    if (avail.length === 0) {
+      throw new Error("No authenticated Pi model available. Configure a model/key in ~/.pi/agent/models.json or auth.json.");
+    }
+    throw new Error("All configured Pi models are disabled. Enable at least one model in Pi Partner.");
+  }
+  const rawThinking = opts.thinkingLevel ?? (usingOverride ? overrideThinking : void 0) ?? config.defaultThinkingLevel ?? (targetModel.reasoning ? "medium" : "off");
+  const effectiveThinking = clampThinking(targetModel, rawThinking);
+  return { targetModel, effectiveThinking };
+}
+
+// src/hub/model-service.ts
+function resolveDisabledKey(avail, allKeySet, raw) {
+  const trimmed = raw.trim();
+  if (!trimmed) return void 0;
+  if (allKeySet.has(trimmed)) return trimmed;
+  const match = avail.find((m) => m.id === trimmed);
+  return match ? modelKey(match.provider, match.id) : trimmed;
+}
+var ModelService = class {
+  constructor(deps) {
+    this.deps = deps;
+  }
+  async getModelsSnapshot(opts) {
+    const mr = await this.deps.getModelRuntime();
+    const avail = await mr.getAvailable();
+    const config = this.deps.modelConfig.read();
+    const disabledSet = new Set(config.disabledModels);
+    const effectiveDefault = resolveEffectiveDefault(avail, config);
+    const defaultKey = effectiveDefault.model ? modelKey(effectiveDefault.model.provider, effectiveDefault.model.id) : void 0;
+    const configuredDefaultModel = config.defaultModel ? modelKey(config.defaultModel.provider, config.defaultModel.model) : void 0;
+    const allInfos = avail.map((m) => {
+      const key = modelKey(m.provider, m.id);
+      const thinkingMeta = resolveModelThinkingMeta(m);
+      return {
+        provider: m.provider,
+        id: m.id,
+        key,
+        name: m.name,
+        reasoning: m.reasoning,
+        supportedThinkingLevels: thinkingMeta.supportedThinkingLevels,
+        thinkingLevelsExact: thinkingMeta.thinkingLevelsExact,
+        contextWindow: m.contextWindow,
+        enabled: !disabledSet.has(key),
+        isDefault: key === defaultKey
+      };
     });
+    const enabledCount = allInfos.filter((m) => m.enabled).length;
+    const models = opts?.includeDisabled ? allInfos : allInfos.filter((m) => m.enabled);
+    return {
+      models,
+      defaultModel: defaultKey,
+      configuredDefaultModel,
+      defaultSource: effectiveDefault.source,
+      defaultThinkingLevel: effectiveDefault.thinkingLevel,
+      enabledCount,
+      totalCount: allInfos.length,
+      disabledModels: config.disabledModels
+    };
+  }
+  async listModels(opts) {
+    return (await this.getModelsSnapshot(opts)).models;
+  }
+  async setDefaultModel(opts) {
+    if (!opts.provider && !opts.model && opts.thinkingLevel === void 0) {
+      throw new Error("Provide model (with optional provider) and/or thinkingLevel for action='set_default'.");
+    }
+    const mr = await this.deps.getModelRuntime();
+    const avail = await mr.getAvailable();
+    let resolvedModel;
+    if (opts.provider || opts.model) {
+      if (!opts.model) {
+        throw new Error("model is required when provider is specified for action='set_default'.");
+      }
+      resolvedModel = findModel(avail, opts.provider, opts.model);
+    }
+    const { config, autoEnabled } = this.deps.modelConfig.setDefault({
+      provider: resolvedModel?.provider,
+      model: resolvedModel?.id,
+      thinkingLevel: opts.thinkingLevel
+    });
+    const effectiveDefault = resolveEffectiveDefault(avail, config);
+    if (effectiveDefault.model) {
+      for (const [cid, entry] of this.deps.managed.entries()) {
+        if (entry.session.isStreaming || config.sessionOverrides[cid]) continue;
+        await applyModelToSession(entry.session, effectiveDefault.model, effectiveDefault.thinkingLevel);
+      }
+    }
+    return {
+      defaultModel: effectiveDefault.model ? modelKey(effectiveDefault.model.provider, effectiveDefault.model.id) : void 0,
+      defaultProvider: effectiveDefault.model?.provider,
+      defaultModelId: effectiveDefault.model?.id,
+      defaultThinkingLevel: effectiveDefault.thinkingLevel,
+      defaultSource: effectiveDefault.source,
+      autoEnabled
+    };
+  }
+  async setModel(conversationId, provider, modelId, thinkingLevel) {
+    const cid = this.deps.resolveConversationId(conversationId);
+    const mr = await this.deps.getModelRuntime();
+    const avail = await mr.getAvailable();
+    const target = findModel(avail, provider, modelId);
+    const key = modelKey(target.provider, target.id);
+    const configBefore = this.deps.modelConfig.read();
+    if (configBefore.disabledModels.includes(key)) {
+      throw new Error(`Model ${key} is disabled in Pi Partner settings. Enable it first or choose an enabled model.`);
+    }
+    const effectiveDefault = resolveEffectiveDefault(avail, configBefore);
+    const effectiveThinking = clampThinking(
+      target,
+      thinkingLevel ?? configBefore.defaultThinkingLevel ?? effectiveDefault.thinkingLevel
+    );
+    this.deps.modelConfig.setSessionOverride(cid, {
+      provider: target.provider,
+      model: target.id,
+      ...thinkingLevel !== void 0 ? { thinkingLevel: effectiveThinking } : {}
+    });
+    const entry = this.deps.managed.get(cid);
+    if (entry && !entry.session.isStreaming) {
+      await applyModelToSession(entry.session, target, effectiveThinking);
+    }
+    return {
+      conversationId: cid,
+      model: key,
+      thinkingLevel: effectiveThinking,
+      modelSource: "override"
+    };
+  }
+  async clearSessionModel(conversationId) {
+    const cid = this.deps.resolveConversationId(conversationId);
+    const { config, existed } = this.deps.modelConfig.clearSessionOverride(cid);
+    const mr = await this.deps.getModelRuntime();
+    const avail = await mr.getAvailable();
+    const effectiveDefault = resolveEffectiveDefault(avail, config);
+    const entry = this.deps.managed.get(cid);
+    if (entry && !entry.session.isStreaming && effectiveDefault.model) {
+      await applyModelToSession(entry.session, effectiveDefault.model, effectiveDefault.thinkingLevel);
+    }
+    return {
+      conversationId: cid,
+      model: effectiveDefault.model ? modelKey(effectiveDefault.model.provider, effectiveDefault.model.id) : void 0,
+      thinkingLevel: effectiveDefault.thinkingLevel,
+      modelSource: "default",
+      cleared: existed
+    };
+  }
+  async setEnabledModels(opts) {
+    const mr = await this.deps.getModelRuntime();
+    const avail = await mr.getAvailable();
+    const allKeys = avail.map((m) => modelKey(m.provider, m.id));
+    const allKeySet = new Set(allKeys);
+    const currentConfig = this.deps.modelConfig.read();
+    const nextDisabled = new Set(currentConfig.disabledModels);
+    let mutated = false;
+    const resolveExplicitKey = (raw, explicitProvider) => {
+      const found = findModel(avail, explicitProvider, raw);
+      return modelKey(found.provider, found.id);
+    };
+    if (opts.enabledModels !== void 0) {
+      mutated = true;
+      const allowSet = new Set(opts.enabledModels.map((item) => resolveExplicitKey(item)));
+      nextDisabled.clear();
+      for (const k of allKeys) {
+        if (!allowSet.has(k)) nextDisabled.add(k);
+      }
+    }
+    if (opts.disabledModels !== void 0) {
+      mutated = true;
+      nextDisabled.clear();
+      for (const item of opts.disabledModels) {
+        const resolved = resolveDisabledKey(avail, allKeySet, item);
+        if (resolved) nextDisabled.add(resolved);
+      }
+    }
+    if (opts.enable !== void 0) {
+      mutated = true;
+      for (const item of opts.enable) {
+        nextDisabled.delete(resolveExplicitKey(item));
+      }
+    }
+    if (opts.disable !== void 0) {
+      mutated = true;
+      for (const item of opts.disable) {
+        const resolved = resolveDisabledKey(avail, allKeySet, item);
+        if (resolved) nextDisabled.add(resolved);
+      }
+    }
+    if (opts.model !== void 0) {
+      if (opts.enabled === void 0) {
+        throw new Error("enabled boolean is required when toggling a model.");
+      }
+      mutated = true;
+      const key = resolveExplicitKey(opts.model, opts.provider);
+      if (opts.enabled) nextDisabled.delete(key);
+      else nextDisabled.add(key);
+    } else if (opts.provider !== void 0) {
+      if (opts.enabled === void 0) {
+        throw new Error("enabled boolean is required when toggling a provider.");
+      }
+      mutated = true;
+      const matching = avail.filter((m) => m.provider === opts.provider);
+      if (matching.length === 0) {
+        throw new Error(`Provider not found or has no available models: ${opts.provider}`);
+      }
+      for (const m of matching) {
+        const key = modelKey(m.provider, m.id);
+        if (opts.enabled) nextDisabled.delete(key);
+        else nextDisabled.add(key);
+      }
+    }
+    if (!mutated) {
+      throw new Error("Specify enabledModels, disabledModels, enable, disable, or (provider/model + enabled) for action='set_enabled'.");
+    }
+    const firstEnabled = avail.find((m) => !nextDisabled.has(modelKey(m.provider, m.id)));
+    const enabledFallback = firstEnabled ? { provider: firstEnabled.provider, model: firstEnabled.id } : void 0;
+    const { config, defaultChangedTo, clearedOverrides } = this.deps.modelConfig.updateDisabledModels(
+      [...nextDisabled],
+      enabledFallback
+    );
+    const effectiveDefault = resolveEffectiveDefault(avail, config);
+    if (effectiveDefault.model) {
+      const clearedSet = new Set(clearedOverrides);
+      for (const [cid, entry] of this.deps.managed.entries()) {
+        if (entry.session.isStreaming) continue;
+        const affectedByDefault = defaultChangedTo !== void 0 && !config.sessionOverrides[cid];
+        const affectedByClear = clearedSet.has(cid);
+        if (!affectedByDefault && !affectedByClear) continue;
+        await applyModelToSession(entry.session, effectiveDefault.model, effectiveDefault.thinkingLevel);
+      }
+    }
+    const snapshot = await this.getModelsSnapshot({ includeDisabled: true });
+    return {
+      ...snapshot,
+      defaultChangedTo,
+      clearedOverrides
+    };
   }
 };
-function resolveModelsPath(agentDir, hostDir) {
-  const hostModels = path3.join(hostDir, "models.json");
-  const localModels = path3.join(agentDir, "models.json");
-  if (fs3.existsSync(hostModels) && fs3.existsSync(localModels)) {
-    const hostCfg = JSON.parse(fs3.readFileSync(hostModels, "utf8"));
-    const localCfg = JSON.parse(fs3.readFileSync(localModels, "utf8"));
-    const merged = { ...hostCfg, ...localCfg, providers: { ...hostCfg.providers, ...localCfg.providers } };
-    const mergedPath = path3.join(agentDir, "models.merged.json");
-    fs3.writeFileSync(mergedPath, JSON.stringify(merged, null, 2));
-    return mergedPath;
-  }
-  return fs3.existsSync(localModels) ? localModels : hostModels;
-}
-function collectAntigravityRules(cwd) {
-  const out = [];
-  const geminiMd = path3.join(cwd, "GEMINI.md");
-  if (fs3.existsSync(geminiMd)) {
-    out.push({ path: geminiMd, content: fs3.readFileSync(geminiMd, "utf8") });
-  }
-  const rulesDir = path3.join(cwd, ".agents", "rules");
-  if (fs3.existsSync(rulesDir)) {
-    for (const file of fs3.readdirSync(rulesDir).sort()) {
-      if (!file.endsWith(".md")) continue;
-      const full = path3.join(rulesDir, file);
-      const content = fs3.readFileSync(full, "utf8");
-      const fm = content.match(/^---\r?\n([\s\S]*?)\r?\n---/);
-      if (!fm || /^trigger:\s*always_on\s*$/m.test(fm[1])) {
-        out.push({ path: full, content });
-      }
-    }
-  }
-  return out;
-}
-function getIsolatedPaths() {
-  const dataDir = getDataDir();
-  const agentDir = path3.join(dataDir, "agent");
-  const sessionsDir = path3.join(dataDir, "sessions");
-  const logsDir = path3.join(dataDir, "logs");
-  for (const d of [agentDir, sessionsDir, logsDir]) {
-    fs3.mkdirSync(d, { recursive: true });
-  }
-  return { dataDir, agentDir, sessionsDir, logsDir, hostDir: getHostPiAgentDir() };
-}
-function createIsolatedSettingsManager(cwd, paths) {
-  const localSettings = path3.join(paths.agentDir, "settings.json");
-  const hostSettings = path3.join(paths.hostDir, "settings.json");
-  if (!fs3.existsSync(localSettings) && fs3.existsSync(hostSettings)) {
-    const raw = JSON.parse(fs3.readFileSync(hostSettings, "utf8"));
-    const seeded = {};
-    for (const key of ["defaultProvider", "defaultModel", "defaultThinkingLevel"]) {
-      if (raw[key] !== void 0) seeded[key] = raw[key];
-    }
-    fs3.writeFileSync(localSettings, JSON.stringify(seeded, null, 2));
-  }
-  return SettingsManager.create(cwd, paths.agentDir);
-}
-async function createIsolatedModelRuntime(paths = getIsolatedPaths()) {
-  const credentials = new ReadOnlyHostCredentialStore(
-    path3.join(paths.hostDir, "auth.json"),
-    path3.join(paths.agentDir, "auth-overlay.json")
-  );
-  return ModelRuntime.create({
-    credentials,
-    modelsPath: resolveModelsPath(paths.agentDir, paths.hostDir),
-    modelsStorePath: path3.join(paths.agentDir, "models-store.json")
-  });
-}
-async function createIsolatedResourceLoader(cwd, agentDir) {
-  const extraRules = collectAntigravityRules(cwd);
-  const loader = new DefaultResourceLoader({
-    cwd,
-    agentDir,
-    noExtensions: true,
-    agentsFilesOverride: (current) => ({
-      agentsFiles: [...current.agentsFiles, ...extraRules]
-    })
-  });
-  await loader.reload();
-  return loader;
-}
+
+// src/hub/session-helpers.ts
+import { execFileSync as execFileSync2 } from "node:child_process";
+import fs5 from "node:fs";
+import path5 from "node:path";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
 
 // src/translator.ts
 import fs4 from "node:fs";
@@ -668,7 +1909,7 @@ ${artifactUpdates.join("\n\n")}`,
   return { messages, lastStepIndex, artifactHashes, stats };
 }
 
-// src/session-hub.ts
+// src/hub/session-helpers.ts
 var DEFAULT_TOOLS = ["read", "bash", "edit", "write", "grep", "find", "ls"];
 function safeId(id) {
   return id.replace(/[^a-zA-Z0-9._-]/g, "_");
@@ -694,7 +1935,7 @@ function readSyncCursor(sm) {
 function collectModifiedFiles(cwd, touchedByPi) {
   const files = new Set(touchedByPi);
   if (fs5.existsSync(path5.join(cwd, ".git"))) {
-    const out = execFileSync("git", ["status", "--short"], { cwd, encoding: "utf8" });
+    const out = execFileSync2("git", ["status", "--short"], { cwd, encoding: "utf8" });
     for (const line of out.split("\n")) {
       const trimmed = line.trim();
       if (trimmed) files.add(trimmed);
@@ -702,6 +1943,173 @@ function collectModifiedFiles(cwd, touchedByPi) {
   }
   return [...files];
 }
+function buildInspectSnapshot(params) {
+  const sm = params.active ? params.active.session.sessionManager : fs5.existsSync(params.sessionFile) ? SessionManager.open(params.sessionFile, params.sessionsDir, params.bridge?.cwd || process.cwd()) : void 0;
+  const cursor = sm ? readSyncCursor(sm) : { lastSyncedStepIndex: -1, artifactHashes: {} };
+  const pendingDelta = translateTranscriptDelta({
+    transcriptPath: params.bridge?.transcriptPath,
+    artifactDirectoryPath: params.bridge?.artifactDirectoryPath,
+    afterStepIndex: cursor.lastSyncedStepIndex,
+    prevArtifactHashes: cursor.artifactHashes,
+    fallbackModel: params.bridge?.modelName
+  });
+  const persistedMessages = sm ? sm.buildSessionContext().messages : [];
+  return {
+    conversationId: params.cid,
+    bridge: params.bridge,
+    cursor,
+    persistedMessageCount: persistedMessages.length,
+    persistedPreview: persistedMessages.slice(-8).map((m) => ({
+      role: m.role,
+      summary: summarizeMessage(m)
+    })),
+    pendingDeltaStats: pendingDelta.stats,
+    pendingPreview: pendingDelta.messages.map((m) => ({
+      role: m.role,
+      summary: summarizeMessage(m)
+    }))
+  };
+}
+
+// src/runtime.ts
+import fs6 from "node:fs";
+import path6 from "node:path";
+import { DefaultResourceLoader, ModelRuntime, SettingsManager } from "@earendil-works/pi-coding-agent";
+function readJsonRecord(filePath) {
+  if (!fs6.existsSync(filePath)) return {};
+  return JSON.parse(fs6.readFileSync(filePath, "utf8"));
+}
+var ReadOnlyHostCredentialStore = class {
+  constructor(hostAuthPath, overlayAuthPath) {
+    this.hostAuthPath = hostAuthPath;
+    this.overlayAuthPath = overlayAuthPath;
+  }
+  chains = /* @__PURE__ */ new Map();
+  enqueue(providerId, fn) {
+    const prev = this.chains.get(providerId) ?? Promise.resolve();
+    const next = prev.catch(() => void 0).then(fn);
+    this.chains.set(providerId, next.catch(() => void 0));
+    return next;
+  }
+  readMerged() {
+    const host = readJsonRecord(this.hostAuthPath);
+    const overlay = readJsonRecord(this.overlayAuthPath);
+    return { ...host, ...overlay };
+  }
+  async read(providerId, options) {
+    options?.signal?.throwIfAborted();
+    return this.readMerged()[providerId] ?? void 0;
+  }
+  async list(options) {
+    options?.signal?.throwIfAborted();
+    return Object.entries(this.readMerged()).filter((entry) => entry[1] !== null).map(([providerId, cred]) => ({ providerId, type: cred.type }));
+  }
+  modify(providerId, fn, options) {
+    return this.enqueue(providerId, async () => {
+      options?.signal?.throwIfAborted();
+      const current = this.readMerged()[providerId] ?? void 0;
+      const next = await fn(current);
+      if (next !== void 0) {
+        const overlay = readJsonRecord(this.overlayAuthPath);
+        overlay[providerId] = next;
+        fs6.mkdirSync(path6.dirname(this.overlayAuthPath), { recursive: true, mode: 448 });
+        fs6.writeFileSync(this.overlayAuthPath, JSON.stringify(overlay, null, 2), { mode: 384 });
+      }
+      return next ?? current;
+    });
+  }
+  delete(providerId, options) {
+    return this.enqueue(providerId, async () => {
+      options?.signal?.throwIfAborted();
+      const overlay = readJsonRecord(this.overlayAuthPath);
+      overlay[providerId] = null;
+      fs6.mkdirSync(path6.dirname(this.overlayAuthPath), { recursive: true, mode: 448 });
+      fs6.writeFileSync(this.overlayAuthPath, JSON.stringify(overlay, null, 2), { mode: 384 });
+    });
+  }
+};
+function resolveModelsPath(agentDir, hostDir) {
+  const hostModels = path6.join(hostDir, "models.json");
+  const localModels = path6.join(agentDir, "models.json");
+  if (fs6.existsSync(hostModels) && fs6.existsSync(localModels)) {
+    const hostCfg = JSON.parse(fs6.readFileSync(hostModels, "utf8"));
+    const localCfg = JSON.parse(fs6.readFileSync(localModels, "utf8"));
+    const merged = { ...hostCfg, ...localCfg, providers: { ...hostCfg.providers, ...localCfg.providers } };
+    const mergedPath = path6.join(agentDir, "models.merged.json");
+    fs6.writeFileSync(mergedPath, JSON.stringify(merged, null, 2));
+    return mergedPath;
+  }
+  return fs6.existsSync(localModels) ? localModels : hostModels;
+}
+function collectAntigravityRules(cwd) {
+  const out = [];
+  const geminiMd = path6.join(cwd, "GEMINI.md");
+  if (fs6.existsSync(geminiMd)) {
+    out.push({ path: geminiMd, content: fs6.readFileSync(geminiMd, "utf8") });
+  }
+  const rulesDir = path6.join(cwd, ".agents", "rules");
+  if (fs6.existsSync(rulesDir)) {
+    for (const file of fs6.readdirSync(rulesDir).sort()) {
+      if (!file.endsWith(".md")) continue;
+      const full = path6.join(rulesDir, file);
+      const content = fs6.readFileSync(full, "utf8");
+      const fm = content.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+      if (!fm || /^trigger:\s*always_on\s*$/m.test(fm[1])) {
+        out.push({ path: full, content });
+      }
+    }
+  }
+  return out;
+}
+function getIsolatedPaths() {
+  const dataDir = getDataDir();
+  const agentDir = path6.join(dataDir, "agent");
+  const sessionsDir = path6.join(dataDir, "sessions");
+  const logsDir = path6.join(dataDir, "logs");
+  for (const d of [agentDir, sessionsDir, logsDir]) {
+    fs6.mkdirSync(d, { recursive: true });
+  }
+  return { dataDir, agentDir, sessionsDir, logsDir, hostDir: getHostPiAgentDir() };
+}
+function createIsolatedSettingsManager(cwd, paths) {
+  const localSettings = path6.join(paths.agentDir, "settings.json");
+  const hostSettings = path6.join(paths.hostDir, "settings.json");
+  if (!fs6.existsSync(localSettings) && fs6.existsSync(hostSettings)) {
+    const raw = JSON.parse(fs6.readFileSync(hostSettings, "utf8"));
+    const seeded = {};
+    for (const key of ["defaultProvider", "defaultModel", "defaultThinkingLevel"]) {
+      if (raw[key] !== void 0) seeded[key] = raw[key];
+    }
+    fs6.writeFileSync(localSettings, JSON.stringify(seeded, null, 2));
+  }
+  return SettingsManager.create(cwd, paths.agentDir);
+}
+async function createIsolatedModelRuntime(paths = getIsolatedPaths()) {
+  const credentials = new ReadOnlyHostCredentialStore(
+    path6.join(paths.hostDir, "auth.json"),
+    path6.join(paths.agentDir, "auth-overlay.json")
+  );
+  return ModelRuntime.create({
+    credentials,
+    modelsPath: resolveModelsPath(paths.agentDir, paths.hostDir),
+    modelsStorePath: path6.join(paths.agentDir, "models-store.json")
+  });
+}
+async function createIsolatedResourceLoader(cwd, agentDir) {
+  const extraRules = collectAntigravityRules(cwd);
+  const loader = new DefaultResourceLoader({
+    cwd,
+    agentDir,
+    noExtensions: true,
+    agentsFilesOverride: (current) => ({
+      agentsFiles: [...current.agentsFiles, ...extraRules]
+    })
+  });
+  await loader.reload();
+  return loader;
+}
+
+// src/session-hub.ts
 var SessionHub = class {
   paths = getIsolatedPaths();
   modelConfig = new ModelConfigStore(this.paths);
@@ -709,6 +2117,12 @@ var SessionHub = class {
   managed = /* @__PURE__ */ new Map();
   runs = /* @__PURE__ */ new Map();
   latestRunByConv = /* @__PURE__ */ new Map();
+  modelService = new ModelService({
+    getModelRuntime: () => this.getModelRuntime(),
+    modelConfig: this.modelConfig,
+    managed: this.managed,
+    resolveConversationId: (cid) => this.resolveConversationId(cid)
+  });
   getModelRuntime() {
     this.runtimePromise ??= createIsolatedModelRuntime(this.paths);
     return this.runtimePromise;
@@ -718,59 +2132,7 @@ var SessionHub = class {
     return readBridgeContext()?.conversationId ?? "default";
   }
   sessionFileFor(cid) {
-    return path5.join(this.paths.sessionsDir, `${safeId(cid)}.jsonl`);
-  }
-  findModel(avail, provider, modelId) {
-    if (provider && modelId) {
-      const m = avail.find((item) => item.provider === provider && item.id === modelId);
-      if (!m) throw new Error(`Model not found: ${provider}/${modelId}`);
-      return m;
-    }
-    if (provider && !modelId) {
-      const m = avail.find((item) => item.provider === provider);
-      if (!m) throw new Error(`Model not found for provider: ${provider}`);
-      return m;
-    }
-    const target = (modelId ?? "").trim();
-    if (!target) {
-      throw new Error("Model ID is required.");
-    }
-    const byFullKey = avail.find((m) => modelKey(m.provider, m.id) === target);
-    if (byFullKey) return byFullKey;
-    const byId = avail.find((m) => m.id === target);
-    if (byId) return byId;
-    const parsed = parseModelKey(target);
-    if (parsed) {
-      const byParsed = avail.find((m) => m.provider === parsed.provider && m.id === parsed.model);
-      if (byParsed) return byParsed;
-    }
-    throw new Error(`Available model not found matching: ${target}`);
-  }
-  clampThinking(model, thinkingLevel) {
-    if (!model || !model.reasoning) return "off";
-    return thinkingLevel ?? "medium";
-  }
-  resolveEffectiveDefault(avail, config) {
-    const disabledSet = new Set(config.disabledModels);
-    const enabledAvail = avail.filter((m) => !disabledSet.has(modelKey(m.provider, m.id)));
-    let model;
-    let source = "none";
-    if (config.defaultModel) {
-      const configured = enabledAvail.find(
-        (m) => m.provider === config.defaultModel.provider && m.id === config.defaultModel.model
-      );
-      if (configured) {
-        model = configured;
-        source = "configured";
-      }
-    }
-    if (!model && enabledAvail.length > 0) {
-      model = enabledAvail[0];
-      source = "fallback";
-    }
-    const rawThinking = config.defaultThinkingLevel ?? (model?.reasoning ? "medium" : "off");
-    const thinkingLevel = model ? this.clampThinking(model, rawThinking) : rawThinking;
-    return { model, source, thinkingLevel };
+    return path7.join(this.paths.sessionsDir, `${safeId(cid)}.jsonl`);
   }
   async syncAndOpen(opts) {
     const cid = this.resolveConversationId(opts.conversationId);
@@ -785,60 +2147,8 @@ var SessionHub = class {
     const modelRuntime = await this.getModelRuntime();
     const avail = await modelRuntime.getAvailable();
     const config = this.modelConfig.read();
-    const disabledSet = new Set(config.disabledModels);
-    const effectiveDefault = this.resolveEffectiveDefault(avail, config);
-    let targetModel;
-    let usingOverride = false;
-    let overrideThinking;
-    if (opts.provider || opts.model) {
-      if (opts.provider && !opts.model) {
-        const enabledInProvider = avail.find(
-          (m) => m.provider === opts.provider && !disabledSet.has(modelKey(m.provider, m.id))
-        );
-        if (enabledInProvider) {
-          targetModel = enabledInProvider;
-        } else {
-          const anyInProvider = avail.find((m) => m.provider === opts.provider);
-          if (anyInProvider) {
-            const k = modelKey(anyInProvider.provider, anyInProvider.id);
-            throw new Error(`Model ${k} is disabled in Pi Partner settings. Enable it first or choose an enabled model.`);
-          }
-          throw new Error(`Model not found for provider: ${opts.provider}`);
-        }
-      } else {
-        const found = this.findModel(avail, opts.provider, opts.model);
-        const k = modelKey(found.provider, found.id);
-        if (disabledSet.has(k)) {
-          throw new Error(`Model ${k} is disabled in Pi Partner settings. Enable it first or choose an enabled model.`);
-        }
-        targetModel = found;
-      }
-    } else {
-      const ov = config.sessionOverrides[cid];
-      if (ov) {
-        const ovKey = modelKey(ov.provider, ov.model);
-        if (!disabledSet.has(ovKey)) {
-          const foundOv = avail.find((m) => m.provider === ov.provider && m.id === ov.model);
-          if (foundOv) {
-            targetModel = foundOv;
-            usingOverride = true;
-            overrideThinking = ov.thinkingLevel;
-          }
-        }
-      }
-      if (!targetModel) {
-        targetModel = effectiveDefault.model;
-      }
-    }
-    if (!targetModel) {
-      if (avail.length === 0) {
-        throw new Error("No authenticated Pi model available. Configure a model/key in ~/.pi/agent/models.json or auth.json.");
-      }
-      throw new Error("All configured Pi models are disabled. Enable at least one model in Pi Partner.");
-    }
-    const rawThinking = opts.thinkingLevel ?? (usingOverride ? overrideThinking : void 0) ?? config.defaultThinkingLevel ?? (targetModel.reasoning ? "medium" : "off");
-    const effectiveThinking = this.clampThinking(targetModel, rawThinking);
-    const sm = existing ? existing.session.sessionManager : SessionManager.open(this.sessionFileFor(cid), this.paths.sessionsDir, cwd);
+    const { targetModel, effectiveThinking } = resolveTargetModelForRun(avail, config, cid, opts);
+    const sm = existing ? existing.session.sessionManager : SessionManager2.open(this.sessionFileFor(cid), this.paths.sessionsDir, cwd);
     const cursor = readSyncCursor(sm);
     const delta = translateTranscriptDelta({
       transcriptPath: bridge?.transcriptPath,
@@ -862,13 +2172,7 @@ var SessionHub = class {
     }
     const current = this.managed.get(cid);
     if (current && current.cwd === cwd && current.toolsKey === toolsKey) {
-      const modelChanged = !current.session.model || current.session.model.provider !== targetModel.provider || current.session.model.id !== targetModel.id;
-      if (modelChanged) {
-        await current.session.setModel(targetModel);
-      }
-      if (current.session.thinkingLevel !== effectiveThinking) {
-        current.session.setThinkingLevel(effectiveThinking);
-      }
+      await applyModelToSession(current.session, targetModel, effectiveThinking);
       return { cid, cwd, session: current.session, delta };
     }
     if (current) {
@@ -892,12 +2196,7 @@ var SessionHub = class {
       session.dispose();
       throw new Error("No authenticated Pi model available. Configure a model/key in ~/.pi/agent/models.json or auth.json.");
     }
-    if (session.model.provider !== targetModel.provider || session.model.id !== targetModel.id) {
-      await session.setModel(targetModel);
-    }
-    if (session.thinkingLevel !== effectiveThinking) {
-      session.setThinkingLevel(effectiveThinking);
-    }
+    await applyModelToSession(session, targetModel, effectiveThinking);
     this.managed.set(cid, { session, cwd, toolsKey });
     return { cid, cwd, session, delta };
   }
@@ -905,28 +2204,55 @@ var SessionHub = class {
     if (params.signal?.aborted) {
       throw new Error("Pi Partner execution was aborted before start.");
     }
-    const { cid, cwd, session, delta } = await this.syncAndOpen(params);
+    const prelimCid = this.resolveConversationId(params.conversationId);
+    const existingPrelim = this.managed.get(prelimCid);
+    if (existingPrelim?.session.isStreaming) {
+      throw new Error(`Pi Partner already has an active run for conversation ${prelimCid}. Use steer, status, or abort.`);
+    }
     const runId = randomUUID().slice(0, 8);
-    const logPath = path5.join(this.paths.logsDir, `${runId}.log`);
+    const logPath = path7.join(this.paths.logsDir, `${runId}.log`);
     const touchedByPi = /* @__PURE__ */ new Set();
+    const prevLatest = this.latestRunByConv.get(prelimCid);
     const run = {
       runId,
-      conversationId: cid,
+      conversationId: prelimCid,
       status: "running",
       task: params.task,
-      model: session.model ? `${session.model.provider}/${session.model.id}` : void 0,
-      thinkingLevel: session.thinkingLevel,
+      model: params.provider && params.model ? `${params.provider}/${params.model}` : params.model,
+      thinkingLevel: params.thinkingLevel,
       startedAt: (/* @__PURE__ */ new Date()).toISOString(),
-      syncedSteps: delta.stats.syncedSteps,
-      translatedMessages: delta.messages.length,
+      syncedSteps: 0,
+      translatedMessages: 0,
       toolTrace: [],
       outputText: "",
       modifiedFiles: [],
       logPath
     };
     this.runs.set(runId, run);
+    this.latestRunByConv.set(prelimCid, run);
+    let cid;
+    let cwd;
+    let session;
+    let delta;
+    try {
+      ({ cid, cwd, session, delta } = await this.syncAndOpen(params));
+    } catch (err) {
+      this.runs.delete(runId);
+      if (prevLatest) this.latestRunByConv.set(prelimCid, prevLatest);
+      else this.latestRunByConv.delete(prelimCid);
+      throw err;
+    }
+    if (cid !== prelimCid) {
+      if (prevLatest) this.latestRunByConv.set(prelimCid, prevLatest);
+      else this.latestRunByConv.delete(prelimCid);
+    }
+    run.conversationId = cid;
+    run.model = session.model ? `${session.model.provider}/${session.model.id}` : run.model;
+    run.thinkingLevel = session.thinkingLevel;
+    run.syncedSteps = delta.stats.syncedSteps;
+    run.translatedMessages = delta.messages.length;
     this.latestRunByConv.set(cid, run);
-    const logStream = fs5.createWriteStream(logPath, { flags: "a" });
+    const logStream = fs7.createWriteStream(logPath, { flags: "a" });
     const log = (line) => logStream.write(`[${(/* @__PURE__ */ new Date()).toISOString()}] ${line}
 `);
     log(`RUN ${runId} cid=${cid} cwd=${cwd} model=${run.model} syncedSteps=${run.syncedSteps}`);
@@ -944,11 +2270,8 @@ var SessionHub = class {
       void this.abort(cid).catch(() => void 0);
     };
     if (params.signal) {
-      if (params.signal.aborted) {
-        onSignalAbort();
-      } else {
-        params.signal.addEventListener("abort", onSignalAbort, { once: true });
-      }
+      if (params.signal.aborted) onSignalAbort();
+      else params.signal.addEventListener("abort", onSignalAbort, { once: true });
     }
     let assistantAborted = false;
     const unsub = session.subscribe((event) => {
@@ -1049,11 +2372,8 @@ ${run.outputText}`);
     const cid = this.resolveConversationId(conversationId);
     const entry = this.managed.get(cid);
     if (!entry) throw new Error(`No active Pi session for conversation ${cid}`);
-    if (delivery === "followUp") {
-      await entry.session.followUp(message);
-    } else {
-      await entry.session.steer(message);
-    }
+    if (delivery === "followUp") await entry.session.followUp(message);
+    else await entry.session.steer(message);
     return { conversationId: cid, delivery, isStreaming: entry.session.isStreaming };
   }
   async abort(conversationId) {
@@ -1068,27 +2388,25 @@ ${run.outputText}`);
   async listSessions() {
     const bridgeMap = new Map(listBridgeContexts().map((b) => [b.conversationId, b]));
     const ids = /* @__PURE__ */ new Set([...bridgeMap.keys(), ...this.managed.keys()]);
-    if (fs5.existsSync(this.paths.sessionsDir)) {
-      for (const f of fs5.readdirSync(this.paths.sessionsDir)) {
+    if (fs7.existsSync(this.paths.sessionsDir)) {
+      for (const f of fs7.readdirSync(this.paths.sessionsDir)) {
         if (f.endsWith(".jsonl")) ids.add(f.slice(0, -6));
       }
     }
     const mr = await this.getModelRuntime();
     const avail = await mr.getAvailable();
     const config = this.modelConfig.read();
-    for (const cid of Object.keys(config.sessionOverrides)) {
-      ids.add(cid);
-    }
+    for (const cid of Object.keys(config.sessionOverrides)) ids.add(cid);
     const disabledSet = new Set(config.disabledModels);
-    const effectiveDefault = this.resolveEffectiveDefault(avail, config);
+    const effectiveDefault = resolveEffectiveDefault(avail, config);
     const out = [];
     for (const cid of ids) {
       const file = this.sessionFileFor(cid);
       const active = this.managed.get(cid);
       const bridge = bridgeMap.get(cid);
       let lastSyncedStepIndex = -1;
-      if (fs5.existsSync(file)) {
-        const sm = active?.session.sessionManager ?? SessionManager.open(file, this.paths.sessionsDir, bridge?.cwd || process.cwd());
+      if (fs7.existsSync(file)) {
+        const sm = active?.session.sessionManager ?? SessionManager2.open(file, this.paths.sessionsDir, bridge?.cwd || process.cwd());
         lastSyncedStepIndex = readSyncCursor(sm).lastSyncedStepIndex;
       }
       const ov = config.sessionOverrides[cid];
@@ -1104,7 +2422,7 @@ ${run.outputText}`);
         model = modelKey(ovAvailable.provider, ovAvailable.id);
         overrideModel = model;
         overrideThinkingLevel = ov.thinkingLevel;
-        thinkingLevel = this.clampThinking(
+        thinkingLevel = clampThinking(
           ovAvailable,
           ov.thinkingLevel ?? config.defaultThinkingLevel ?? (ovAvailable.reasoning ? "medium" : "off")
         );
@@ -1132,33 +2450,13 @@ ${run.outputText}`);
   inspectSync(conversationId) {
     const cid = this.resolveConversationId(conversationId);
     const bridge = readBridgeContext(cid === "default" ? void 0 : cid) ?? readBridgeContext();
-    const file = this.sessionFileFor(cid);
-    const active = this.managed.get(cid);
-    const sm = active ? active.session.sessionManager : fs5.existsSync(file) ? SessionManager.open(file, this.paths.sessionsDir, bridge?.cwd || process.cwd()) : void 0;
-    const cursor = sm ? readSyncCursor(sm) : { lastSyncedStepIndex: -1, artifactHashes: {} };
-    const pendingDelta = translateTranscriptDelta({
-      transcriptPath: bridge?.transcriptPath,
-      artifactDirectoryPath: bridge?.artifactDirectoryPath,
-      afterStepIndex: cursor.lastSyncedStepIndex,
-      prevArtifactHashes: cursor.artifactHashes,
-      fallbackModel: bridge?.modelName
-    });
-    const persistedMessages = sm ? sm.buildSessionContext().messages : [];
-    return {
-      conversationId: cid,
+    return buildInspectSnapshot({
+      cid,
       bridge,
-      cursor,
-      persistedMessageCount: persistedMessages.length,
-      persistedPreview: persistedMessages.slice(-8).map((m) => ({
-        role: m.role,
-        summary: summarizeMessage(m)
-      })),
-      pendingDeltaStats: pendingDelta.stats,
-      pendingPreview: pendingDelta.messages.map((m) => ({
-        role: m.role,
-        summary: summarizeMessage(m)
-      }))
-    };
+      sessionFile: this.sessionFileFor(cid),
+      sessionsDir: this.paths.sessionsDir,
+      active: this.managed.get(cid)
+    });
   }
   async compact(conversationId) {
     const { cid, session } = await this.syncAndOpen({ conversationId });
@@ -1173,260 +2471,28 @@ ${run.outputText}`);
       this.managed.delete(cid);
     }
     const file = this.sessionFileFor(cid);
-    if (fs5.existsSync(file)) fs5.unlinkSync(file);
+    if (fs7.existsSync(file)) fs7.unlinkSync(file);
     this.latestRunByConv.delete(cid);
     this.modelConfig.clearSessionOverride(cid);
     return { conversationId: cid, reset: true };
   }
-  async getModelsSnapshot(opts) {
-    const mr = await this.getModelRuntime();
-    const avail = await mr.getAvailable();
-    const config = this.modelConfig.read();
-    const disabledSet = new Set(config.disabledModels);
-    const effectiveDefault = this.resolveEffectiveDefault(avail, config);
-    const defaultKey = effectiveDefault.model ? modelKey(effectiveDefault.model.provider, effectiveDefault.model.id) : void 0;
-    const configuredDefaultModel = config.defaultModel ? modelKey(config.defaultModel.provider, config.defaultModel.model) : void 0;
-    const allInfos = avail.map((m) => {
-      const key = modelKey(m.provider, m.id);
-      return {
-        provider: m.provider,
-        id: m.id,
-        key,
-        name: m.name,
-        reasoning: m.reasoning,
-        contextWindow: m.contextWindow,
-        enabled: !disabledSet.has(key),
-        isDefault: key === defaultKey
-      };
-    });
-    const enabledCount = allInfos.filter((m) => m.enabled).length;
-    const models = opts?.includeDisabled ? allInfos : allInfos.filter((m) => m.enabled);
-    return {
-      models,
-      defaultModel: defaultKey,
-      configuredDefaultModel,
-      defaultSource: effectiveDefault.source,
-      defaultThinkingLevel: effectiveDefault.thinkingLevel,
-      enabledCount,
-      totalCount: allInfos.length,
-      disabledModels: config.disabledModels
-    };
+  getModelsSnapshot(opts) {
+    return this.modelService.getModelsSnapshot(opts);
   }
-  async listModels(opts) {
-    return (await this.getModelsSnapshot(opts)).models;
+  listModels(opts) {
+    return this.modelService.listModels(opts);
   }
-  async setDefaultModel(opts) {
-    if (!opts.provider && !opts.model && opts.thinkingLevel === void 0) {
-      throw new Error("Provide model (with optional provider) and/or thinkingLevel for action='set_default'.");
-    }
-    const mr = await this.getModelRuntime();
-    const avail = await mr.getAvailable();
-    let resolvedModel;
-    if (opts.provider || opts.model) {
-      if (!opts.model) {
-        throw new Error("model is required when provider is specified for action='set_default'.");
-      }
-      resolvedModel = this.findModel(avail, opts.provider, opts.model);
-    }
-    const { config, autoEnabled } = this.modelConfig.setDefault({
-      provider: resolvedModel?.provider,
-      model: resolvedModel?.id,
-      thinkingLevel: opts.thinkingLevel
-    });
-    const effectiveDefault = this.resolveEffectiveDefault(avail, config);
-    if (effectiveDefault.model) {
-      const target = effectiveDefault.model;
-      const targetThinking = effectiveDefault.thinkingLevel;
-      for (const [cid, entry] of this.managed.entries()) {
-        if (entry.session.isStreaming) continue;
-        if (config.sessionOverrides[cid]) continue;
-        if (!entry.session.model || entry.session.model.provider !== target.provider || entry.session.model.id !== target.id) {
-          await entry.session.setModel(target);
-        }
-        if (entry.session.thinkingLevel !== targetThinking) {
-          entry.session.setThinkingLevel(targetThinking);
-        }
-      }
-    }
-    return {
-      defaultModel: effectiveDefault.model ? modelKey(effectiveDefault.model.provider, effectiveDefault.model.id) : void 0,
-      defaultProvider: effectiveDefault.model?.provider,
-      defaultModelId: effectiveDefault.model?.id,
-      defaultThinkingLevel: effectiveDefault.thinkingLevel,
-      defaultSource: effectiveDefault.source,
-      autoEnabled
-    };
+  setDefaultModel(opts) {
+    return this.modelService.setDefaultModel(opts);
   }
-  async setModel(conversationId, provider, modelId, thinkingLevel) {
-    const cid = this.resolveConversationId(conversationId);
-    const mr = await this.getModelRuntime();
-    const avail = await mr.getAvailable();
-    const target = this.findModel(avail, provider, modelId);
-    const key = modelKey(target.provider, target.id);
-    const configBefore = this.modelConfig.read();
-    if (configBefore.disabledModels.includes(key)) {
-      throw new Error(`Model ${key} is disabled in Pi Partner settings. Enable it first or choose an enabled model.`);
-    }
-    const effectiveDefault = this.resolveEffectiveDefault(avail, configBefore);
-    const effectiveThinking = this.clampThinking(
-      target,
-      thinkingLevel ?? configBefore.defaultThinkingLevel ?? effectiveDefault.thinkingLevel
-    );
-    this.modelConfig.setSessionOverride(cid, {
-      provider: target.provider,
-      model: target.id,
-      ...thinkingLevel !== void 0 ? { thinkingLevel: effectiveThinking } : {}
-    });
-    const entry = this.managed.get(cid);
-    if (entry && !entry.session.isStreaming) {
-      if (!entry.session.model || entry.session.model.provider !== target.provider || entry.session.model.id !== target.id) {
-        await entry.session.setModel(target);
-      }
-      if (entry.session.thinkingLevel !== effectiveThinking) {
-        entry.session.setThinkingLevel(effectiveThinking);
-      }
-    }
-    return {
-      conversationId: cid,
-      model: key,
-      thinkingLevel: effectiveThinking,
-      modelSource: "override"
-    };
+  setModel(conversationId, provider, modelId, thinkingLevel) {
+    return this.modelService.setModel(conversationId, provider, modelId, thinkingLevel);
   }
-  async clearSessionModel(conversationId) {
-    const cid = this.resolveConversationId(conversationId);
-    const { config, existed } = this.modelConfig.clearSessionOverride(cid);
-    const mr = await this.getModelRuntime();
-    const avail = await mr.getAvailable();
-    const effectiveDefault = this.resolveEffectiveDefault(avail, config);
-    const entry = this.managed.get(cid);
-    if (entry && !entry.session.isStreaming && effectiveDefault.model) {
-      const target = effectiveDefault.model;
-      const targetThinking = effectiveDefault.thinkingLevel;
-      if (!entry.session.model || entry.session.model.provider !== target.provider || entry.session.model.id !== target.id) {
-        await entry.session.setModel(target);
-      }
-      if (entry.session.thinkingLevel !== targetThinking) {
-        entry.session.setThinkingLevel(targetThinking);
-      }
-    }
-    return {
-      conversationId: cid,
-      model: effectiveDefault.model ? modelKey(effectiveDefault.model.provider, effectiveDefault.model.id) : void 0,
-      thinkingLevel: effectiveDefault.thinkingLevel,
-      modelSource: "default",
-      cleared: existed
-    };
+  clearSessionModel(conversationId) {
+    return this.modelService.clearSessionModel(conversationId);
   }
-  async setEnabledModels(opts) {
-    const mr = await this.getModelRuntime();
-    const avail = await mr.getAvailable();
-    const allKeys = avail.map((m) => modelKey(m.provider, m.id));
-    const allKeySet = new Set(allKeys);
-    const currentConfig = this.modelConfig.read();
-    const nextDisabled = new Set(currentConfig.disabledModels);
-    let mutated = false;
-    const resolveExplicitKey = (raw, explicitProvider) => {
-      const found = this.findModel(avail, explicitProvider, raw);
-      return modelKey(found.provider, found.id);
-    };
-    if (opts.enabledModels !== void 0) {
-      mutated = true;
-      const allowSet = new Set(opts.enabledModels.map((item) => resolveExplicitKey(item)));
-      nextDisabled.clear();
-      for (const k of allKeys) {
-        if (!allowSet.has(k)) nextDisabled.add(k);
-      }
-    }
-    if (opts.disabledModels !== void 0) {
-      mutated = true;
-      nextDisabled.clear();
-      for (const item of opts.disabledModels) {
-        const trimmed = item.trim();
-        if (!trimmed) continue;
-        if (allKeySet.has(trimmed)) {
-          nextDisabled.add(trimmed);
-        } else {
-          const match = avail.find((m) => m.id === trimmed);
-          nextDisabled.add(match ? modelKey(match.provider, match.id) : trimmed);
-        }
-      }
-    }
-    if (opts.enable !== void 0) {
-      mutated = true;
-      for (const item of opts.enable) {
-        nextDisabled.delete(resolveExplicitKey(item));
-      }
-    }
-    if (opts.disable !== void 0) {
-      mutated = true;
-      for (const item of opts.disable) {
-        const trimmed = item.trim();
-        if (!trimmed) continue;
-        if (allKeySet.has(trimmed)) {
-          nextDisabled.add(trimmed);
-        } else {
-          const match = avail.find((m) => m.id === trimmed);
-          nextDisabled.add(match ? modelKey(match.provider, match.id) : trimmed);
-        }
-      }
-    }
-    if (opts.model !== void 0) {
-      if (opts.enabled === void 0) {
-        throw new Error("enabled boolean is required when toggling a model.");
-      }
-      mutated = true;
-      const key = resolveExplicitKey(opts.model, opts.provider);
-      if (opts.enabled) nextDisabled.delete(key);
-      else nextDisabled.add(key);
-    } else if (opts.provider !== void 0) {
-      if (opts.enabled === void 0) {
-        throw new Error("enabled boolean is required when toggling a provider.");
-      }
-      mutated = true;
-      const matching = avail.filter((m) => m.provider === opts.provider);
-      if (matching.length === 0) {
-        throw new Error(`Provider not found or has no available models: ${opts.provider}`);
-      }
-      for (const m of matching) {
-        const key = modelKey(m.provider, m.id);
-        if (opts.enabled) nextDisabled.delete(key);
-        else nextDisabled.add(key);
-      }
-    }
-    if (!mutated) {
-      throw new Error("Specify enabledModels, disabledModels, enable, disable, or (provider/model + enabled) for action='set_enabled'.");
-    }
-    const firstEnabled = avail.find((m) => !nextDisabled.has(modelKey(m.provider, m.id)));
-    const enabledFallback = firstEnabled ? { provider: firstEnabled.provider, model: firstEnabled.id } : void 0;
-    const { config, defaultChangedTo, clearedOverrides } = this.modelConfig.updateDisabledModels(
-      [...nextDisabled],
-      enabledFallback
-    );
-    const effectiveDefault = this.resolveEffectiveDefault(avail, config);
-    if (effectiveDefault.model) {
-      const clearedSet = new Set(clearedOverrides);
-      const target = effectiveDefault.model;
-      const targetThinking = effectiveDefault.thinkingLevel;
-      for (const [cid, entry] of this.managed.entries()) {
-        if (entry.session.isStreaming) continue;
-        const affectedByDefault = defaultChangedTo !== void 0 && !config.sessionOverrides[cid];
-        const affectedByClear = clearedSet.has(cid);
-        if (!affectedByDefault && !affectedByClear) continue;
-        if (!entry.session.model || entry.session.model.provider !== target.provider || entry.session.model.id !== target.id) {
-          await entry.session.setModel(target);
-        }
-        if (entry.session.thinkingLevel !== targetThinking) {
-          entry.session.setThinkingLevel(targetThinking);
-        }
-      }
-    }
-    const snapshot = await this.getModelsSnapshot({ includeDisabled: true });
-    return {
-      ...snapshot,
-      defaultChangedTo,
-      clearedOverrides
-    };
+  setEnabledModels(opts) {
+    return this.modelService.setEnabledModels(opts);
   }
   hasActiveRuns() {
     for (const run of this.runs.values()) {
@@ -1445,598 +2511,8 @@ ${run.outputText}`);
   }
 };
 
-// src/updater.ts
-import { execFileSync as execFileSync2 } from "node:child_process";
-import crypto from "node:crypto";
-import fs6 from "node:fs";
-import path6 from "node:path";
-var DEFAULT_REPO = "hjd-hitsz/pi_partner";
-var DEFAULT_API_BASE = "https://api.github.com";
-var CACHE_TTL_MS = 5 * 60 * 1e3;
-var FETCH_TIMEOUT_MS = 15e3;
-var DOWNLOAD_TIMEOUT_MS = 6e4;
-var MAX_ARCHIVE_BYTES = 200 * 1024 * 1024;
-var MAX_SHA256_BYTES = 1024 * 1024;
-var MAX_REDIRECTS = 5;
-var REQUIRED_PLUGIN_FILES = [
-  "plugin.json",
-  "mcp_config.json",
-  "hooks.json",
-  "dist/mcp-server.mjs",
-  "dist/ui/dashboard.html",
-  "dist/ui/run-card.html",
-  "scripts/hook-bridge.mjs"
-];
-var cachedEntry;
-var installInProgress = false;
-function getPluginRoot() {
-  return path6.resolve(
-    process.env.PI_PARTNER_PLUGIN_ROOT || process.env.PLUGIN_ROOT || path6.resolve(import.meta.dirname, "..")
-  );
-}
-function readPluginManifest(pluginRoot = getPluginRoot()) {
-  const manifestPath = path6.join(pluginRoot, "plugin.json");
-  try {
-    const raw = JSON.parse(fs6.readFileSync(manifestPath, "utf8"));
-    const repo = typeof raw.repository === "string" ? raw.repository : raw.repository && typeof raw.repository === "object" && "url" in raw.repository && typeof raw.repository.url === "string" ? raw.repository.url : void 0;
-    return {
-      name: typeof raw.name === "string" && raw.name.trim() ? raw.name.trim() : "pi-partner",
-      version: typeof raw.version === "string" && raw.version.trim() ? raw.version.trim() : "0.0.0",
-      repository: repo
-    };
-  } catch {
-    return { name: "pi-partner", version: "0.0.0" };
-  }
-}
-var RUNNING_VERSION = readPluginManifest().version;
-function getRunningVersion() {
-  return RUNNING_VERSION;
-}
-function parseGitHubRepo(repository) {
-  const override = process.env.PI_PARTNER_UPDATE_REPO?.trim();
-  if (override) {
-    const normalized = override.replace(/^https?:\/\/github\.com\//i, "").replace(/\.git$/i, "").replace(/\/+$/, "");
-    if (/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(normalized)) {
-      return normalized;
-    }
-  }
-  if (repository) {
-    const cleaned = repository.trim().replace(/^git\+/i, "").replace(/\.git$/i, "").replace(/\/+$/, "");
-    const urlMatch = cleaned.match(/^https?:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)(?:\/.*)?$/i);
-    if (urlMatch) return urlMatch[1];
-    if (/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(cleaned)) return cleaned;
-  }
-  return DEFAULT_REPO;
-}
-function parseSemver(raw) {
-  const cleaned = raw.trim().replace(/^v/i, "").split("+")[0] ?? "";
-  const dashIdx = cleaned.indexOf("-");
-  const coreStr = dashIdx === -1 ? cleaned : cleaned.slice(0, dashIdx);
-  const preStr = dashIdx === -1 ? "" : cleaned.slice(dashIdx + 1);
-  const parts = coreStr.split(".").map((p) => {
-    const n = Number.parseInt(p, 10);
-    return Number.isFinite(n) && n >= 0 ? n : 0;
-  });
-  return {
-    major: parts[0] ?? 0,
-    minor: parts[1] ?? 0,
-    patch: parts[2] ?? 0,
-    prerelease: preStr ? preStr.split(".") : []
-  };
-}
-function compareSemver(a, b) {
-  const pa = parseSemver(a);
-  const pb = parseSemver(b);
-  for (const key of ["major", "minor", "patch"]) {
-    if (pa[key] !== pb[key]) return pa[key] > pb[key] ? 1 : -1;
-  }
-  if (pa.prerelease.length === 0 && pb.prerelease.length === 0) return 0;
-  if (pa.prerelease.length === 0) return 1;
-  if (pb.prerelease.length === 0) return -1;
-  const len = Math.max(pa.prerelease.length, pb.prerelease.length);
-  for (let i = 0; i < len; i++) {
-    const ia = pa.prerelease[i];
-    const ib = pb.prerelease[i];
-    if (ia === void 0) return -1;
-    if (ib === void 0) return 1;
-    if (ia === ib) continue;
-    const numA = /^\d+$/.test(ia);
-    const numB = /^\d+$/.test(ib);
-    if (numA && numB) {
-      const na = Number.parseInt(ia, 10);
-      const nb = Number.parseInt(ib, 10);
-      if (na !== nb) return na > nb ? 1 : -1;
-    } else if (numA !== numB) {
-      return numA ? -1 : 1;
-    } else {
-      return ia > ib ? 1 : -1;
-    }
-  }
-  return 0;
-}
-function getAgyBin() {
-  return process.env.PI_PARTNER_AGY_BIN || "agy";
-}
-function hasAgyCli() {
-  if (process.env.PI_PARTNER_DISABLE_AGY_CLI === "1") return false;
-  try {
-    execFileSync2(getAgyBin(), ["--version"], { stdio: "ignore", timeout: 5e3 });
-    return true;
-  } catch {
-    return false;
-  }
-}
-function detectInstallEligibility(pluginRoot) {
-  if (fs6.existsSync(path6.join(pluginRoot, ".git"))) {
-    return {
-      installKind: "dev-repo",
-      canAutoInstall: false,
-      cannotInstallReason: "Running from a Git repository checkout (.git detected). Update via git pull && npm run build && agy plugin install ."
-    };
-  }
-  const normalized = path6.resolve(pluginRoot).replace(/\\/g, "/");
-  const inStandardPluginsDir = normalized.includes("/.gemini/config/plugins/") || normalized.includes("/.agents/plugins/") || normalized.includes("/.agent/plugins/") || normalized.includes("/_agents/plugins/") || normalized.includes("/_agent/plugins/");
-  if (Boolean(process.env.PLUGIN_ROOT || process.env.PI_PARTNER_PLUGIN_ROOT) || inStandardPluginsDir) {
-    return { installKind: "installed-plugin", canAutoInstall: true };
-  }
-  if (hasAgyCli()) {
-    return { installKind: "unknown", canAutoInstall: true };
-  }
-  return {
-    installKind: "unknown",
-    canAutoInstall: false,
-    cannotInstallReason: "Not running from an Antigravity plugins directory and agy CLI was not found on PATH."
-  };
-}
-function assertAllowedDownloadUrl(rawUrl, repo, stage = "initial") {
-  let parsed;
-  try {
-    parsed = new URL(rawUrl);
-  } catch {
-    throw new Error(`Invalid download URL: ${rawUrl}`);
-  }
-  const customApiBase = process.env.PI_PARTNER_UPDATE_API_BASE?.trim();
-  if (customApiBase) {
-    const apiOrigin = new URL(customApiBase).origin;
-    if (parsed.origin === apiOrigin) return parsed;
-    throw new Error(`Refusing download from untrusted origin: ${parsed.origin}`);
-  }
-  if (parsed.protocol !== "https:") {
-    throw new Error(`Refusing non-HTTPS download URL: ${parsed.toString()}`);
-  }
-  if (stage === "initial") {
-    if (parsed.hostname !== "github.com" || !parsed.pathname.startsWith(`/${repo}/releases/download/`)) {
-      throw new Error(`Refusing untrusted release asset URL: ${parsed.toString()}`);
-    }
-    return parsed;
-  }
-  const allowedRedirectHosts = /* @__PURE__ */ new Set([
-    "github.com",
-    "objects.githubusercontent.com",
-    "release-assets.githubusercontent.com"
-  ]);
-  if (!allowedRedirectHosts.has(parsed.hostname)) {
-    throw new Error(`Refusing redirected download from untrusted host: ${parsed.hostname}`);
-  }
-  return parsed;
-}
-function parseSha256Sums(content, assetName) {
-  for (const line of content.split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith("#")) continue;
-    const match = trimmed.match(/^([0-9a-fA-F]{64})\s+[* ]?(.+)$/);
-    if (!match) continue;
-    const digest = match[1].toLowerCase();
-    const target = match[2].trim().replace(/\\/g, "/");
-    if (path6.posix.basename(target) === assetName) {
-      return digest;
-    }
-  }
-  return void 0;
-}
-function selectReleaseAssets(assets = []) {
-  const strictArchive = assets.find((a) => /^pi-partner-v?[\d.]+(?:-[\w.-]+)?\.tar\.gz$/.test(a.name));
-  const fallbackArchive = strictArchive ?? assets.find((a) => /^pi-partner.*\.tar\.gz$/i.test(a.name));
-  const sha256 = assets.find((a) => a.name.toLowerCase() === "sha256sums.txt");
-  return { archive: fallbackArchive, sha256 };
-}
-function getApiBase() {
-  return (process.env.PI_PARTNER_UPDATE_API_BASE || DEFAULT_API_BASE).replace(/\/+$/, "");
-}
-async function fetchWithAllowedRedirects(initialUrl, repo, userAgent, maxBytes) {
-  let currentUrl = assertAllowedDownloadUrl(initialUrl, repo, "initial").toString();
-  for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
-    const res = await fetch(currentUrl, {
-      redirect: "manual",
-      headers: { "User-Agent": userAgent },
-      signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS)
-    });
-    if (res.status >= 300 && res.status < 400) {
-      const location = res.headers.get("location");
-      if (!location) throw new Error(`Redirect response (${res.status}) missing Location header.`);
-      const nextUrl = new URL(location, currentUrl).toString();
-      currentUrl = assertAllowedDownloadUrl(nextUrl, repo, "redirect").toString();
-      continue;
-    }
-    if (!res.ok) {
-      throw new Error(`Download failed with HTTP ${res.status} (${res.statusText || "error"})`);
-    }
-    if (res.url) {
-      assertAllowedDownloadUrl(res.url, repo, hop === 0 ? "initial" : "redirect");
-    }
-    const clHeader = res.headers.get("content-length");
-    if (clHeader) {
-      const declared = Number.parseInt(clHeader, 10);
-      if (Number.isFinite(declared) && declared > maxBytes) {
-        throw new Error(`Download exceeds maximum allowed size (${declared} > ${maxBytes} bytes).`);
-      }
-    }
-    if (!res.body) {
-      return Buffer.alloc(0);
-    }
-    const chunks = [];
-    let total = 0;
-    const reader = res.body.getReader();
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        total += value.byteLength;
-        if (total > maxBytes) {
-          await reader.cancel();
-          throw new Error(`Download exceeded maximum allowed size (${maxBytes} bytes).`);
-        }
-        chunks.push(Buffer.from(value));
-      }
-    } finally {
-      reader.releaseLock();
-    }
-    return Buffer.concat(chunks);
-  }
-  throw new Error(`Exceeded maximum redirects (${MAX_REDIRECTS}) while downloading release asset.`);
-}
-async function checkForUpdate(opts) {
-  const pluginRoot = getPluginRoot();
-  const manifest = readPluginManifest(pluginRoot);
-  const runningVersion = opts?.runningVersion ?? RUNNING_VERSION;
-  const onDiskVersion = manifest.version;
-  const pendingRestartVersion = compareSemver(onDiskVersion, runningVersion) > 0 ? onDiskVersion : void 0;
-  const effectiveCurrent = pendingRestartVersion ?? runningVersion;
-  const repo = parseGitHubRepo(manifest.repository);
-  const apiBase = getApiBase();
-  const eligibility = detectInstallEligibility(pluginRoot);
-  const cacheKey = `${pluginRoot}|${repo}|${apiBase}`;
-  if (!opts?.force && cachedEntry && cachedEntry.key === cacheKey && cachedEntry.expiresAt > Date.now()) {
-    const d = cachedEntry.data;
-    const hasUpdate = Boolean(d.latestVersion && compareSemver(d.latestVersion, effectiveCurrent) > 0);
-    return {
-      currentVersion: runningVersion,
-      onDiskVersion,
-      pendingRestartVersion,
-      latestVersion: d.latestVersion,
-      hasUpdate,
-      repo,
-      pluginRoot,
-      ...eligibility,
-      releaseTag: d.releaseTag,
-      releaseName: d.releaseName,
-      releaseNotes: d.releaseNotes,
-      releaseUrl: d.releaseUrl,
-      publishedAt: d.publishedAt,
-      assetName: d.assetName,
-      assetUrl: d.assetUrl,
-      assetSize: d.assetSize,
-      sha256Url: d.sha256Url,
-      checkedAt: d.checkedAt,
-      cached: true
-    };
-  }
-  const checkedAt = (/* @__PURE__ */ new Date()).toISOString();
-  const endpoint = `${apiBase}/repos/${repo}/releases/latest`;
-  try {
-    const res = await fetch(endpoint, {
-      headers: {
-        Accept: "application/vnd.github+json",
-        "User-Agent": `pi-partner/${runningVersion}`
-      },
-      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS)
-    });
-    if (res.status === 404) {
-      cachedEntry = {
-        key: cacheKey,
-        expiresAt: Date.now() + CACHE_TTL_MS,
-        data: { checkedAt }
-      };
-      return {
-        currentVersion: runningVersion,
-        onDiskVersion,
-        pendingRestartVersion,
-        hasUpdate: false,
-        repo,
-        pluginRoot,
-        ...eligibility,
-        checkedAt,
-        cached: false
-      };
-    }
-    if (!res.ok) {
-      const rateHint = res.status === 403 && res.headers.get("x-ratelimit-remaining") === "0" ? "GitHub API rate limit exceeded. Try again later." : `GitHub API returned HTTP ${res.status}.`;
-      return {
-        currentVersion: runningVersion,
-        onDiskVersion,
-        pendingRestartVersion,
-        hasUpdate: false,
-        repo,
-        pluginRoot,
-        ...eligibility,
-        checkedAt,
-        cached: false,
-        error: rateHint
-      };
-    }
-    const payload = await res.json();
-    const releaseTag = typeof payload.tag_name === "string" ? payload.tag_name.trim() : void 0;
-    const latestVersion = releaseTag ? releaseTag.replace(/^v/i, "") : void 0;
-    const { archive, sha256 } = selectReleaseAssets(payload.assets);
-    const hasUpdate = Boolean(latestVersion && compareSemver(latestVersion, effectiveCurrent) > 0);
-    const releaseNotes = typeof payload.body === "string" && payload.body.trim() ? payload.body.trim() : void 0;
-    cachedEntry = {
-      key: cacheKey,
-      expiresAt: Date.now() + CACHE_TTL_MS,
-      data: {
-        latestVersion,
-        releaseTag,
-        releaseName: typeof payload.name === "string" ? payload.name : void 0,
-        releaseNotes,
-        releaseUrl: typeof payload.html_url === "string" ? payload.html_url : void 0,
-        publishedAt: typeof payload.published_at === "string" ? payload.published_at : void 0,
-        assetName: archive?.name,
-        assetUrl: archive?.browser_download_url,
-        assetSize: archive?.size,
-        sha256Url: sha256?.browser_download_url,
-        checkedAt
-      }
-    };
-    return {
-      currentVersion: runningVersion,
-      onDiskVersion,
-      pendingRestartVersion,
-      latestVersion,
-      hasUpdate,
-      repo,
-      pluginRoot,
-      ...eligibility,
-      releaseTag,
-      releaseName: cachedEntry.data.releaseName,
-      releaseNotes,
-      releaseUrl: cachedEntry.data.releaseUrl,
-      publishedAt: cachedEntry.data.publishedAt,
-      assetName: archive?.name,
-      assetUrl: archive?.browser_download_url,
-      assetSize: archive?.size,
-      sha256Url: sha256?.browser_download_url,
-      checkedAt,
-      cached: false
-    };
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    return {
-      currentVersion: runningVersion,
-      onDiskVersion,
-      pendingRestartVersion,
-      hasUpdate: false,
-      repo,
-      pluginRoot,
-      ...eligibility,
-      checkedAt,
-      cached: false,
-      error: `Update check failed: ${msg}`
-    };
-  }
-}
-function assertNoUnsafeFiles(dir) {
-  const stack = [dir];
-  while (stack.length > 0) {
-    const current = stack.pop();
-    for (const entry of fs6.readdirSync(current)) {
-      const full = path6.join(current, entry);
-      const stat = fs6.lstatSync(full);
-      if (stat.isSymbolicLink()) {
-        throw new Error(`Refusing archive containing symbolic link: ${path6.relative(dir, full)}`);
-      }
-      if (stat.isFIFO() || stat.isCharacterDevice() || stat.isBlockDevice() || stat.isSocket()) {
-        throw new Error(`Refusing archive containing special file: ${path6.relative(dir, full)}`);
-      }
-      if (stat.isDirectory()) {
-        stack.push(full);
-      }
-    }
-  }
-}
-function resolveExtractedPluginDir(extractDir) {
-  if (fs6.existsSync(path6.join(extractDir, "plugin.json"))) {
-    return extractDir;
-  }
-  const entries = fs6.readdirSync(extractDir).filter((name) => !name.startsWith("._"));
-  if (entries.length === 1) {
-    const candidate = path6.join(extractDir, entries[0]);
-    if (fs6.lstatSync(candidate).isDirectory() && fs6.existsSync(path6.join(candidate, "plugin.json"))) {
-      return candidate;
-    }
-  }
-  throw new Error("Invalid release archive: missing top-level plugin directory with plugin.json.");
-}
-function validateExtractedBundle(pluginDir) {
-  assertNoUnsafeFiles(pluginDir);
-  const manifest = readPluginManifest(pluginDir);
-  if (manifest.name !== "pi-partner" || !manifest.version || manifest.version === "0.0.0") {
-    throw new Error(`Invalid extracted plugin.json manifest (name=${manifest.name}, version=${manifest.version}).`);
-  }
-  for (const rel of REQUIRED_PLUGIN_FILES) {
-    const full = path6.join(pluginDir, rel);
-    if (!fs6.existsSync(full) || !fs6.lstatSync(full).isFile()) {
-      throw new Error(`Invalid release archive: missing required file ${rel}`);
-    }
-  }
-  if (process.platform !== "win32") {
-    fs6.chmodSync(path6.join(pluginDir, "dist", "mcp-server.mjs"), 493);
-    fs6.chmodSync(path6.join(pluginDir, "scripts", "hook-bridge.mjs"), 493);
-  }
-  return manifest;
-}
-function assertSafeTarListing(archivePath) {
-  const listing = execFileSync2("tar", ["-tzf", archivePath], {
-    encoding: "utf8",
-    timeout: 3e4,
-    maxBuffer: 50 * 1024 * 1024
-  });
-  for (const line of listing.split(/\r?\n/)) {
-    const entry = line.trim();
-    if (!entry) continue;
-    const norm = entry.replace(/\\/g, "/");
-    if (norm.startsWith("/")) {
-      throw new Error(`Refusing archive with absolute path entry: ${entry}`);
-    }
-    if (norm.split("/").includes("..")) {
-      throw new Error(`Refusing archive with path traversal entry: ${entry}`);
-    }
-    if (/^[A-Za-z]:/.test(norm)) {
-      throw new Error(`Refusing archive with drive-prefixed path entry: ${entry}`);
-    }
-  }
-}
-async function installUpdate(opts) {
-  if (installInProgress) {
-    throw new Error("An upgrade is already in progress.");
-  }
-  installInProgress = true;
-  try {
-    if (opts?.hasActiveRuns?.()) {
-      throw new Error("Cannot upgrade while a Pi Partner task is running. Wait for it to finish or abort it first.");
-    }
-    const check = await checkForUpdate({ force: true, runningVersion: opts?.runningVersion });
-    if (check.error) {
-      throw new Error(check.error);
-    }
-    if (!check.canAutoInstall) {
-      throw new Error(check.cannotInstallReason || "Automatic upgrade is not available for this installation.");
-    }
-    if (!check.hasUpdate && !opts?.force) {
-      throw new Error(`Pi Partner is already up to date (v${check.onDiskVersion}).`);
-    }
-    if (!check.assetUrl || !check.assetName) {
-      throw new Error("Latest release does not provide a Pi Partner .tar.gz archive asset.");
-    }
-    if (!check.sha256Url) {
-      throw new Error("Latest release is missing SHA256SUMS.txt; refusing unverified upgrade.");
-    }
-    const userAgent = `pi-partner/${check.currentVersion}`;
-    const stagingDir = path6.join(
-      getDataDir(),
-      "updates",
-      "staging",
-      `${Date.now()}-${process.pid}-${crypto.randomUUID().slice(0, 8)}`
-    );
-    fs6.mkdirSync(stagingDir, { recursive: true });
-    try {
-      const sumsBuf = await fetchWithAllowedRedirects(check.sha256Url, check.repo, userAgent, MAX_SHA256_BYTES);
-      const expectedSha256 = parseSha256Sums(sumsBuf.toString("utf8"), check.assetName);
-      if (!expectedSha256) {
-        throw new Error(`SHA256SUMS.txt does not contain an entry for ${check.assetName}.`);
-      }
-      const archiveBuf = await fetchWithAllowedRedirects(check.assetUrl, check.repo, userAgent, MAX_ARCHIVE_BYTES);
-      const actualSha256 = crypto.createHash("sha256").update(archiveBuf).digest("hex");
-      if (!crypto.timingSafeEqual(Buffer.from(actualSha256, "hex"), Buffer.from(expectedSha256, "hex"))) {
-        throw new Error(`SHA-256 checksum mismatch for ${check.assetName}.`);
-      }
-      const archivePath = path6.join(stagingDir, path6.basename(check.assetName));
-      fs6.writeFileSync(archivePath, archiveBuf);
-      assertSafeTarListing(archivePath);
-      const extractDir = path6.join(stagingDir, "extracted");
-      fs6.mkdirSync(extractDir, { recursive: true });
-      execFileSync2("tar", ["-xzf", archivePath, "-C", extractDir], {
-        timeout: 6e4,
-        maxBuffer: 20 * 1024 * 1024
-      });
-      const extractedPluginDir = resolveExtractedPluginDir(extractDir);
-      const installedManifest = validateExtractedBundle(extractedPluginDir);
-      let method;
-      if (hasAgyCli()) {
-        execFileSync2(getAgyBin(), ["plugin", "install", extractedPluginDir], {
-          encoding: "utf8",
-          timeout: 6e4,
-          maxBuffer: 20 * 1024 * 1024
-        });
-        method = "agy-cli";
-      } else if (check.installKind === "installed-plugin") {
-        if (fs6.existsSync(path6.join(check.pluginRoot, ".git"))) {
-          throw new Error("Refusing direct-swap upgrade on a Git repository checkout.");
-        }
-        const parentDir = path6.dirname(check.pluginRoot);
-        fs6.mkdirSync(parentDir, { recursive: true });
-        const suffix = `${Date.now()}-${process.pid}-${crypto.randomUUID().slice(0, 6)}`;
-        const siblingNew = path6.join(parentDir, `.pi-partner-new-${suffix}`);
-        const siblingBackup = path6.join(parentDir, `.pi-partner-backup-${suffix}`);
-        fs6.cpSync(extractedPluginDir, siblingNew, { recursive: true, preserveTimestamps: true });
-        if (process.platform !== "win32") {
-          fs6.chmodSync(path6.join(siblingNew, "dist", "mcp-server.mjs"), 493);
-          fs6.chmodSync(path6.join(siblingNew, "scripts", "hook-bridge.mjs"), 493);
-        }
-        const hadExisting = fs6.existsSync(check.pluginRoot);
-        try {
-          if (hadExisting) {
-            fs6.renameSync(check.pluginRoot, siblingBackup);
-          }
-          try {
-            fs6.renameSync(siblingNew, check.pluginRoot);
-          } catch (swapErr) {
-            if (hadExisting && fs6.existsSync(siblingBackup) && !fs6.existsSync(check.pluginRoot)) {
-              try {
-                fs6.renameSync(siblingBackup, check.pluginRoot);
-              } catch {
-              }
-            }
-            throw swapErr;
-          }
-        } catch (err) {
-          fs6.rmSync(siblingNew, { recursive: true, force: true });
-          const code = err?.code;
-          if (code === "EBUSY" || code === "EPERM") {
-            throw new Error(
-              `Failed to replace ${check.pluginRoot} because files are locked (${code}). Close Antigravity or stop running MCP processes and retry, or install agy CLI.`
-            );
-          }
-          throw err;
-        }
-        if (hadExisting) {
-          fs6.rmSync(siblingBackup, { recursive: true, force: true });
-        }
-        method = "direct-swap";
-      } else {
-        throw new Error("Cannot install update automatically: agy CLI is unavailable and plugin is not in an Antigravity plugins directory.");
-      }
-      cachedEntry = void 0;
-      return {
-        upgraded: true,
-        previousVersion: check.currentVersion,
-        installedVersion: installedManifest.version,
-        method,
-        pluginRoot: check.pluginRoot,
-        releaseTag: check.releaseTag ?? `v${installedManifest.version}`,
-        releaseUrl: check.releaseUrl,
-        restartRequired: true,
-        restartHint: "Restart the MCP server via Customizations > Installed > Pi Partner > MCP > \u22EE > Restart (or restart Antigravity App if skills, rules, or hooks changed)."
-      };
-    } finally {
-      fs6.rmSync(stagingDir, { recursive: true, force: true });
-    }
-  } finally {
-    installInProgress = false;
-  }
-}
-
 // src/server.ts
-var uiDir = path7.resolve(import.meta.dirname, "ui");
+var uiDir = path8.resolve(import.meta.dirname, "ui");
 var hub = new SessionHub();
 var server = new McpServer(
   {
@@ -2047,408 +2523,27 @@ var server = new McpServer(
     instructions: [
       "Pi Partner delegates workspace coding, refactoring, bug fixes, test creation, and build/test verification to the user's configured local Pi Coding Agent models.",
       "- For workspace edits or build/test loops, delegate via `execute` (`mcp_pi-partner_pi_execute`) rather than editing files directly (load the `pi-delegate` skill for structured complex tasks).",
-      "- `execute` runs automatically as a native Antigravity background task until full completion: omit `mode` and `waitSeconds`, end your turn after calling `execute`, and wait for automatic wakeup. NEVER use timers (`schedule`) or loops to poll `status`.",
+      "- `execute` runs automatically as a native Antigravity background task until full completion: omit `mode` and `waitSeconds`, call `monitor` (`mcp_pi-partner_pi_monitor`) once immediately in the same turn to open/refresh the live right-hand Side Panel (`aux_pane`), then end your turn and wait for automatic wakeup. NEVER use timers (`schedule`) or loops to poll `status`.",
       "- Use `steer`, `abort`, or `status` only when the user explicitly asks to redirect, cancel, or inspect an active run.",
       "- Use `monitor`, `models`, or `sessions` (or load the `pi-monitor` skill) when the user asks to open the dashboard, switch local models/thinking levels, inspect synced context, manage sessions, or check plugin updates."
     ].join("\n")
   }
 );
-function formatRunText(run) {
-  const lines = [
-    `Run ${run.runId} [${run.status}] (${run.model ?? "unknown"}, thinking=${run.thinkingLevel ?? "off"})`,
-    `Synced steps: ${run.syncedSteps} (${run.translatedMessages} messages), tools run: ${run.toolTrace.length}`
-  ];
-  if (run.modifiedFiles.length > 0) lines.push(`Modified files: ${run.modifiedFiles.join(", ")}`);
-  if (run.usage) lines.push(`Tokens: in=${run.usage.input} out=${run.usage.output} total=${run.usage.totalTokens}`);
-  if (run.error) lines.push(`Error: ${run.error}`);
-  lines.push(`Log: ${run.logPath}`);
-  if (run.outputText) lines.push("", run.outputText);
-  return lines.join("\n");
-}
 function registerHtmlUi(name, uri, file) {
   registerAppResource(server, name, uri, { mimeType: RESOURCE_MIME_TYPE }, async () => ({
     contents: [
       {
         uri,
         mimeType: RESOURCE_MIME_TYPE,
-        text: fs7.readFileSync(path7.join(uiDir, file), "utf8")
+        text: fs8.readFileSync(path8.join(uiDir, file), "utf8")
       }
     ]
   }));
 }
 registerHtmlUi("Pi Partner Run Card", "ui://pi-partner/run-card.html", "run-card.html");
 registerHtmlUi("Pi Partner Dashboard", "ui://pi-partner/dashboard.html", "dashboard.html");
-var thinkingEnum = z.enum(["off", "minimal", "low", "medium", "high", "xhigh"]);
-registerAppTool(
-  server,
-  "execute",
-  {
-    title: "Execute in Pi Partner",
-    description: "Sync active Antigravity context into Pi SessionManager and execute a coding task with the user's configured Pi model. Runs automatically as a native background task until completion\u2014do NOT set timers or poll status; yield the turn and wait for automatic wakeup.",
-    inputSchema: {
-      task: z.string().min(1).describe("Scoped implementation or verification prompt for Pi"),
-      conversationId: z.string().optional().describe("Antigravity conversation UUID (auto-injected by hook)"),
-      cwd: z.string().optional().describe("Workspace directory override"),
-      mode: z.enum(["sync", "async"]).optional().describe(
-        "Omit by default (runs to completion inside Antigravity's native background task). Only pass 'async' on non-Antigravity hosts lacking background MCP support."
-      ),
-      waitSeconds: z.number().int().min(1).max(3600).optional().describe("Optional explicit wait timeout in seconds before detaching; omit to wait until full completion."),
-      provider: z.string().optional().describe("Optional Pi provider override"),
-      model: z.string().optional().describe("Optional Pi model ID override"),
-      thinkingLevel: thinkingEnum.optional().describe("Optional thinking level override"),
-      tools: z.array(z.string()).optional().describe("Optional Pi built-in tool allowlist override")
-    },
-    _meta: {
-      ui: { resourceUri: "ui://pi-partner/run-card.html" }
-    }
-  },
-  async (args, extra) => {
-    const progressToken = extra._meta?.progressToken;
-    const onProgress = progressToken !== void 0 ? ({ progress, message }) => {
-      void extra.sendNotification({
-        method: "notifications/progress",
-        params: {
-          progressToken,
-          progress,
-          message
-        }
-      }).catch(() => void 0);
-    } : void 0;
-    const run = await hub.execute({
-      ...args,
-      signal: extra.signal,
-      onProgress
-    });
-    return {
-      content: [{ type: "text", text: formatRunText(run) }],
-      structuredContent: run
-    };
-  }
-);
-server.registerTool(
-  "status",
-  {
-    title: "Pi Partner Run Status",
-    description: "Check live or latest Pi Partner run status, tool trace, streamed output, modified files, and token usage. Use for on-demand inspection only\u2014never poll in a timer loop while execute runs in the background.",
-    inputSchema: {
-      conversationId: z.string().optional(),
-      runId: z.string().optional()
-    }
-  },
-  async ({ conversationId, runId }) => {
-    const run = hub.getStatus(conversationId, runId);
-    if (!run) {
-      return {
-        content: [{ type: "text", text: "No Pi Partner runs recorded for this conversation." }],
-        structuredContent: { found: false }
-      };
-    }
-    return {
-      content: [{ type: "text", text: formatRunText(run) }],
-      structuredContent: run
-    };
-  }
-);
-server.registerTool(
-  "steer",
-  {
-    title: "Steer Pi Partner",
-    description: "Send mid-run steering guidance or a follow-up prompt to the active Pi session.",
-    inputSchema: {
-      message: z.string().min(1),
-      delivery: z.enum(["steer", "followUp"]).optional().describe("steer interrupts after current tool; followUp queues after run"),
-      conversationId: z.string().optional()
-    }
-  },
-  async ({ conversationId, message, delivery }) => {
-    const res = await hub.steer(conversationId, message, delivery ?? "steer");
-    return {
-      content: [{ type: "text", text: `Sent ${res.delivery} message to conversation ${res.conversationId}.` }],
-      structuredContent: res
-    };
-  }
-);
-server.registerTool(
-  "abort",
-  {
-    title: "Abort Pi Partner Run",
-    description: "Abort the currently running Pi Partner execution cleanly.",
-    inputSchema: {
-      conversationId: z.string().optional()
-    }
-  },
-  async ({ conversationId }) => {
-    const res = await hub.abort(conversationId);
-    return {
-      content: [{ type: "text", text: res.aborted ? `Aborted run for ${res.conversationId}.` : `No active run for ${res.conversationId}.` }],
-      structuredContent: res
-    };
-  }
-);
-registerAppTool(
-  server,
-  "monitor",
-  {
-    title: "Pi Partner Dashboard",
-    description: "Open the interactive Pi Partner Side Panel / Full-Page monitoring dashboard.",
-    inputSchema: {
-      conversationId: z.string().optional()
-    },
-    _meta: {
-      ui: { resourceUri: "ui://pi-partner/dashboard.html" },
-      "com.google.antigravity/ui": {
-        entrypoints: [
-          { type: "aux_pane", title: "Pi Partner" },
-          { type: "global", title: "Pi Partner" }
-        ]
-      }
-    }
-  },
-  async ({ conversationId }) => {
-    const [sessions, modelsSnapshot] = await Promise.all([
-      hub.listSessions(),
-      hub.getModelsSnapshot({ includeDisabled: true })
-    ]);
-    const active = hub.getStatus(conversationId);
-    const version = getRunningVersion();
-    return {
-      content: [
-        {
-          type: "text",
-          text: `Pi Partner Dashboard v${version} (${sessions.length} session(s), default=${modelsSnapshot.defaultModel ?? "none"}, enabled=${modelsSnapshot.enabledCount}/${modelsSnapshot.totalCount}).${active ? `
-${formatRunText(active)}` : ""}`
-        }
-      ],
-      structuredContent: {
-        version,
-        sessions,
-        active,
-        models: modelsSnapshot.models,
-        defaultModel: modelsSnapshot.defaultModel,
-        defaultSource: modelsSnapshot.defaultSource,
-        defaultThinkingLevel: modelsSnapshot.defaultThinkingLevel,
-        enabledCount: modelsSnapshot.enabledCount,
-        totalCount: modelsSnapshot.totalCount
-      }
-    };
-  }
-);
-server.registerTool(
-  "sessions",
-  {
-    title: "Manage Pi Partner Sessions",
-    description: "List mapped sessions, inspect synced Antigravity-to-Pi context, compact history, or reset a session.",
-    inputSchema: {
-      action: z.enum(["list", "inspect", "compact", "reset"]),
-      conversationId: z.string().optional()
-    }
-  },
-  async ({ action, conversationId }) => {
-    if (action === "list") {
-      const sessions = await hub.listSessions();
-      return {
-        content: [{ type: "text", text: JSON.stringify(sessions, null, 2) }],
-        structuredContent: { sessions }
-      };
-    }
-    if (action === "inspect") {
-      const info = hub.inspectSync(conversationId);
-      return {
-        content: [{ type: "text", text: JSON.stringify(info, null, 2) }],
-        structuredContent: info
-      };
-    }
-    if (action === "compact") {
-      const res2 = await hub.compact(conversationId);
-      return {
-        content: [{ type: "text", text: `Compacted ${res2.conversationId} (${res2.tokensBefore} tokens).` }],
-        structuredContent: res2
-      };
-    }
-    const res = hub.reset(conversationId);
-    return {
-      content: [{ type: "text", text: `Reset Pi Partner session for ${res.conversationId}.` }],
-      structuredContent: res
-    };
-  }
-);
-function formatModelsListText(snapshot, includeDisabled) {
-  const lines = [];
-  const defLabel = snapshot.defaultModel ? `${snapshot.defaultModel} (${snapshot.defaultSource}, thinking=${snapshot.defaultThinkingLevel})` : "none";
-  lines.push(`Default: ${defLabel}`);
-  lines.push(`Enabled: ${snapshot.enabledCount}/${snapshot.totalCount}`);
-  if (snapshot.models.length === 0) {
-    lines.push(
-      snapshot.totalCount > 0 ? "No enabled models. Pass includeDisabled=true or enable models with action='set_enabled'." : "No configured models found."
-    );
-    return lines.join("\n");
-  }
-  for (const m of snapshot.models) {
-    const tags = [];
-    if (m.isDefault) tags.push("default");
-    if (includeDisabled) tags.push(m.enabled ? "enabled" : "disabled");
-    const suffix = tags.length > 0 ? ` [${tags.join(", ")}]` : "";
-    lines.push(`${m.key}${suffix}`);
-  }
-  const hiddenDisabled = snapshot.totalCount - snapshot.enabledCount;
-  if (!includeDisabled && hiddenDisabled > 0) {
-    lines.push(`(${hiddenDisabled} disabled model(s) hidden; pass includeDisabled=true to show all)`);
-  }
-  return lines.join("\n");
-}
-server.registerTool(
-  "models",
-  {
-    title: "Manage Pi Partner Models",
-    description: "List models from ~/.pi/agent/, configure the global default model/thinking level, set or clear a per-conversation model override, or enable/disable models in the model list.",
-    inputSchema: {
-      action: z.enum(["list", "set_default", "set", "use_default", "set_enabled"]),
-      conversationId: z.string().optional().describe("Conversation UUID (used for action='set' and 'use_default')"),
-      provider: z.string().optional().describe("Pi provider ID"),
-      model: z.string().optional().describe("Model ID or provider/model key"),
-      thinkingLevel: thinkingEnum.optional().describe("Thinking level override or default"),
-      includeDisabled: z.boolean().optional().describe("Include disabled models when action='list'"),
-      enabled: z.boolean().optional().describe("Enable/disable target model or provider for action='set_enabled'"),
-      enable: z.array(z.string()).optional().describe("Model keys/IDs to enable for action='set_enabled'"),
-      disable: z.array(z.string()).optional().describe("Model keys/IDs to disable for action='set_enabled'"),
-      enabledModels: z.array(z.string()).optional().describe("Exact allowlist of model keys/IDs to keep enabled"),
-      disabledModels: z.array(z.string()).optional().describe("Exact list of model keys/IDs to disable")
-    }
-  },
-  async ({
-    action,
-    conversationId,
-    provider,
-    model,
-    thinkingLevel,
-    includeDisabled,
-    enabled,
-    enable,
-    disable,
-    enabledModels,
-    disabledModels
-  }) => {
-    if (action === "list") {
-      const snapshot = await hub.getModelsSnapshot({ includeDisabled });
-      return {
-        content: [{ type: "text", text: formatModelsListText(snapshot, includeDisabled) }],
-        structuredContent: snapshot
-      };
-    }
-    if (action === "set_default") {
-      const res2 = await hub.setDefaultModel({ provider, model, thinkingLevel });
-      const autoNote = res2.autoEnabled ? " (auto-enabled in model list)" : "";
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Global default model set to ${res2.defaultModel ?? "none"} (thinking=${res2.defaultThinkingLevel})${autoNote}.`
-          }
-        ],
-        structuredContent: res2
-      };
-    }
-    if (action === "set") {
-      if (!model) {
-        throw new Error("model (with optional provider or provider/model key) is required for models action='set'.");
-      }
-      const res2 = await hub.setModel(conversationId, provider, model, thinkingLevel);
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Switched conversation ${res2.conversationId} to custom override ${res2.model} (thinking=${res2.thinkingLevel}).`
-          }
-        ],
-        structuredContent: res2
-      };
-    }
-    if (action === "use_default") {
-      const res2 = await hub.clearSessionModel(conversationId);
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Conversation ${res2.conversationId} now follows global default ${res2.model ?? "none"} (thinking=${res2.thinkingLevel}).`
-          }
-        ],
-        structuredContent: res2
-      };
-    }
-    const res = await hub.setEnabledModels({
-      provider,
-      model,
-      enabled,
-      enable,
-      disable,
-      enabledModels,
-      disabledModels
-    });
-    const notes = [];
-    if (res.defaultChangedTo === null) notes.push("global default cleared (no enabled models left)");
-    else if (res.defaultChangedTo) notes.push(`global default switched to ${res.defaultChangedTo}`);
-    if (res.clearedOverrides.length > 0) notes.push(`cleared ${res.clearedOverrides.length} session override(s)`);
-    const suffix = notes.length > 0 ? ` (${notes.join("; ")})` : "";
-    return {
-      content: [
-        {
-          type: "text",
-          text: `Updated enabled models: ${res.enabledCount}/${res.totalCount} enabled${suffix}.`
-        }
-      ],
-      structuredContent: res
-    };
-  }
-);
-function formatUpdateCheckText(res) {
-  if (res.error) return `Update check error: ${res.error}`;
-  if (res.pendingRestartVersion && !res.hasUpdate) {
-    return `Pi Partner v${res.pendingRestartVersion} is already installed on disk (running v${res.currentVersion}). Restart the MCP server to activate.`;
-  }
-  if (res.hasUpdate) {
-    const lines = [`Update available: v${res.currentVersion} -> v${res.latestVersion} (${res.releaseTag ?? ""}).`];
-    if (!res.canAutoInstall && res.cannotInstallReason) lines.push(res.cannotInstallReason);
-    if (res.releaseUrl) lines.push(`Release: ${res.releaseUrl}`);
-    return lines.join("\n");
-  }
-  if (res.latestVersion) {
-    return `Pi Partner v${res.currentVersion} is up to date (latest: v${res.latestVersion}).`;
-  }
-  return `Pi Partner v${res.currentVersion} \u2014 no GitHub releases published yet for ${res.repo}.`;
-}
-server.registerTool(
-  "update",
-  {
-    title: "Check or Install Pi Partner Updates",
-    description: "Check GitHub Releases for a newer Pi Partner version or download, verify, and install an upgrade.",
-    inputSchema: {
-      action: z.enum(["check", "install"]),
-      force: z.boolean().optional().describe("Bypass cache on check or force reinstall of the latest release")
-    },
-    _meta: {
-      ui: { visibility: ["app"] }
-    }
-  },
-  async ({ action, force }) => {
-    if (action === "check") {
-      const res2 = await checkForUpdate({ force });
-      return {
-        content: [{ type: "text", text: formatUpdateCheckText(res2) }],
-        structuredContent: res2
-      };
-    }
-    const res = await installUpdate({ force, hasActiveRuns: () => hub.hasActiveRuns() });
-    return {
-      content: [
-        {
-          type: "text",
-          text: `Upgraded Pi Partner from v${res.previousVersion} to v${res.installedVersion} via ${res.method}. ${res.restartHint}`
-        }
-      ],
-      structuredContent: res
-    };
-  }
-);
+registerExecutionTools(server, hub);
+registerManagementTools(server, hub);
 process.on("SIGINT", () => {
   hub.disposeAll();
   process.exit(0);

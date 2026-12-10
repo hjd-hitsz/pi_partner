@@ -8,8 +8,8 @@
 
 - **逐轮结构化等价上下文同步**：增量解析 Antigravity 的 `transcript.jsonl` / `transcript_full.jsonl` 与 Markdown Artifacts，将 Antigravity 的文件/命令/检索工具（`read_file`、`write_file`、`edit_file`、`multi_replace_file_content`、`run_command`、`grep_search`、`find_by_name`、`list_dir`）等价映射为 Pi 原生工具（`read`、`write`、`edit`、`bash`、`grep`、`find`、`ls`），自动跳过 `pi-partner` 自身回声调用，并按对话 ID 1:1 追加写入持久化 Pi `SessionManager`。
 - **零配置复用本机模型 + 数据完全隔离**：**严格只读**宿主机 `~/.pi/agent/models.json` 与 `auth.json`（不加锁、不回写），所有插件运行态数据、凭据覆盖、Session JSONL 与运行日志均保存在 `${PLUGIN_DATA}`（默认回退 `~/.pi-partner/data`）。
-- **原生后台任务托管与自动唤醒**：`execute` 默认配置 `"background": "always"` 与 `"timeoutSeconds": -1`，阻塞执行至任务终态并上报 MCP `notifications/progress` 与宿主取消信号联动（`AbortSignal` -> `hub.abort()`）；主模型发起委派后即刻释放、无需定时轮询，任务完成自动唤醒，并支持在侧边栏通过 `steer`（`steer` / `followUp`）和 `abort` 实时干预。
-- **MCP Apps 实时观测面板**：在 Antigravity App 中提供聊天内联执行卡片以及侧边栏（`aux_pane`）/ 全屏（`global`）控制中心；在 Antigravity CLI 与 IDE 中自动降级为清晰纯文本。
+- **原生后台任务托管 + 右侧边栏自动驻留**：`execute` 默认配置 `"background": "always"` 与 `"timeoutSeconds": -1`，阻塞执行至终态并上报 MCP `notifications/progress` 与宿主取消信号联动（`AbortSignal` -> `hub.abort()`）；发起委托后主模型顺手调用一次预加载前台工具 `monitor`（`"eager": true`, `"background": "off"`）即可自动在右侧弹开并复用 **Pi Partner** 控制面板，主对话保持清爽不阻塞，任务完成后自动唤醒并可在右侧直接通过 `steer` / `followUp` / `abort` 干预。
+- **MCP Apps 实时工作台面板**：在 Antigravity App 中提供 Execution-First 侧边栏（`aux_pane`）/ 全屏（`global`）控制中心及内联卡片（支持 Step Card 时间轴、动态模型思考档位与 Markdown 报告渲染）；在 Antigravity CLI 与 IDE 中自动降级为清晰纯文本。
 
 ## 安装使用
 
@@ -52,13 +52,13 @@ agy plugin install .tmp/release/pi-partner
 
 | 工具 | 预加载 (Eager) | 说明 |
 |---|---|---|
-| `execute` | 是 | 增量同步 Antigravity 上下文并在 Pi 中执行编码任务；默认作为 Antigravity 原生后台任务运行至终态（`"background": "always"`，`"timeoutSeconds": -1`），App 中展示内联卡片 |
+| `execute` | 是 | 增量同步 Antigravity 上下文并在 Pi 中执行编码任务；默认作为 Antigravity 原生后台任务运行至终态（`"background": "always"`，`"timeoutSeconds": -1`） |
+| `monitor` | 是 | 在 Antigravity App 右侧边栏（`aux_pane`，`"background": "off"`）或左侧 Plugins 全屏（`global`）自动弹开并复用 **Pi Partner** 实时工作台，与后台任务无缝联动 |
 | `status` | 是 | 按需查询运行状态、已同步步数、工具轨迹、改动文件、Token 用量与日志路径 |
 | `steer` | 是 | 运行中向 Pi 会话发送即时纠偏（`steer`）或排队追加指令（`followUp`） |
-| `abort` | 是 | 优雅中止当前运行（同时自动响应宿主 `AbortSignal` / Overview 面板 Cancel Task） |
-| `monitor` | 否 | 在 Antigravity App 侧边栏或左侧 Plugins 导航打开 **Pi Partner** 控制面板 |
+| `abort` | 是 | 优雅中止当前运行（同时自动响应宿主 `AbortSignal` / Overview Cancel Task） |
 | `sessions` | 否 | 列出映射会话（`list`）、预览翻译上下文（`inspect`）、压缩历史（`compact`）或重置（`reset`） |
-| `models` | 否 | 列出模型（`list`，支持 `includeDisabled`）、设置全局默认模型与思考深度（`set_default`）、设置或清除单对话覆盖（`set` / `use_default`），或启用/停用模型列表中的模型（`set_enabled`） |
+| `models` | 否 | 列出模型（`list`，支持 `includeDisabled` 与各模型实际思考档位）、设置全局默认模型与思考深度（`set_default`）、设置或清除单对话覆盖（`set` / `use_default`），或启用/停用模型（`set_enabled`） |
 | `update` | 否 | 面向控制面板（`visibility: ["app"]`）：检查 GitHub Release（`check`）或下载校验 SHA-256 并原子升级插件（`install`） |
 
 - **内置只读规划主代理（`agents/pi-partner.md`）**：可在 Antigravity App 会话代理选择器、CLI `/agents` 或 `agy --agent pi-partner` 中选为对话主代理；该代理物理移除了本地 `write_file`/`edit_file` 工具，从能力边界上确保所有修改 100% 委派给 `mcp_pi-partner_pi_execute`。

@@ -1,0 +1,67 @@
+:root {
+	color-scheme: light dark;
+	--bg: var(--color-background-primary, #f6f7f9);
+	--surface: var(--color-background-secondary, #ffffff);
+	--surface-subtle: var(--color-background-subtle, #f2f4f7);
+	--surface-elevated: var(--color-background-tertiary, #eaedf2);
+	--fg: var(--color-text-primary, #14171c);
+	--fg-secondary: var(--color-text-secondary, #474f5e);
+	--fg-muted: var(--color-text-tertiary, #667085);
+	--border: var(--color-border-primary, #e2e5ec);
+	--border-strong: var(--color-border-secondary, #c7cdd8);
+
+	--accent: #3b5bdb;
+	--accent-hover: #2f4cc4;
+	--accent-fg: #ffffff;
+	--accent-soft: color-mix(in srgb, var(--accent) 12%, transparent);
+	--accent-border: color-mix(in srgb, var(--accent) 34%, transparent);
+
+	--ok: #15803d;
+	--ok-soft: color-mix(in srgb, var(--ok) 12%, transparent);
+	--ok-border: color-mix(in srgb, var(--ok) 32%, transparent);
+
+	--err: #dc2626;
+	--err-soft: color-mix(in srgb, var(--err) 12%, transparent);
+	--err-border: color-mix(in srgb, var(--err) 34%, transparent);
+
+	--warn: #b45309;
+	--warn-soft: color-mix(in srgb, var(--warn) 12%, transparent);
+	--warn-border: color-mix(in srgb, var(--warn) 34%, transparent);
+
+	--sans: var(--font-sans, "Inter", "SF Pro Text", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
+	--mono: var(--font-mono, ui-monospace, "SF Mono", Menlo, Monaco, Consolas, monospace);
+	--radius-sm: 6px;
+	--radius-md: 10px;
+	--radius-lg: 12px;
+	--radius-pill: 999px;
+}
+
+:root[data-theme="dark"] {
+	--bg: var(--color-background-primary, #0f1115);
+	--surface: var(--color-background-secondary, #161920);
+	--surface-subtle: var(--color-background-subtle, #1c2029);
+	--surface-elevated: var(--color-background-tertiary, #242936);
+	--fg: var(--color-text-primary, #eef1f6);
+	--fg-secondary: var(--color-text-secondary, #b2bac9);
+	--fg-muted: var(--color-text-tertiary, #8b95a7);
+	--border: var(--color-border-primary, #262b36);
+	--border-strong: var(--color-border-secondary, #384050);
+
+	--accent: #6b84ff;
+	--accent-hover: #8298ff;
+	--accent-fg: #0b1020;
+	--accent-soft: color-mix(in srgb, var(--accent) 16%, transparent);
+	--accent-border: color-mix(in srgb, var(--accent) 42%, transparent);
+
+	--ok: #3fb950;
+	--ok-soft: color-mix(in srgb, var(--ok) 16%, transparent);
+	--ok-border: color-mix(in srgb, var(--ok) 36%, transparent);
+
+	--err: #f87171;
+	--err-soft: color-mix(in srgb, var(--err) 16%, transparent);
+	--err-border: color-mix(in srgb, var(--err) 38%, transparent);
+
+	--warn: #fbbf24;
+	--warn-soft: color-mix(in srgb, var(--warn) 16%, transparent);
+	--warn-border: color-mix(in srgb, var(--warn) 38%, transparent);
+}

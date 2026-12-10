@@ -10,6 +10,7 @@ export const VALID_THINKING_LEVELS: readonly ThinkingLevelValue[] = [
 	"medium",
 	"high",
 	"xhigh",
+	"max",
 ];
 
 const THINKING_SET = new Set<string>(VALID_THINKING_LEVELS);

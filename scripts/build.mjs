@@ -21,7 +21,13 @@ await esbuild.build({
 
 fs.chmodSync(path.join(root, "dist", "mcp-server.mjs"), 0o755);
 
-const sharedCss = fs.readFileSync(path.join(root, "ui", "shared.css"), "utf8");
+const cssResult = await esbuild.build({
+	entryPoints: [path.join(root, "ui", "styles", "index.css")],
+	bundle: true,
+	minify: true,
+	write: false,
+});
+const sharedCss = cssResult.outputFiles[0].text;
 
 async function buildUi(entry, title, outFile, bodyClass) {
 	const result = await esbuild.build({

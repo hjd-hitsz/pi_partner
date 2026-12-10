@@ -9,6 +9,7 @@
       "timeoutSeconds": -1,
       "tools": {
         "execute": { "eager": true, "background": "always" },
+        "monitor": { "eager": true, "background": "off" },
         "status": { "eager": true },
         "steer": { "eager": true },
         "abort": { "eager": true }
