@@ -5,6 +5,7 @@ import {
 	renderOutputPanel,
 	renderStatusPill,
 	renderStepCard,
+	renderTaskPanel,
 	renderTelemetryBlock,
 } from "../../shared/components.js";
 import { esc } from "../../shared/dom.js";
@@ -54,7 +55,6 @@ export function renderExecutionTab(s: DashboardState): string {
 					<span class="meta-chip num">${icons.clock()}<span class="live-duration">${esc(formatDuration(r.startedAt, r.endedAt, lang))}</span></span>
 				</div>
 			</div>
-			<h2 class="hero-title">${esc(r.task)}</h2>
 			${renderTelemetryBlock({
 				usage: r.usage,
 				modifiedFiles: r.modifiedFiles,
@@ -63,6 +63,14 @@ export function renderExecutionTab(s: DashboardState): string {
 				lang,
 			})}
 		</section>
+
+		${renderTaskPanel({
+			task: r.task,
+			copied: copiedKey === "task",
+			copyBtnId: "copy-task-btn",
+			mdId: "run-task-md",
+			lang,
+		})}
 
 		${
 			r.toolTrace.length

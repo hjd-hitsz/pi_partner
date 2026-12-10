@@ -108,6 +108,7 @@ export const enMessages = {
 	"run.log": "Log",
 	"run.copy": "Copy",
 	"run.copied": "Copied",
+	"run.inputRegionAria": "Task input",
 	"run.outputRegionAria": "Execution result",
 	"run.errorRegionAria": "Execution error",
 	"run.syncedSteps": "Synced #{n}",

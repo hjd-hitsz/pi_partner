@@ -130,6 +130,26 @@ export function renderErrorPanel(error: string, lang: Lang): string {
 	`;
 }
 
+export function renderTaskPanel(params: {
+	task: string;
+	copied: boolean;
+	copyBtnId: string;
+	mdId: string;
+	lang: Lang;
+}): string {
+	const { task, copied, copyBtnId, mdId, lang } = params;
+	if (!task.trim()) return "";
+	return `
+		<section class="result-panel">
+			<div class="result-panel-head">
+				<span class="section-title">${icons.fileText()}<span>${esc(t(lang, "run.input"))}</span></span>
+				<button type="button" id="${esc(copyBtnId)}" class="btn btn-xs">${copied ? icons.check() : icons.copy()}<span>${esc(t(lang, copied ? "run.copied" : "run.copy"))}</span></button>
+			</div>
+			<div id="${esc(mdId)}" class="md-region" tabindex="0" role="region" aria-label="${esc(t(lang, "run.inputRegionAria"))}">${renderMarkdown(task)}</div>
+		</section>
+	`;
+}
+
 export function renderOutputPanel(params: {
 	outputText: string;
 	status: RunState["status"];
@@ -151,7 +171,7 @@ export function renderOutputPanel(params: {
 			${
 				isRunning
 					? `<pre id="${esc(preId)}" class="code-pre" tabindex="0" role="region" aria-label="${esc(t(lang, "run.outputRegionAria"))}">${esc(outputText)}</pre>`
-					: `<div id="${esc(mdId)}" class="md-prose" tabindex="0" role="region" aria-label="${esc(t(lang, "run.outputRegionAria"))}">${renderMarkdown(outputText)}</div>`
+					: `<div id="${esc(mdId)}" class="md-region" tabindex="0" role="region" aria-label="${esc(t(lang, "run.outputRegionAria"))}">${renderMarkdown(outputText)}</div>`
 			}
 		</section>
 	`;

@@ -8,6 +8,7 @@ import {
 	renderOutputPanel,
 	renderStatusPill,
 	renderStepCard,
+	renderTaskPanel,
 	renderTelemetryBlock,
 } from "./shared/components.js";
 import { applyHostTheme, captureFocusSnapshot, copyToClipboard, esc, extractToolError, restoreFocusSnapshot } from "./shared/dom.js";
@@ -31,15 +32,15 @@ let filesListOpen = false;
 const openToolIds = new Set<string>();
 let busyAction: "steer" | "abort" | null = null;
 let cardError: string | null = null;
-let copiedOutput = false;
+let copiedKey: "task" | "output" | null = null;
 let copiedTimer: number | undefined;
 
-async function handleCopyOutput(text: string) {
+async function handleCopy(text: string, key: "task" | "output") {
 	if (!(await copyToClipboard(text))) return;
-	copiedOutput = true;
+	copiedKey = key;
 	if (copiedTimer !== undefined) window.clearTimeout(copiedTimer);
 	copiedTimer = window.setTimeout(() => {
-		copiedOutput = false;
+		copiedKey = null;
 		render();
 	}, 1600);
 	render();
@@ -81,9 +82,14 @@ function bindEvents(r: RunState) {
 		};
 	});
 
+	const copyTaskBtn = document.getElementById("card-copy-task-btn");
+	if (copyTaskBtn && r.task) {
+		copyTaskBtn.onclick = () => void handleCopy(r.task, "task");
+	}
+
 	const copyBtn = document.getElementById("card-copy-btn");
 	if (copyBtn && r.outputText) {
-		copyBtn.onclick = () => void handleCopyOutput(r.outputText);
+		copyBtn.onclick = () => void handleCopy(r.outputText, "output");
 	}
 
 	const steerInput = document.getElementById("steer-input") as HTMLInputElement | null;
@@ -189,13 +195,19 @@ function render() {
 				</div>
 			</div>
 
-			<h2 class="hero-title">${esc(r.task)}</h2>
-
 			${renderTelemetryBlock({
 				usage: r.usage,
 				modifiedFiles: r.modifiedFiles,
 				filesListOpen,
 				disclosureId: "card-files-disclosure",
+				lang,
+			})}
+
+			${renderTaskPanel({
+				task: r.task,
+				copied: copiedKey === "task",
+				copyBtnId: "card-copy-task-btn",
+				mdId: "card-task-md",
 				lang,
 			})}
 
@@ -222,7 +234,7 @@ function render() {
 			${renderOutputPanel({
 				outputText: r.outputText,
 				status: r.status,
-				copied: copiedOutput,
+				copied: copiedKey === "output",
 				copyBtnId: "card-copy-btn",
 				preId: "card-output-pre",
 				mdId: "card-output-md",

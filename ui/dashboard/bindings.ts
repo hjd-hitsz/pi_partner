@@ -251,6 +251,10 @@ function bindExecutionEvents({ state, render, actions }: BindDeps): void {
 		};
 	}
 
+	const copyTaskBtn = document.getElementById("copy-task-btn");
+	if (copyTaskBtn && state.activeRun?.task) {
+		copyTaskBtn.onclick = () => void actions.copyWithFeedback(state.activeRun!.task, "task");
+	}
 	const copyOutBtn = document.getElementById("copy-output-btn");
 	if (copyOutBtn && state.activeRun?.outputText) {
 		copyOutBtn.onclick = () => void actions.copyWithFeedback(state.activeRun!.outputText, "output");

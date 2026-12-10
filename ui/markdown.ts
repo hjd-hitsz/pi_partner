@@ -20,24 +20,52 @@ function renderInlineMarkdown(raw: string): string {
 		const idx = tokens.push(html) - 1;
 		return `\u0000MD${idx}\u0000`;
 	};
+	const expandTokens = (text: string): string =>
+		text.replace(/\u0000MD(\d+)\u0000/g, (_, idx: string) => tokens[Number(idx)] ?? "");
 
 	// Protect inline code spans first so inner markdown tokens stay literal.
-	let working = raw.replace(/`([^`\n]+)`/g, (_, code: string) => hold(`<code>${escapeHtml(code)}</code>`));
+	let working = raw.replace(/``([^`\n]+(?:`[^`\n]+)*)``/g, (_, code: string) =>
+		hold(`<code>${escapeHtml(code.trim())}</code>`),
+	);
+	working = working.replace(/`([^`\n]+)`/g, (_, code: string) => hold(`<code>${escapeHtml(code)}</code>`));
 
 	// Convert safe [label](url) links before escaping remaining text.
 	working = working.replace(/\[([^\]\n]+)\]\(([^)\s]+)\)/g, (full, label: string, url: string) => {
 		const safeUrl = isSafeHttpUrl(url);
 		if (!safeUrl) return full;
 		return hold(
-			`<a href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer">${escapeHtml(label)}</a>`,
+			`<a href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer">${expandTokens(escapeHtml(label))}</a>`,
 		);
 	});
 
 	let escaped = escapeHtml(working);
-	escaped = escaped.replace(/\*\*([^*\n]+)\*\*/g, (_, bold: string) => `<strong>${bold}</strong>`);
-	escaped = escaped.replace(/(^|[^*])\*([^*\n]+)\*/g, (_, pre: string, italic: string) => `${pre}<em>${italic}</em>`);
+	escaped = escaped.replace(/\*\*([^\s*](?:[^*\n]*?[^\s*])?)\*\*/g, (_, bold: string) => `<strong>${bold}</strong>`);
+	escaped = escaped.replace(
+		/(^|[^*])\*([^\s*](?:[^*\n]*?[^\s*])?)\*/g,
+		(_, pre: string, italic: string) => `${pre}<em>${italic}</em>`,
+	);
+	escaped = escaped.replace(/~~([^\s~](?:[^~\n]*?[^\s~])?)~~/g, (_, strike: string) => `<del>${strike}</del>`);
 
-	return escaped.replace(/\u0000MD(\d+)\u0000/g, (_, idx: string) => tokens[Number(idx)] ?? "");
+	return expandTokens(escaped);
+}
+
+function stripLeadingIndent(line: string, maxCols: number): string {
+	if (maxCols <= 0) return line;
+	let cols = 0;
+	let idx = 0;
+	while (idx < line.length && cols < maxCols) {
+		const ch = line[idx];
+		if (ch === " ") {
+			cols += 1;
+			idx += 1;
+		} else if (ch === "\t") {
+			cols += Math.min(4, maxCols - cols);
+			idx += 1;
+		} else {
+			break;
+		}
+	}
+	return line.slice(idx);
 }
 
 function splitPipeRow(line: string): string[] {
@@ -58,32 +86,35 @@ export function renderMarkdown(md: string): string {
 	const lines = source.split("\n");
 	const blocks: string[] = [];
 
-	let inCode = false;
+	let codeFence: { char: string; len: number; indent: number } | null = null;
 	let codeLines: string[] = [];
 	let paraLines: string[] = [];
 	let quoteLines: string[] = [];
 	let listTag: "ul" | "ol" | null = null;
+	let olStart = 1;
 	let listItems: string[] = [];
 
 	const flushPara = () => {
 		if (paraLines.length > 0) {
-			blocks.push(`<p>${renderInlineMarkdown(paraLines.join(" "))}</p>`);
+			blocks.push(`<p>${paraLines.map((line) => renderInlineMarkdown(line)).join("<br />")}</p>`);
 			paraLines = [];
 		}
 	};
 
 	const flushQuote = () => {
 		if (quoteLines.length > 0) {
-			blocks.push(`<blockquote>${renderInlineMarkdown(quoteLines.join(" "))}</blockquote>`);
+			blocks.push(`<blockquote>${quoteLines.map((line) => renderInlineMarkdown(line)).join("<br />")}</blockquote>`);
 			quoteLines = [];
 		}
 	};
 
 	const flushList = () => {
 		if (listTag && listItems.length > 0) {
-			blocks.push(`<${listTag}>${listItems.map((item) => `<li>${renderInlineMarkdown(item)}</li>`).join("")}</${listTag}>`);
+			const openTag = listTag === "ol" && olStart !== 1 ? `<ol start="${olStart}">` : `<${listTag}>`;
+			blocks.push(`${openTag}${listItems.map((item) => `<li>${renderInlineMarkdown(item)}</li>`).join("")}</${listTag}>`);
 		}
 		listTag = null;
+		olStart = 1;
 		listItems = [];
 	};
 
@@ -97,21 +128,30 @@ export function renderMarkdown(md: string): string {
 		const rawLine = lines[i];
 		const trimmed = rawLine.trim();
 
-		if (trimmed.startsWith("```")) {
-			flushAllText();
-			if (!inCode) {
-				inCode = true;
+		if (codeFence !== null) {
+			const closeMatch = trimmed.match(/^(`{3,}|~{3,})$/);
+			if (closeMatch && closeMatch[1][0] === codeFence.char && closeMatch[1].length >= codeFence.len) {
+				const indent = codeFence.indent;
+				blocks.push(
+					`<pre class="md-pre"><code>${escapeHtml(codeLines.map((l) => stripLeadingIndent(l, indent)).join("\n"))}</code></pre>`,
+				);
+				codeFence = null;
 				codeLines = [];
 			} else {
-				blocks.push(`<pre class="md-pre"><code>${escapeHtml(codeLines.join("\n"))}</code></pre>`);
-				inCode = false;
-				codeLines = [];
+				codeLines.push(rawLine);
 			}
 			continue;
 		}
 
-		if (inCode) {
-			codeLines.push(rawLine);
+		const openFence = rawLine.match(/^([ \t]*)(`{3,}|~{3,})(.*)$/);
+		if (openFence && (openFence[2][0] !== "`" || !openFence[3].includes("`"))) {
+			flushAllText();
+			let indent = 0;
+			for (const ch of openFence[1]) {
+				indent += ch === "\t" ? 4 : 1;
+			}
+			codeFence = { char: openFence[2][0], len: openFence[2].length, indent };
+			codeLines = [];
 			continue;
 		}
 
@@ -126,10 +166,10 @@ export function renderMarkdown(md: string): string {
 			continue;
 		}
 
-		const headingMatch = trimmed.match(/^(#{1,4})\s+(.+)$/);
+		const headingMatch = trimmed.match(/^(#{1,6})\s+(.+)$/);
 		if (headingMatch) {
 			flushAllText();
-			const level = Math.min(4, Math.max(2, headingMatch[1].length + 1));
+			const level = Math.min(5, Math.max(2, headingMatch[1].length + 1));
 			blocks.push(`<h${level}>${renderInlineMarkdown(headingMatch[2])}</h${level}>`);
 			continue;
 		}
@@ -178,15 +218,16 @@ export function renderMarkdown(md: string): string {
 			continue;
 		}
 
-		const olMatch = trimmed.match(/^\d+\.\s+(.+)$/);
+		const olMatch = trimmed.match(/^(\d+)\.\s+(.+)$/);
 		if (olMatch) {
 			flushPara();
 			flushQuote();
 			if (listTag !== "ol") {
 				flushList();
 				listTag = "ol";
+				olStart = Number(olMatch[1]);
 			}
-			listItems.push(olMatch[1]);
+			listItems.push(olMatch[2]);
 			continue;
 		}
 
@@ -195,8 +236,11 @@ export function renderMarkdown(md: string): string {
 		paraLines.push(trimmed);
 	}
 
-	if (inCode) {
-		blocks.push(`<pre class="md-pre"><code>${escapeHtml(codeLines.join("\n"))}</code></pre>`);
+	if (codeFence !== null) {
+		const indent = codeFence.indent;
+		blocks.push(
+			`<pre class="md-pre"><code>${escapeHtml(codeLines.map((l) => stripLeadingIndent(l, indent)).join("\n"))}</code></pre>`,
+		);
 	}
 	flushAllText();
 

@@ -110,6 +110,7 @@ export const zhMessages: Record<MessageKey, string> = {
 	"run.log": "日志",
 	"run.copy": "复制",
 	"run.copied": "已复制",
+	"run.inputRegionAria": "任务输入",
 	"run.outputRegionAria": "执行结果",
 	"run.errorRegionAria": "执行错误",
 	"run.syncedSteps": "记忆同步 #{n}",
