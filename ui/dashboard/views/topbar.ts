@@ -134,7 +134,18 @@ export function renderSessionsPopover(s: DashboardState): string {
 }
 
 export function renderUpdateDrawer(s: DashboardState): string {
-	const { lang, installResult, updateInfo, installingUpdate, installError, updateDrawerOpen, updateNoticeVisible, runningVersion, activeRun } = s;
+	const {
+		lang,
+		installResult,
+		updateInfo,
+		installingUpdate,
+		installProgressMessage,
+		installError,
+		updateDrawerOpen,
+		updateNoticeVisible,
+		runningVersion,
+		activeRun,
+	} = s;
 
 	if (installResult?.upgraded || updateInfo?.pendingRestartVersion) {
 		const targetVer = installResult?.installedVersion ?? updateInfo?.pendingRestartVersion ?? "";
@@ -161,7 +172,7 @@ export function renderUpdateDrawer(s: DashboardState): string {
 					<div class="inline-drawer-title">${icons.refresh(true)}<span>${esc(t(lang, "update.upgradingTitle", { version: targetVer }))}</span></div>
 					<span class="status-pill running"><span class="status-dot"></span><span>${esc(t(lang, "update.upgradingBadge"))}</span></span>
 				</div>
-				<div class="inline-drawer-desc">${esc(t(lang, "update.upgradingDesc"))}</div>
+				<div class="inline-drawer-desc">${esc(installProgressMessage || t(lang, "update.upgradingDesc"))}</div>
 			</section>
 		`;
 	}

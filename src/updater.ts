@@ -1,18 +1,29 @@
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { promisify } from "node:util";
 import { getDataDir } from "./bridge.js";
 import type { UpdateCheckResult, UpdateInstallKind, UpdateInstallResult } from "./types.js";
+import { httpGet } from "./updater-http.js";
+
+const execFileAsync = promisify(execFile);
 
 const DEFAULT_REPO = "hjd-hitsz/pi_partner";
 const DEFAULT_API_BASE = "https://api.github.com";
 const CACHE_TTL_MS = 5 * 60 * 1000;
-const FETCH_TIMEOUT_MS = 15_000;
-const DOWNLOAD_TIMEOUT_MS = 60_000;
+export const FETCH_TIMEOUT_MS = 30_000;
+export const DOWNLOAD_TIMEOUT_MS = 5 * 60 * 1000;
+export const DOWNLOAD_IDLE_TIMEOUT_MS = 45_000;
+export const TAR_LIST_TIMEOUT_MS = 60_000;
+export const TAR_EXTRACT_TIMEOUT_MS = 120_000;
+export const AGY_INSTALL_TIMEOUT_MS = 120_000;
+const MAX_RELEASE_JSON_BYTES = 5 * 1024 * 1024;
 const MAX_ARCHIVE_BYTES = 200 * 1024 * 1024;
 const MAX_SHA256_BYTES = 1024 * 1024;
 const MAX_REDIRECTS = 5;
+
+export type UpdateProgressCallback = (info: { progress: number; total: number; message: string }) => void;
 
 const REQUIRED_PLUGIN_FILES = [
 	"plugin.json",
@@ -298,65 +309,99 @@ function getApiBase(): string {
 	return (process.env.PI_PARTNER_UPDATE_API_BASE || DEFAULT_API_BASE).replace(/\/+$/, "");
 }
 
+async function fetchReleaseJsonWithRedirects(
+	endpoint: string,
+	userAgent: string,
+	signal?: AbortSignal,
+) {
+	const customApiBase = process.env.PI_PARTNER_UPDATE_API_BASE?.trim();
+	const allowedOrigin = customApiBase ? new URL(customApiBase).origin : "https://api.github.com";
+	let currentUrl = new URL(endpoint);
+	if (currentUrl.origin !== allowedOrigin || (!customApiBase && currentUrl.protocol !== "https:")) {
+		throw new Error(`Refusing API check against untrusted origin: ${currentUrl.origin}`);
+	}
+
+	const deadline = Date.now() + FETCH_TIMEOUT_MS;
+	for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+		signal?.throwIfAborted();
+		const remainingMs = deadline - Date.now();
+		if (remainingMs <= 0) {
+			throw new Error(`Request timed out after ${FETCH_TIMEOUT_MS}ms`);
+		}
+		const res = await httpGet(currentUrl, {
+			headers: {
+				Accept: "application/vnd.github+json",
+				"User-Agent": userAgent,
+			},
+			timeoutMs: remainingMs,
+			idleTimeoutMs: remainingMs,
+			maxBytes: MAX_RELEASE_JSON_BYTES,
+			signal,
+		});
+		if (res.status >= 300 && res.status < 400) {
+			const location = res.headers["location"];
+			if (!location) {
+				throw new Error(`Redirect response (${res.status}) missing Location header.`);
+			}
+			const nextUrl = new URL(location, currentUrl);
+			if (nextUrl.origin !== allowedOrigin || (!customApiBase && nextUrl.protocol !== "https:")) {
+				throw new Error(`Refusing redirected API check to untrusted origin: ${nextUrl.origin}`);
+			}
+			currentUrl = nextUrl;
+			continue;
+		}
+		return res;
+	}
+
+	throw new Error(`Exceeded maximum redirects (${MAX_REDIRECTS}) while checking for updates.`);
+}
+
 async function fetchWithAllowedRedirects(
 	initialUrl: string,
 	repo: string,
 	userAgent: string,
 	maxBytes: number,
+	opts?: {
+		timeoutMs?: number;
+		idleTimeoutMs?: number;
+		signal?: AbortSignal;
+		onProgress?: (info: { loaded: number; total?: number }) => void;
+	},
 ): Promise<Buffer> {
 	let currentUrl = assertAllowedDownloadUrl(initialUrl, repo, "initial").toString();
+	const totalTimeoutMs = opts?.timeoutMs ?? DOWNLOAD_TIMEOUT_MS;
+	const idleTimeoutMs = opts?.idleTimeoutMs ?? DOWNLOAD_IDLE_TIMEOUT_MS;
+	const deadline = Date.now() + totalTimeoutMs;
 
 	for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
-		const res = await fetch(currentUrl, {
-			redirect: "manual",
+		opts?.signal?.throwIfAborted();
+		const remainingMs = deadline - Date.now();
+		if (remainingMs <= 0) {
+			throw new Error(`Download timed out after ${totalTimeoutMs}ms`);
+		}
+		const res = await httpGet(currentUrl, {
 			headers: { "User-Agent": userAgent },
-			signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS),
+			timeoutMs: remainingMs,
+			idleTimeoutMs: Math.min(idleTimeoutMs, remainingMs),
+			maxBytes,
+			signal: opts?.signal,
+			onProgress: opts?.onProgress,
 		});
 
 		if (res.status >= 300 && res.status < 400) {
-			const location = res.headers.get("location");
+			const location = res.headers["location"];
 			if (!location) throw new Error(`Redirect response (${res.status}) missing Location header.`);
 			const nextUrl = new URL(location, currentUrl).toString();
 			currentUrl = assertAllowedDownloadUrl(nextUrl, repo, "redirect").toString();
 			continue;
 		}
 
-		if (!res.ok) {
+		if (res.status < 200 || res.status >= 300) {
 			throw new Error(`Download failed with HTTP ${res.status} (${res.statusText || "error"})`);
 		}
-		if (res.url) {
-			assertAllowedDownloadUrl(res.url, repo, hop === 0 ? "initial" : "redirect");
-		}
 
-		const clHeader = res.headers.get("content-length");
-		if (clHeader) {
-			const declared = Number.parseInt(clHeader, 10);
-			if (Number.isFinite(declared) && declared > maxBytes) {
-				throw new Error(`Download exceeds maximum allowed size (${declared} > ${maxBytes} bytes).`);
-			}
-		}
-
-		if (!res.body) {
-			return Buffer.alloc(0);
-		}
-		const chunks: Buffer[] = [];
-		let total = 0;
-		const reader = res.body.getReader();
-		try {
-			while (true) {
-				const { done, value } = await reader.read();
-				if (done) break;
-				total += value.byteLength;
-				if (total > maxBytes) {
-					await reader.cancel();
-					throw new Error(`Download exceeded maximum allowed size (${maxBytes} bytes).`);
-				}
-				chunks.push(Buffer.from(value));
-			}
-		} finally {
-			reader.releaseLock();
-		}
-		return Buffer.concat(chunks);
+		assertAllowedDownloadUrl(currentUrl, repo, hop === 0 ? "initial" : "redirect");
+		return res.body;
 	}
 
 	throw new Error(`Exceeded maximum redirects (${MAX_REDIRECTS}) while downloading release asset.`);
@@ -365,7 +410,10 @@ async function fetchWithAllowedRedirects(
 export async function checkForUpdate(opts?: {
 	force?: boolean;
 	runningVersion?: string;
+	signal?: AbortSignal;
 }): Promise<UpdateCheckResult> {
+	opts?.signal?.throwIfAborted();
+
 	const pluginRoot = getPluginRoot();
 	const manifest = readPluginManifest(pluginRoot);
 	const runningVersion = opts?.runningVersion ?? RUNNING_VERSION;
@@ -407,13 +455,7 @@ export async function checkForUpdate(opts?: {
 	const endpoint = `${apiBase}/repos/${repo}/releases/latest`;
 
 	try {
-		const res = await fetch(endpoint, {
-			headers: {
-				Accept: "application/vnd.github+json",
-				"User-Agent": `pi-partner/${runningVersion}`,
-			},
-			signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-		});
+		const res = await fetchReleaseJsonWithRedirects(endpoint, `pi-partner/${runningVersion}`, opts?.signal);
 
 		if (res.status === 404) {
 			cachedEntry = {
@@ -434,9 +476,9 @@ export async function checkForUpdate(opts?: {
 			};
 		}
 
-		if (!res.ok) {
+		if (res.status < 200 || res.status >= 300) {
 			const rateHint =
-				res.status === 403 && res.headers.get("x-ratelimit-remaining") === "0"
+				res.status === 403 && res.headers["x-ratelimit-remaining"] === "0"
 					? "GitHub API rate limit exceeded. Try again later."
 					: `GitHub API returned HTTP ${res.status}.`;
 			return {
@@ -453,7 +495,7 @@ export async function checkForUpdate(opts?: {
 			};
 		}
 
-		const payload = (await res.json()) as GitHubReleasePayload;
+		const payload = JSON.parse(res.body.toString("utf8")) as GitHubReleasePayload;
 		const releaseTag = typeof payload.tag_name === "string" ? payload.tag_name.trim() : undefined;
 		const latestVersion = releaseTag ? releaseTag.replace(/^v/i, "") : undefined;
 		const { archive, sha256 } = selectReleaseAssets(payload.assets);
@@ -500,6 +542,9 @@ export async function checkForUpdate(opts?: {
 			cached: false,
 		};
 	} catch (err) {
+		if (opts?.signal?.aborted) {
+			throw err;
+		}
 		const msg = err instanceof Error ? err.message : String(err);
 		return {
 			currentVersion: runningVersion,
@@ -573,11 +618,12 @@ function validateExtractedBundle(pluginDir: string): PluginManifest {
 	return manifest;
 }
 
-function assertSafeTarListing(archivePath: string): void {
-	const listing = execFileSync("tar", ["-tzf", archivePath], {
+async function assertSafeTarListing(archivePath: string, signal?: AbortSignal): Promise<void> {
+	const { stdout: listing } = await execFileAsync("tar", ["-tzf", archivePath], {
 		encoding: "utf8",
-		timeout: 30_000,
+		timeout: TAR_LIST_TIMEOUT_MS,
 		maxBuffer: 50 * 1024 * 1024,
+		signal,
 	});
 	for (const line of listing.split(/\r?\n/)) {
 		const entry = line.trim();
@@ -599,18 +645,33 @@ export async function installUpdate(opts?: {
 	force?: boolean;
 	runningVersion?: string;
 	hasActiveRuns?: () => boolean;
+	signal?: AbortSignal;
+	onProgress?: UpdateProgressCallback;
+	downloadTimeoutMs?: number;
+	downloadIdleTimeoutMs?: number;
 }): Promise<UpdateInstallResult> {
 	if (installInProgress) {
 		throw new Error("An upgrade is already in progress.");
 	}
 	installInProgress = true;
 
+	const reportProgress = (progress: number, message: string) => {
+		opts?.onProgress?.({ progress, total: 100, message });
+	};
+
 	try {
+		opts?.signal?.throwIfAborted();
+
 		if (opts?.hasActiveRuns?.()) {
 			throw new Error("Cannot upgrade while a Pi Partner task is running. Wait for it to finish or abort it first.");
 		}
 
-		const check = await checkForUpdate({ force: true, runningVersion: opts?.runningVersion });
+		reportProgress(5, "Checking latest release metadata...");
+		const check = await checkForUpdate({
+			force: true,
+			runningVersion: opts?.runningVersion,
+			signal: opts?.signal,
+		});
 		if (check.error) {
 			throw new Error(check.error);
 		}
@@ -627,6 +688,8 @@ export async function installUpdate(opts?: {
 			throw new Error("Latest release is missing SHA256SUMS.txt; refusing unverified upgrade.");
 		}
 
+		opts?.signal?.throwIfAborted();
+
 		const userAgent = `pi-partner/${check.currentVersion}`;
 		const stagingDir = path.join(
 			getDataDir(),
@@ -637,37 +700,75 @@ export async function installUpdate(opts?: {
 		fs.mkdirSync(stagingDir, { recursive: true });
 
 		try {
-			const sumsBuf = await fetchWithAllowedRedirects(check.sha256Url, check.repo, userAgent, MAX_SHA256_BYTES);
+			reportProgress(10, "Downloading SHA256SUMS.txt...");
+			const sumsBuf = await fetchWithAllowedRedirects(check.sha256Url, check.repo, userAgent, MAX_SHA256_BYTES, {
+				timeoutMs: FETCH_TIMEOUT_MS,
+				idleTimeoutMs: FETCH_TIMEOUT_MS,
+				signal: opts?.signal,
+			});
 			const expectedSha256 = parseSha256Sums(sumsBuf.toString("utf8"), check.assetName);
 			if (!expectedSha256) {
 				throw new Error(`SHA256SUMS.txt does not contain an entry for ${check.assetName}.`);
 			}
 
-			const archiveBuf = await fetchWithAllowedRedirects(check.assetUrl, check.repo, userAgent, MAX_ARCHIVE_BYTES);
+			reportProgress(15, `Downloading ${check.assetName}...`);
+			let lastProgressAt = 0;
+			let lastPct = -1;
+			const archiveBuf = await fetchWithAllowedRedirects(check.assetUrl, check.repo, userAgent, MAX_ARCHIVE_BYTES, {
+				timeoutMs: opts?.downloadTimeoutMs ?? DOWNLOAD_TIMEOUT_MS,
+				idleTimeoutMs: opts?.downloadIdleTimeoutMs ?? DOWNLOAD_IDLE_TIMEOUT_MS,
+				signal: opts?.signal,
+				onProgress: ({ loaded, total }) => {
+					const effectiveTotal =
+						total && total > 0 ? total : check.assetSize && check.assetSize > 0 ? check.assetSize : undefined;
+					const now = Date.now();
+					const ratio = effectiveTotal ? Math.min(1, loaded / effectiveTotal) : 0;
+					const pct = effectiveTotal ? Math.min(75, Math.max(15, Math.round(15 + ratio * 60))) : 20;
+					if (now - lastProgressAt < 400 && pct === lastPct) return;
+					lastProgressAt = now;
+					lastPct = pct;
+					const loadedMb = (loaded / (1024 * 1024)).toFixed(1);
+					const msg = effectiveTotal
+						? `Downloading ${check.assetName} (${loadedMb} / ${(effectiveTotal / (1024 * 1024)).toFixed(1)} MB, ${Math.round(ratio * 100)}%)...`
+						: `Downloading ${check.assetName} (${loadedMb} MB)...`;
+					reportProgress(pct, msg);
+				},
+			});
+
+			opts?.signal?.throwIfAborted();
+			reportProgress(78, `Verifying SHA-256 checksum for ${check.assetName}...`);
 			const actualSha256 = crypto.createHash("sha256").update(archiveBuf).digest("hex");
 			if (!crypto.timingSafeEqual(Buffer.from(actualSha256, "hex"), Buffer.from(expectedSha256, "hex"))) {
 				throw new Error(`SHA-256 checksum mismatch for ${check.assetName}.`);
 			}
 
+			opts?.signal?.throwIfAborted();
+			reportProgress(84, "Validating and extracting release archive...");
 			const archivePath = path.join(stagingDir, path.basename(check.assetName));
 			fs.writeFileSync(archivePath, archiveBuf);
-			assertSafeTarListing(archivePath);
+			await assertSafeTarListing(archivePath, opts?.signal);
 
+			opts?.signal?.throwIfAborted();
 			const extractDir = path.join(stagingDir, "extracted");
 			fs.mkdirSync(extractDir, { recursive: true });
-			execFileSync("tar", ["-xzf", archivePath, "-C", extractDir], {
-				timeout: 60_000,
+			await execFileAsync("tar", ["-xzf", archivePath, "-C", extractDir], {
+				timeout: TAR_EXTRACT_TIMEOUT_MS,
 				maxBuffer: 20 * 1024 * 1024,
+				signal: opts?.signal,
 			});
 
 			const extractedPluginDir = resolveExtractedPluginDir(extractDir);
 			const installedManifest = validateExtractedBundle(extractedPluginDir);
 
+			// Final abort check before mutating the installed plugin directory.
+			opts?.signal?.throwIfAborted();
+			reportProgress(92, `Installing Pi Partner v${installedManifest.version}...`);
+
 			let method: UpdateInstallResult["method"];
 			if (hasAgyCli()) {
-				execFileSync(getAgyBin(), ["plugin", "install", extractedPluginDir], {
+				await execFileAsync(getAgyBin(), ["plugin", "install", extractedPluginDir], {
 					encoding: "utf8",
-					timeout: 60_000,
+					timeout: AGY_INSTALL_TIMEOUT_MS,
 					maxBuffer: 20 * 1024 * 1024,
 				});
 				method = "agy-cli";
@@ -724,6 +825,7 @@ export async function installUpdate(opts?: {
 			}
 
 			cachedEntry = undefined;
+			reportProgress(100, `Updated Pi Partner to v${installedManifest.version}.`);
 			return {
 				upgraded: true,
 				previousVersion: check.currentVersion,

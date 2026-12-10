@@ -164,15 +164,37 @@ export function registerManagementTools(server: McpServer, hub: SessionHub): voi
 				ui: { visibility: ["app"] },
 			},
 		},
-		async ({ action, force }) => {
+		async ({ action, force }, extra) => {
 			if (action === "check") {
-				const res = await checkForUpdate({ force });
+				const res = await checkForUpdate({ force, signal: extra.signal });
 				return {
 					content: [{ type: "text", text: formatUpdateCheckText(res) }],
 					structuredContent: res as unknown as Record<string, unknown>,
 				};
 			}
-			const res = await installUpdate({ force, hasActiveRuns: () => hub.hasActiveRuns() });
+			const progressToken = extra._meta?.progressToken;
+			const onProgress =
+				progressToken !== undefined
+					? ({ progress, total, message }: { progress: number; total: number; message: string }) => {
+							void extra
+								.sendNotification({
+									method: "notifications/progress",
+									params: {
+										progressToken,
+										progress,
+										total,
+										message,
+									},
+								})
+								.catch(() => undefined);
+						}
+					: undefined;
+			const res = await installUpdate({
+				force,
+				hasActiveRuns: () => hub.hasActiveRuns(),
+				signal: extra.signal,
+				onProgress,
+			});
 			return {
 				content: [
 					{

@@ -12,10 +12,11 @@ import { registerAppTool } from "@modelcontextprotocol/ext-apps/server";
 import { z as z2 } from "zod";
 
 // src/updater.ts
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs2 from "node:fs";
 import path2 from "node:path";
+import { promisify } from "node:util";
 
 // src/bridge.ts
 import fs from "node:fs";
@@ -50,12 +51,483 @@ function listBridgeContexts() {
   return fs.readdirSync(convDir).filter((name) => name.endsWith(".json")).map((name) => JSON.parse(fs.readFileSync(path.join(convDir, name), "utf8"))).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
 }
 
+// src/updater-http.ts
+import http from "node:http";
+import https from "node:https";
+import net from "node:net";
+import tls from "node:tls";
+function stripIpBrackets(host) {
+  return host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
+}
+function getDefaultPort(protocol) {
+  if (protocol === "https:") return "443";
+  if (protocol === "http:") return "80";
+  return "";
+}
+function parseNoProxyEntry(rawEntry) {
+  const entry = rawEntry.trim().toLowerCase();
+  if (!entry) return null;
+  if (entry === "*") {
+    return { wildcard: true, host: "*" };
+  }
+  if (entry.startsWith("[")) {
+    const closeIdx = entry.indexOf("]");
+    if (closeIdx === -1) return null;
+    const host = entry.slice(1, closeIdx);
+    const rest = entry.slice(closeIdx + 1);
+    if (!host) return null;
+    if (!rest) return { wildcard: false, host };
+    if (rest.startsWith(":") && /^\d+$/.test(rest.slice(1))) {
+      return { wildcard: false, host, port: rest.slice(1) };
+    }
+    return null;
+  }
+  const firstColon = entry.indexOf(":");
+  const lastColon = entry.lastIndexOf(":");
+  if (firstColon !== -1 && firstColon !== lastColon) {
+    return { wildcard: false, host: entry };
+  }
+  if (firstColon !== -1) {
+    const host = entry.slice(0, firstColon);
+    const port = entry.slice(firstColon + 1);
+    if (!host) return null;
+    if (!port) return { wildcard: host === "*", host };
+    if (!/^\d+$/.test(port)) return null;
+    return { wildcard: host === "*", host, port };
+  }
+  return { wildcard: false, host: entry };
+}
+function shouldBypassProxy(targetUrl, noProxyRaw) {
+  if (!noProxyRaw || !noProxyRaw.trim()) return false;
+  const targetHost = stripIpBrackets(targetUrl.hostname).toLowerCase().replace(/\.+$/, "");
+  const targetPort = targetUrl.port || getDefaultPort(targetUrl.protocol);
+  const targetIsIp = net.isIP(targetHost) !== 0;
+  for (const part of noProxyRaw.split(",")) {
+    const parsed = parseNoProxyEntry(part);
+    if (!parsed) continue;
+    if (parsed.port !== void 0 && parsed.port !== targetPort) {
+      continue;
+    }
+    if (parsed.wildcard) {
+      return true;
+    }
+    const patternHost = parsed.host.replace(/\.+$/, "");
+    if (!patternHost) continue;
+    if (targetIsIp) {
+      if (targetHost === patternHost) return true;
+      continue;
+    }
+    const wildcardSubdomainOnly = patternHost.startsWith("*.");
+    const domain = wildcardSubdomainOnly ? patternHost.slice(2) : patternHost.startsWith(".") ? patternHost.slice(1) : patternHost;
+    if (!domain) continue;
+    if (!wildcardSubdomainOnly && targetHost === domain) {
+      return true;
+    }
+    if (targetHost.endsWith(`.${domain}`)) {
+      return true;
+    }
+  }
+  return false;
+}
+function parseProxyCandidate(rawCandidate) {
+  const trimmed = rawCandidate.trim();
+  if (!trimmed) return void 0;
+  const hasScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed);
+  const normalized = hasScheme ? trimmed : `http://${trimmed}`;
+  try {
+    const parsed = new URL(normalized);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return void 0;
+    }
+    if (!parsed.hostname) return void 0;
+    return parsed;
+  } catch {
+    return void 0;
+  }
+}
+function resolveProxyForUrl(targetUrl, env = process.env) {
+  const noProxy = env.no_proxy ?? env.NO_PROXY;
+  if (shouldBypassProxy(targetUrl, noProxy)) {
+    return void 0;
+  }
+  let candidates;
+  if (targetUrl.protocol === "https:") {
+    candidates = [env.https_proxy, env.HTTPS_PROXY, env.http_proxy, env.HTTP_PROXY, env.all_proxy, env.ALL_PROXY];
+  } else if (targetUrl.protocol === "http:") {
+    candidates = [env.http_proxy, env.HTTP_PROXY, env.all_proxy, env.ALL_PROXY];
+  } else {
+    return void 0;
+  }
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    const parsed = parseProxyCandidate(candidate);
+    if (parsed) return parsed;
+  }
+  return void 0;
+}
+function buildProxyAuthorization(proxyUrl) {
+  if (!proxyUrl.username && !proxyUrl.password) return void 0;
+  const user = decodeURIComponent(proxyUrl.username);
+  const pass = decodeURIComponent(proxyUrl.password);
+  return `Basic ${Buffer.from(`${user}:${pass}`, "utf8").toString("base64")}`;
+}
+function normalizeHeaders(raw) {
+  const out = {};
+  for (const [key, value] of Object.entries(raw)) {
+    const lower = key.toLowerCase();
+    if (Array.isArray(value)) {
+      out[lower] = value.join(", ");
+    } else {
+      out[lower] = value;
+    }
+  }
+  return out;
+}
+function toAbortError(signal) {
+  const reason = signal?.reason;
+  if (reason instanceof Error) return reason;
+  if (typeof reason === "string" && reason) return new Error(reason);
+  return new Error("Request aborted");
+}
+async function httpGet(rawUrl, opts) {
+  opts.signal?.throwIfAborted();
+  const targetUrl = typeof rawUrl === "string" ? new URL(rawUrl) : rawUrl;
+  if (targetUrl.protocol !== "http:" && targetUrl.protocol !== "https:") {
+    throw new Error(`Unsupported URL protocol: ${targetUrl.protocol}`);
+  }
+  if (!Number.isFinite(opts.timeoutMs) || opts.timeoutMs <= 0) {
+    throw new Error(`Request timed out after ${Math.max(0, Math.round(opts.timeoutMs))}ms`);
+  }
+  const proxyUrl = resolveProxyForUrl(targetUrl, opts.env ?? process.env);
+  const reqHeaders = {
+    Connection: "close",
+    ...opts.headers ?? {}
+  };
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let totalTimer;
+    let idleTimer;
+    let activeReq;
+    let activeTunnelReq;
+    let activeSocket;
+    let activeTunnelSocket;
+    let activeRes;
+    const cleanup = () => {
+      if (totalTimer) {
+        clearTimeout(totalTimer);
+        totalTimer = void 0;
+      }
+      if (idleTimer) {
+        clearTimeout(idleTimer);
+        idleTimer = void 0;
+      }
+      if (opts.signal) {
+        opts.signal.removeEventListener("abort", onAbort);
+      }
+    };
+    const destroyActive = () => {
+      try {
+        activeRes?.destroy();
+      } catch {
+      }
+      try {
+        activeReq?.destroy();
+      } catch {
+      }
+      try {
+        activeTunnelReq?.destroy();
+      } catch {
+      }
+      try {
+        activeSocket?.destroy();
+      } catch {
+      }
+      try {
+        activeTunnelSocket?.destroy();
+      } catch {
+      }
+    };
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      destroyActive();
+      reject(err);
+    };
+    const succeed = (res, forceDestroy = false) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (forceDestroy) {
+        destroyActive();
+      } else {
+        try {
+          activeSocket?.end();
+        } catch {
+        }
+        try {
+          activeTunnelSocket?.end();
+        } catch {
+        }
+      }
+      resolve(res);
+    };
+    const resetIdle = () => {
+      if (settled || !opts.idleTimeoutMs || opts.idleTimeoutMs <= 0) return;
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        fail(new Error(`Download stalled after ${opts.idleTimeoutMs}ms without data.`));
+      }, opts.idleTimeoutMs);
+    };
+    const onAbort = () => {
+      fail(toAbortError(opts.signal));
+    };
+    if (opts.signal) {
+      if (opts.signal.aborted) {
+        fail(toAbortError(opts.signal));
+        return;
+      }
+      opts.signal.addEventListener("abort", onAbort, { once: true });
+    }
+    totalTimer = setTimeout(() => {
+      fail(new Error(`Request timed out after ${opts.timeoutMs}ms`));
+    }, opts.timeoutMs);
+    resetIdle();
+    const handleResponse = (res) => {
+      if (settled) {
+        res.resume();
+        return;
+      }
+      activeRes = res;
+      resetIdle();
+      const status = res.statusCode ?? 0;
+      const statusText = res.statusMessage ?? "";
+      const headers = normalizeHeaders(res.headers);
+      if (status >= 300 && status < 400) {
+        res.resume();
+        succeed(
+          {
+            status,
+            statusText,
+            headers,
+            body: Buffer.alloc(0)
+          },
+          true
+        );
+        return;
+      }
+      const clRaw = headers["content-length"];
+      let declaredTotal;
+      if (clRaw !== void 0) {
+        const parsedCl = Number.parseInt(clRaw, 10);
+        if (Number.isFinite(parsedCl) && parsedCl >= 0) {
+          declaredTotal = parsedCl;
+          if (parsedCl > opts.maxBytes) {
+            fail(new Error(`Download exceeds maximum allowed size (${parsedCl} > ${opts.maxBytes} bytes).`));
+            return;
+          }
+        }
+      }
+      const chunks = [];
+      let loaded = 0;
+      res.on("data", (chunk) => {
+        if (settled) return;
+        resetIdle();
+        const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
+        loaded += buf.byteLength;
+        if (loaded > opts.maxBytes) {
+          fail(new Error(`Download exceeded maximum allowed size (${opts.maxBytes} bytes).`));
+          return;
+        }
+        chunks.push(buf);
+        opts.onProgress?.({ loaded, total: declaredTotal });
+      });
+      res.on("end", () => {
+        if (settled) return;
+        succeed({
+          status,
+          statusText,
+          headers,
+          body: Buffer.concat(chunks)
+        });
+      });
+      res.on("error", (err) => {
+        fail(err instanceof Error ? err : new Error(String(err)));
+      });
+      res.on("close", () => {
+        if (!settled && !res.complete) {
+          fail(new Error("Connection closed prematurely while receiving response."));
+        }
+      });
+    };
+    const attachRequestListeners = (req, isTls) => {
+      activeReq = req;
+      req.on("response", handleResponse);
+      req.on("socket", (sock) => {
+        activeSocket = sock;
+        sock.once(isTls ? "secureConnect" : "connect", resetIdle);
+      });
+      req.on("error", (err) => {
+        fail(err instanceof Error ? err : new Error(String(err)));
+      });
+    };
+    try {
+      if (!proxyUrl) {
+        if (targetUrl.protocol === "https:") {
+          const req2 = https.request(targetUrl, {
+            method: "GET",
+            headers: reqHeaders,
+            agent: false,
+            rejectUnauthorized: true,
+            ...opts.tlsCa ? { ca: opts.tlsCa } : {}
+          });
+          attachRequestListeners(req2, true);
+          req2.end();
+          return;
+        }
+        const req = http.request(targetUrl, {
+          method: "GET",
+          headers: reqHeaders,
+          agent: false
+        });
+        attachRequestListeners(req, false);
+        req.end();
+        return;
+      }
+      const proxyHost = stripIpBrackets(proxyUrl.hostname);
+      const proxyPort = Number(proxyUrl.port) || (proxyUrl.protocol === "https:" ? 443 : 80);
+      const proxyAuth = buildProxyAuthorization(proxyUrl);
+      if (targetUrl.protocol === "http:") {
+        const absTarget = targetUrl.href.split("#")[0] ?? targetUrl.href;
+        const forwardHeaders = {
+          ...reqHeaders,
+          Host: targetUrl.host
+        };
+        if (proxyAuth) {
+          forwardHeaders["Proxy-Authorization"] = proxyAuth;
+        }
+        const req = proxyUrl.protocol === "https:" ? https.request({
+          host: proxyHost,
+          port: proxyPort,
+          path: absTarget,
+          method: "GET",
+          headers: forwardHeaders,
+          agent: false,
+          rejectUnauthorized: true,
+          ...opts.proxyTlsCa ? { ca: opts.proxyTlsCa } : {}
+        }) : http.request({
+          host: proxyHost,
+          port: proxyPort,
+          path: absTarget,
+          method: "GET",
+          headers: forwardHeaders,
+          agent: false
+        });
+        attachRequestListeners(req, proxyUrl.protocol === "https:");
+        req.end();
+        return;
+      }
+      const targetPort = targetUrl.port || "443";
+      const targetHost = stripIpBrackets(targetUrl.hostname);
+      const authority = `${targetUrl.hostname}:${targetPort}`;
+      const connectHeaders = {
+        Host: authority
+      };
+      if (proxyAuth) {
+        connectHeaders["Proxy-Authorization"] = proxyAuth;
+      }
+      const connectReq = proxyUrl.protocol === "https:" ? https.request({
+        host: proxyHost,
+        port: proxyPort,
+        method: "CONNECT",
+        path: authority,
+        headers: connectHeaders,
+        agent: false,
+        rejectUnauthorized: true,
+        ...opts.proxyTlsCa ? { ca: opts.proxyTlsCa } : {}
+      }) : http.request({
+        host: proxyHost,
+        port: proxyPort,
+        method: "CONNECT",
+        path: authority,
+        headers: connectHeaders,
+        agent: false
+      });
+      activeTunnelReq = connectReq;
+      connectReq.on("socket", (sock) => {
+        activeSocket = sock;
+        sock.once(proxyUrl.protocol === "https:" ? "secureConnect" : "connect", resetIdle);
+      });
+      connectReq.on("connect", (connectRes, socket, head) => {
+        activeTunnelReq = void 0;
+        activeTunnelSocket = socket;
+        activeSocket = socket;
+        if (settled) {
+          socket.destroy();
+          return;
+        }
+        if (connectRes.statusCode !== 200) {
+          socket.destroy();
+          fail(
+            new Error(
+              `Proxy CONNECT failed with HTTP ${connectRes.statusCode ?? "unknown"} (${connectRes.statusMessage || "error"})`
+            )
+          );
+          return;
+        }
+        if (socket.destroyed) {
+          fail(new Error("Proxy tunnel socket closed unexpectedly."));
+          return;
+        }
+        try {
+          if (head && head.length > 0) {
+            socket.unshift(head);
+          }
+          resetIdle();
+          const tunneledReq = https.request(targetUrl, {
+            method: "GET",
+            headers: reqHeaders,
+            createConnection: () => tls.connect({
+              socket,
+              servername: net.isIP(targetHost) !== 0 ? void 0 : targetHost,
+              rejectUnauthorized: true,
+              ...opts.tlsCa ? { ca: opts.tlsCa } : {},
+              checkServerIdentity: (_host, cert) => tls.checkServerIdentity(targetHost, cert)
+            })
+          });
+          attachRequestListeners(tunneledReq, true);
+          tunneledReq.end();
+        } catch (err) {
+          socket.destroy();
+          fail(err instanceof Error ? err : new Error(String(err)));
+        }
+      });
+      connectReq.on("response", (res) => {
+        res.resume();
+        fail(new Error(`Proxy CONNECT failed with HTTP ${res.statusCode ?? "unknown"} (${res.statusMessage || "error"})`));
+      });
+      connectReq.on("error", (err) => {
+        fail(err instanceof Error ? err : new Error(String(err)));
+      });
+      connectReq.end();
+    } catch (err) {
+      fail(err instanceof Error ? err : new Error(String(err)));
+    }
+  });
+}
+
 // src/updater.ts
+var execFileAsync = promisify(execFile);
 var DEFAULT_REPO = "hjd-hitsz/pi_partner";
 var DEFAULT_API_BASE = "https://api.github.com";
 var CACHE_TTL_MS = 5 * 60 * 1e3;
-var FETCH_TIMEOUT_MS = 15e3;
-var DOWNLOAD_TIMEOUT_MS = 6e4;
+var FETCH_TIMEOUT_MS = 3e4;
+var DOWNLOAD_TIMEOUT_MS = 5 * 60 * 1e3;
+var DOWNLOAD_IDLE_TIMEOUT_MS = 45e3;
+var TAR_LIST_TIMEOUT_MS = 6e4;
+var TAR_EXTRACT_TIMEOUT_MS = 12e4;
+var AGY_INSTALL_TIMEOUT_MS = 12e4;
+var MAX_RELEASE_JSON_BYTES = 5 * 1024 * 1024;
 var MAX_ARCHIVE_BYTES = 200 * 1024 * 1024;
 var MAX_SHA256_BYTES = 1024 * 1024;
 var MAX_REDIRECTS = 5;
@@ -244,59 +716,82 @@ function selectReleaseAssets(assets = []) {
 function getApiBase() {
   return (process.env.PI_PARTNER_UPDATE_API_BASE || DEFAULT_API_BASE).replace(/\/+$/, "");
 }
-async function fetchWithAllowedRedirects(initialUrl, repo, userAgent, maxBytes) {
-  let currentUrl = assertAllowedDownloadUrl(initialUrl, repo, "initial").toString();
+async function fetchReleaseJsonWithRedirects(endpoint, userAgent, signal) {
+  const customApiBase = process.env.PI_PARTNER_UPDATE_API_BASE?.trim();
+  const allowedOrigin = customApiBase ? new URL(customApiBase).origin : "https://api.github.com";
+  let currentUrl = new URL(endpoint);
+  if (currentUrl.origin !== allowedOrigin || !customApiBase && currentUrl.protocol !== "https:") {
+    throw new Error(`Refusing API check against untrusted origin: ${currentUrl.origin}`);
+  }
+  const deadline = Date.now() + FETCH_TIMEOUT_MS;
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
-    const res = await fetch(currentUrl, {
-      redirect: "manual",
-      headers: { "User-Agent": userAgent },
-      signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS)
+    signal?.throwIfAborted();
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) {
+      throw new Error(`Request timed out after ${FETCH_TIMEOUT_MS}ms`);
+    }
+    const res = await httpGet(currentUrl, {
+      headers: {
+        Accept: "application/vnd.github+json",
+        "User-Agent": userAgent
+      },
+      timeoutMs: remainingMs,
+      idleTimeoutMs: remainingMs,
+      maxBytes: MAX_RELEASE_JSON_BYTES,
+      signal
     });
     if (res.status >= 300 && res.status < 400) {
-      const location = res.headers.get("location");
+      const location = res.headers["location"];
+      if (!location) {
+        throw new Error(`Redirect response (${res.status}) missing Location header.`);
+      }
+      const nextUrl = new URL(location, currentUrl);
+      if (nextUrl.origin !== allowedOrigin || !customApiBase && nextUrl.protocol !== "https:") {
+        throw new Error(`Refusing redirected API check to untrusted origin: ${nextUrl.origin}`);
+      }
+      currentUrl = nextUrl;
+      continue;
+    }
+    return res;
+  }
+  throw new Error(`Exceeded maximum redirects (${MAX_REDIRECTS}) while checking for updates.`);
+}
+async function fetchWithAllowedRedirects(initialUrl, repo, userAgent, maxBytes, opts) {
+  let currentUrl = assertAllowedDownloadUrl(initialUrl, repo, "initial").toString();
+  const totalTimeoutMs = opts?.timeoutMs ?? DOWNLOAD_TIMEOUT_MS;
+  const idleTimeoutMs = opts?.idleTimeoutMs ?? DOWNLOAD_IDLE_TIMEOUT_MS;
+  const deadline = Date.now() + totalTimeoutMs;
+  for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+    opts?.signal?.throwIfAborted();
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) {
+      throw new Error(`Download timed out after ${totalTimeoutMs}ms`);
+    }
+    const res = await httpGet(currentUrl, {
+      headers: { "User-Agent": userAgent },
+      timeoutMs: remainingMs,
+      idleTimeoutMs: Math.min(idleTimeoutMs, remainingMs),
+      maxBytes,
+      signal: opts?.signal,
+      onProgress: opts?.onProgress
+    });
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers["location"];
       if (!location) throw new Error(`Redirect response (${res.status}) missing Location header.`);
       const nextUrl = new URL(location, currentUrl).toString();
       currentUrl = assertAllowedDownloadUrl(nextUrl, repo, "redirect").toString();
       continue;
     }
-    if (!res.ok) {
+    if (res.status < 200 || res.status >= 300) {
       throw new Error(`Download failed with HTTP ${res.status} (${res.statusText || "error"})`);
     }
-    if (res.url) {
-      assertAllowedDownloadUrl(res.url, repo, hop === 0 ? "initial" : "redirect");
-    }
-    const clHeader = res.headers.get("content-length");
-    if (clHeader) {
-      const declared = Number.parseInt(clHeader, 10);
-      if (Number.isFinite(declared) && declared > maxBytes) {
-        throw new Error(`Download exceeds maximum allowed size (${declared} > ${maxBytes} bytes).`);
-      }
-    }
-    if (!res.body) {
-      return Buffer.alloc(0);
-    }
-    const chunks = [];
-    let total = 0;
-    const reader = res.body.getReader();
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        total += value.byteLength;
-        if (total > maxBytes) {
-          await reader.cancel();
-          throw new Error(`Download exceeded maximum allowed size (${maxBytes} bytes).`);
-        }
-        chunks.push(Buffer.from(value));
-      }
-    } finally {
-      reader.releaseLock();
-    }
-    return Buffer.concat(chunks);
+    assertAllowedDownloadUrl(currentUrl, repo, hop === 0 ? "initial" : "redirect");
+    return res.body;
   }
   throw new Error(`Exceeded maximum redirects (${MAX_REDIRECTS}) while downloading release asset.`);
 }
 async function checkForUpdate(opts) {
+  opts?.signal?.throwIfAborted();
   const pluginRoot = getPluginRoot();
   const manifest = readPluginManifest(pluginRoot);
   const runningVersion = opts?.runningVersion ?? RUNNING_VERSION;
@@ -335,13 +830,7 @@ async function checkForUpdate(opts) {
   const checkedAt = (/* @__PURE__ */ new Date()).toISOString();
   const endpoint = `${apiBase}/repos/${repo}/releases/latest`;
   try {
-    const res = await fetch(endpoint, {
-      headers: {
-        Accept: "application/vnd.github+json",
-        "User-Agent": `pi-partner/${runningVersion}`
-      },
-      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS)
-    });
+    const res = await fetchReleaseJsonWithRedirects(endpoint, `pi-partner/${runningVersion}`, opts?.signal);
     if (res.status === 404) {
       cachedEntry = {
         key: cacheKey,
@@ -360,8 +849,8 @@ async function checkForUpdate(opts) {
         cached: false
       };
     }
-    if (!res.ok) {
-      const rateHint = res.status === 403 && res.headers.get("x-ratelimit-remaining") === "0" ? "GitHub API rate limit exceeded. Try again later." : `GitHub API returned HTTP ${res.status}.`;
+    if (res.status < 200 || res.status >= 300) {
+      const rateHint = res.status === 403 && res.headers["x-ratelimit-remaining"] === "0" ? "GitHub API rate limit exceeded. Try again later." : `GitHub API returned HTTP ${res.status}.`;
       return {
         currentVersion: runningVersion,
         onDiskVersion,
@@ -375,7 +864,7 @@ async function checkForUpdate(opts) {
         error: rateHint
       };
     }
-    const payload = await res.json();
+    const payload = JSON.parse(res.body.toString("utf8"));
     const releaseTag = typeof payload.tag_name === "string" ? payload.tag_name.trim() : void 0;
     const latestVersion = releaseTag ? releaseTag.replace(/^v/i, "") : void 0;
     const { archive, sha256 } = selectReleaseAssets(payload.assets);
@@ -420,6 +909,9 @@ async function checkForUpdate(opts) {
       cached: false
     };
   } catch (err) {
+    if (opts?.signal?.aborted) {
+      throw err;
+    }
     const msg = err instanceof Error ? err.message : String(err);
     return {
       currentVersion: runningVersion,
@@ -485,11 +977,12 @@ function validateExtractedBundle(pluginDir) {
   }
   return manifest;
 }
-function assertSafeTarListing(archivePath) {
-  const listing = execFileSync("tar", ["-tzf", archivePath], {
+async function assertSafeTarListing(archivePath, signal) {
+  const { stdout: listing } = await execFileAsync("tar", ["-tzf", archivePath], {
     encoding: "utf8",
-    timeout: 3e4,
-    maxBuffer: 50 * 1024 * 1024
+    timeout: TAR_LIST_TIMEOUT_MS,
+    maxBuffer: 50 * 1024 * 1024,
+    signal
   });
   for (const line of listing.split(/\r?\n/)) {
     const entry = line.trim();
@@ -511,11 +1004,20 @@ async function installUpdate(opts) {
     throw new Error("An upgrade is already in progress.");
   }
   installInProgress = true;
+  const reportProgress = (progress, message) => {
+    opts?.onProgress?.({ progress, total: 100, message });
+  };
   try {
+    opts?.signal?.throwIfAborted();
     if (opts?.hasActiveRuns?.()) {
       throw new Error("Cannot upgrade while a Pi Partner task is running. Wait for it to finish or abort it first.");
     }
-    const check = await checkForUpdate({ force: true, runningVersion: opts?.runningVersion });
+    reportProgress(5, "Checking latest release metadata...");
+    const check = await checkForUpdate({
+      force: true,
+      runningVersion: opts?.runningVersion,
+      signal: opts?.signal
+    });
     if (check.error) {
       throw new Error(check.error);
     }
@@ -531,6 +1033,7 @@ async function installUpdate(opts) {
     if (!check.sha256Url) {
       throw new Error("Latest release is missing SHA256SUMS.txt; refusing unverified upgrade.");
     }
+    opts?.signal?.throwIfAborted();
     const userAgent = `pi-partner/${check.currentVersion}`;
     const stagingDir = path2.join(
       getDataDir(),
@@ -540,32 +1043,64 @@ async function installUpdate(opts) {
     );
     fs2.mkdirSync(stagingDir, { recursive: true });
     try {
-      const sumsBuf = await fetchWithAllowedRedirects(check.sha256Url, check.repo, userAgent, MAX_SHA256_BYTES);
+      reportProgress(10, "Downloading SHA256SUMS.txt...");
+      const sumsBuf = await fetchWithAllowedRedirects(check.sha256Url, check.repo, userAgent, MAX_SHA256_BYTES, {
+        timeoutMs: FETCH_TIMEOUT_MS,
+        idleTimeoutMs: FETCH_TIMEOUT_MS,
+        signal: opts?.signal
+      });
       const expectedSha256 = parseSha256Sums(sumsBuf.toString("utf8"), check.assetName);
       if (!expectedSha256) {
         throw new Error(`SHA256SUMS.txt does not contain an entry for ${check.assetName}.`);
       }
-      const archiveBuf = await fetchWithAllowedRedirects(check.assetUrl, check.repo, userAgent, MAX_ARCHIVE_BYTES);
+      reportProgress(15, `Downloading ${check.assetName}...`);
+      let lastProgressAt = 0;
+      let lastPct = -1;
+      const archiveBuf = await fetchWithAllowedRedirects(check.assetUrl, check.repo, userAgent, MAX_ARCHIVE_BYTES, {
+        timeoutMs: opts?.downloadTimeoutMs ?? DOWNLOAD_TIMEOUT_MS,
+        idleTimeoutMs: opts?.downloadIdleTimeoutMs ?? DOWNLOAD_IDLE_TIMEOUT_MS,
+        signal: opts?.signal,
+        onProgress: ({ loaded, total }) => {
+          const effectiveTotal = total && total > 0 ? total : check.assetSize && check.assetSize > 0 ? check.assetSize : void 0;
+          const now = Date.now();
+          const ratio = effectiveTotal ? Math.min(1, loaded / effectiveTotal) : 0;
+          const pct = effectiveTotal ? Math.min(75, Math.max(15, Math.round(15 + ratio * 60))) : 20;
+          if (now - lastProgressAt < 400 && pct === lastPct) return;
+          lastProgressAt = now;
+          lastPct = pct;
+          const loadedMb = (loaded / (1024 * 1024)).toFixed(1);
+          const msg = effectiveTotal ? `Downloading ${check.assetName} (${loadedMb} / ${(effectiveTotal / (1024 * 1024)).toFixed(1)} MB, ${Math.round(ratio * 100)}%)...` : `Downloading ${check.assetName} (${loadedMb} MB)...`;
+          reportProgress(pct, msg);
+        }
+      });
+      opts?.signal?.throwIfAborted();
+      reportProgress(78, `Verifying SHA-256 checksum for ${check.assetName}...`);
       const actualSha256 = crypto.createHash("sha256").update(archiveBuf).digest("hex");
       if (!crypto.timingSafeEqual(Buffer.from(actualSha256, "hex"), Buffer.from(expectedSha256, "hex"))) {
         throw new Error(`SHA-256 checksum mismatch for ${check.assetName}.`);
       }
+      opts?.signal?.throwIfAborted();
+      reportProgress(84, "Validating and extracting release archive...");
       const archivePath = path2.join(stagingDir, path2.basename(check.assetName));
       fs2.writeFileSync(archivePath, archiveBuf);
-      assertSafeTarListing(archivePath);
+      await assertSafeTarListing(archivePath, opts?.signal);
+      opts?.signal?.throwIfAborted();
       const extractDir = path2.join(stagingDir, "extracted");
       fs2.mkdirSync(extractDir, { recursive: true });
-      execFileSync("tar", ["-xzf", archivePath, "-C", extractDir], {
-        timeout: 6e4,
-        maxBuffer: 20 * 1024 * 1024
+      await execFileAsync("tar", ["-xzf", archivePath, "-C", extractDir], {
+        timeout: TAR_EXTRACT_TIMEOUT_MS,
+        maxBuffer: 20 * 1024 * 1024,
+        signal: opts?.signal
       });
       const extractedPluginDir = resolveExtractedPluginDir(extractDir);
       const installedManifest = validateExtractedBundle(extractedPluginDir);
+      opts?.signal?.throwIfAborted();
+      reportProgress(92, `Installing Pi Partner v${installedManifest.version}...`);
       let method;
       if (hasAgyCli()) {
-        execFileSync(getAgyBin(), ["plugin", "install", extractedPluginDir], {
+        await execFileAsync(getAgyBin(), ["plugin", "install", extractedPluginDir], {
           encoding: "utf8",
-          timeout: 6e4,
+          timeout: AGY_INSTALL_TIMEOUT_MS,
           maxBuffer: 20 * 1024 * 1024
         });
         method = "agy-cli";
@@ -617,6 +1152,7 @@ async function installUpdate(opts) {
         throw new Error("Cannot install update automatically: agy CLI is unavailable and plugin is not in an Antigravity plugins directory.");
       }
       cachedEntry = void 0;
+      reportProgress(100, `Updated Pi Partner to v${installedManifest.version}.`);
       return {
         upgraded: true,
         previousVersion: check.currentVersion,
@@ -1016,15 +1552,32 @@ function registerManagementTools(server2, hub2) {
         ui: { visibility: ["app"] }
       }
     },
-    async ({ action, force }) => {
+    async ({ action, force }, extra) => {
       if (action === "check") {
-        const res2 = await checkForUpdate({ force });
+        const res2 = await checkForUpdate({ force, signal: extra.signal });
         return {
           content: [{ type: "text", text: formatUpdateCheckText(res2) }],
           structuredContent: res2
         };
       }
-      const res = await installUpdate({ force, hasActiveRuns: () => hub2.hasActiveRuns() });
+      const progressToken = extra._meta?.progressToken;
+      const onProgress = progressToken !== void 0 ? ({ progress, total, message }) => {
+        void extra.sendNotification({
+          method: "notifications/progress",
+          params: {
+            progressToken,
+            progress,
+            total,
+            message
+          }
+        }).catch(() => void 0);
+      } : void 0;
+      const res = await installUpdate({
+        force,
+        hasActiveRuns: () => hub2.hasActiveRuns(),
+        signal: extra.signal,
+        onProgress
+      });
       return {
         content: [
           {

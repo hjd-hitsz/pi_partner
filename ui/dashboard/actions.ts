@@ -20,6 +20,9 @@ import {
 } from "./state.js";
 import type { ToastController } from "./toast.js";
 
+export const UPDATE_INSTALL_TIMEOUT_MS = 8 * 60 * 1000;
+export const UPDATE_INSTALL_MAX_TOTAL_TIMEOUT_MS = 10 * 60 * 1000;
+
 export interface DashboardActions {
 	loadInspect: () => Promise<void>;
 	refreshCurrent: () => Promise<void>;
@@ -371,9 +374,24 @@ export function createDashboardActions(deps: {
 		state.installingUpdate = true;
 		state.updateDrawerOpen = true;
 		state.installError = undefined;
+		state.installProgressMessage = undefined;
 		render();
 		try {
-			const res = await app.callServerTool({ name: "update", arguments: { action: "install" } });
+			const res = await app.callServerTool(
+				{ name: "update", arguments: { action: "install" } },
+				{
+					timeout: UPDATE_INSTALL_TIMEOUT_MS,
+					resetTimeoutOnProgress: true,
+					maxTotalTimeout: UPDATE_INSTALL_MAX_TOTAL_TIMEOUT_MS,
+					onprogress: (progress) => {
+						const msg = typeof progress.message === "string" ? progress.message.trim() : "";
+						if (msg && msg !== state.installProgressMessage) {
+							state.installProgressMessage = msg;
+							render();
+						}
+					},
+				},
+			);
 			const errMsg = extractToolError(res);
 			if (errMsg) {
 				state.installError = errMsg;
@@ -393,6 +411,7 @@ export function createDashboardActions(deps: {
 			state.installError = err instanceof Error ? err.message : String(err);
 		} finally {
 			state.installingUpdate = false;
+			state.installProgressMessage = undefined;
 			render();
 		}
 	}

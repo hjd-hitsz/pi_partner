@@ -49,6 +49,7 @@ export interface DashboardState {
 	installResult: UpdateInstallResult | undefined;
 	checkingUpdate: boolean;
 	installingUpdate: boolean;
+	installProgressMessage: string | undefined;
 	updateNoticeVisible: boolean;
 	updateDrawerOpen: boolean;
 	installError: string | undefined;
@@ -102,6 +103,7 @@ export function createDashboardState(version: string): DashboardState {
 		installResult: undefined,
 		checkingUpdate: false,
 		installingUpdate: false,
+		installProgressMessage: undefined,
 		updateNoticeVisible: false,
 		updateDrawerOpen: false,
 		installError: undefined,
