@@ -1,4 +1,5 @@
-import { formatRole, t } from "../../i18n.js";
+import type { SkillAuditItem, SkillDecisionReason, SkillSourceTier, SkillsSnapshot } from "../../../src/types.js";
+import { formatRole, type Lang, t } from "../../i18n.js";
 import { icons } from "../../icons.js";
 import { esc } from "../../shared/dom.js";
 import { workspaceName } from "../../shared/format.js";
@@ -16,6 +17,100 @@ function renderMessageCards(items: Array<{ role: string; summary: string }>, s: 
 				)
 				.join("")}
 		</div>
+	`;
+}
+
+function formatSkillTier(tier: SkillSourceTier, lang: Lang): string {
+	switch (tier) {
+		case "workspace-dir":
+			return t(lang, "memory.skillsTier.workspace-dir");
+		case "workspace-plugin":
+			return t(lang, "memory.skillsTier.workspace-plugin");
+		case "workspace-config":
+			return t(lang, "memory.skillsTier.workspace-config");
+		case "global-dir":
+			return t(lang, "memory.skillsTier.global-dir");
+		case "global-plugin":
+			return t(lang, "memory.skillsTier.global-plugin");
+		case "global-config":
+			return t(lang, "memory.skillsTier.global-config");
+	}
+}
+
+function formatSkillReason(reason: SkillDecisionReason, lang: Lang): string {
+	switch (reason) {
+		case "frontmatter-exclude":
+			return t(lang, "memory.skillsReason.frontmatter-exclude");
+		case "disable-model-invocation":
+			return t(lang, "memory.skillsReason.disable-model-invocation");
+		case "self-plugin":
+			return t(lang, "memory.skillsReason.self-plugin");
+		case "builtin-host-skill":
+			return t(lang, "memory.skillsReason.builtin-host-skill");
+		case "plugin-disabled":
+			return t(lang, "memory.skillsReason.plugin-disabled");
+		case "plugin-requires-mcp":
+			return t(lang, "memory.skillsReason.plugin-requires-mcp");
+		case "host-tool-dependency":
+			return t(lang, "memory.skillsReason.host-tool-dependency");
+		case "duplicate-shadowed":
+			return t(lang, "memory.skillsReason.duplicate-shadowed");
+		default:
+			return reason;
+	}
+}
+
+function renderExcludedSkillRow(item: SkillAuditItem, lang: Lang): string {
+	const signals = item.matchedSignals.length > 0 ? `<span class="skills-excluded-signals mono">${esc(item.matchedSignals.join(", "))}</span>` : "";
+	const tip = item.shadowedBy ? `${item.filePath}\n(${item.shadowedBy})` : item.filePath;
+	return `
+		<div class="skills-excluded-row" title="${esc(tip)}">
+			<span class="mono">${esc(item.name)}</span>
+			<span class="skills-excluded-meta">
+				${signals}
+				<span class="tag-badge">${esc(formatSkillReason(item.reason, lang))}</span>
+			</span>
+		</div>
+	`;
+}
+
+function renderSyncedSkillsSection(skills: SkillsSnapshot, lang: Lang): string {
+	return `
+		<section class="surface-card">
+			<div class="section-head">
+				<h2 class="section-title">${icons.sparkles()}<span>${esc(t(lang, "memory.skillsTitle"))}</span></h2>
+				<span class="tab-count num">${skills.loadedCount}/${skills.totalCount}</span>
+			</div>
+			${
+				skills.totalCount === 0
+					? `<div class="inline-drawer-desc">${esc(t(lang, "memory.skillsEmpty"))}</div>`
+					: `${
+							skills.loaded.length > 0
+								? `<div class="skills-chip-list">
+									${skills.loaded
+										.map((item) => {
+											const tip = item.description ? `${item.description}\n${item.filePath}` : item.filePath;
+											return `<span class="skill-chip" title="${esc(tip)}"><span class="mono">${esc(item.name)}</span><span class="skill-chip-tier">${esc(formatSkillTier(item.tier, lang))}</span></span>`;
+										})
+										.join("")}
+								</div>`
+								: `<div class="inline-drawer-desc">${esc(t(lang, "memory.skillsNoneLoaded"))}</div>`
+						}
+						${
+							skills.excluded.length > 0
+								? `<details class="memory-details">
+									<summary>
+										<span class="disclosure-chevron">${icons.chevronRight()}</span>
+										<span>${esc(t(lang, "memory.skillsExcludedSummary", { count: skills.excluded.length }))}</span>
+									</summary>
+									<div class="skills-excluded-list">
+										${skills.excluded.map((item) => renderExcludedSkillRow(item, lang)).join("")}
+									</div>
+								</details>`
+								: ""
+						}`
+			}
+		</section>
 	`;
 }
 
@@ -81,6 +176,8 @@ export function renderMemoryTab(s: DashboardState): string {
 				</div>
 			</details>
 		</section>
+
+		${d.skills ? renderSyncedSkillsSection(d.skills, lang) : ""}
 
 		<section class="surface-card">
 			<div class="section-head">

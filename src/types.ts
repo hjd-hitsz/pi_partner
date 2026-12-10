@@ -130,6 +130,53 @@ export interface UpdateInstallResult {
 	restartHint: string;
 }
 
+export type SkillSourceTier =
+	| "workspace-dir"
+	| "workspace-plugin"
+	| "workspace-config"
+	| "global-dir"
+	| "global-plugin"
+	| "global-config";
+
+export type SkillDecisionReason =
+	| "allowed"
+	| "frontmatter-allow"
+	| "frontmatter-exclude"
+	| "disable-model-invocation"
+	| "self-plugin"
+	| "builtin-host-skill"
+	| "plugin-disabled"
+	| "plugin-requires-mcp"
+	| "host-tool-dependency"
+	| "duplicate-shadowed";
+
+export interface SkillAuditItem {
+	name: string;
+	description: string;
+	filePath: string;
+	dirPath: string;
+	tier: SkillSourceTier;
+	pluginName?: string;
+	pluginHasMcp?: boolean;
+	eligible: boolean;
+	decisionLayer: 0 | 1 | 2 | 3;
+	reason: SkillDecisionReason;
+	matchedSignals: string[];
+	shadowedBy?: string;
+}
+
+export interface SkillsSnapshot {
+	cwd: string;
+	configDir: string;
+	fingerprint: string;
+	loaded: SkillAuditItem[];
+	excluded: SkillAuditItem[];
+	loadedCount: number;
+	excludedCount: number;
+	totalCount: number;
+	warnings: string[];
+}
+
 export interface InspectInfo {
 	conversationId: string;
 	bridge?: BridgeContext;
@@ -144,5 +191,6 @@ export interface InspectInfo {
 		syncedArtifacts: number;
 	};
 	pendingPreview: Array<{ role: string; summary: string }>;
+	skills?: SkillsSnapshot;
 }
 

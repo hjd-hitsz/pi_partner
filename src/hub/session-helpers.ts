@@ -3,8 +3,11 @@ import fs from "node:fs";
 import path from "node:path";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { type AgentSession, SessionManager } from "@earendil-works/pi-coding-agent";
-import { translateTranscriptDelta } from "../translator.js";
-import type { BridgeContext, InspectInfo } from "../types.js";
+import { discoverAntigravitySkills, parseSkillMarkdown } from "../antigravity-skills.js";
+import { getAntigravityConfigDir, getPluginRootDir } from "../bridge.js";
+import { evaluateAntigravitySkills } from "../skill-filter.js";
+import { type SkillSyncContext, translateTranscriptDelta } from "../translator.js";
+import type { BridgeContext, InspectInfo, SkillsSnapshot } from "../types.js";
 
 export const DEFAULT_TOOLS = ["read", "bash", "edit", "write", "grep", "find", "ls"];
 
@@ -17,6 +20,60 @@ export interface ManagedSession {
 	session: AgentSession;
 	cwd: string;
 	toolsKey: string;
+	skillsFingerprint: string;
+	skillsSnapshot: SkillsSnapshot;
+}
+
+export function resolveSkillsSnapshot(cwd: string): SkillsSnapshot {
+	const discovery = discoverAntigravitySkills({
+		cwd,
+		configDir: getAntigravityConfigDir(),
+		selfPluginRoot: getPluginRootDir(),
+	});
+	return evaluateAntigravitySkills(discovery);
+}
+
+export function buildSkillSyncContext(snapshot: SkillsSnapshot): SkillSyncContext {
+	const eligibleByName = new Map<string, { name: string; filePath: string; dirPath: string }>();
+	for (const item of snapshot.loaded) {
+		eligibleByName.set(item.name.toLowerCase(), {
+			name: item.name,
+			filePath: item.filePath,
+			dirPath: item.dirPath,
+		});
+	}
+	const excludedNames = new Set<string>();
+	for (const item of snapshot.excluded) {
+		excludedNames.add(item.name.toLowerCase());
+	}
+	return { eligibleByName, excludedNames };
+}
+
+export function expandExplicitSkillPrompt(task: string, snapshot: SkillsSnapshot): string {
+	const match = task.match(/^\s*\/skill:([a-zA-Z0-9._-]+)(?:\s+([\s\S]*))?$/);
+	if (!match) return task;
+	const requested = match[1].toLowerCase();
+	const remainder = (match[2] ?? "").trim();
+	const target =
+		snapshot.loaded.find((s) => s.name.toLowerCase() === requested) ??
+		snapshot.excluded.find(
+			(s) => s.reason === "disable-model-invocation" && s.name.toLowerCase() === requested,
+		);
+	if (!target) return task;
+	try {
+		const raw = fs.readFileSync(target.filePath, "utf8");
+		const parsed = parseSkillMarkdown(raw);
+		const block = [
+			`<skill name="${target.name}" location="${target.filePath}">`,
+			`References are relative to ${target.dirPath}.`,
+			"",
+			parsed.body,
+			"</skill>",
+		].join("\n");
+		return remainder ? `${block}\n\n${remainder}` : block;
+	} catch {
+		return task;
+	}
 }
 
 export function safeId(id: string): string {
@@ -62,6 +119,8 @@ export function buildInspectSnapshot(params: {
 	sessionFile: string;
 	sessionsDir: string;
 	active?: ManagedSession;
+	skillsSnapshot?: SkillsSnapshot;
+	skillSyncContext?: SkillSyncContext;
 }): InspectInfo {
 	const sm = params.active
 		? params.active.session.sessionManager
@@ -75,6 +134,7 @@ export function buildInspectSnapshot(params: {
 		afterStepIndex: cursor.lastSyncedStepIndex,
 		prevArtifactHashes: cursor.artifactHashes,
 		fallbackModel: params.bridge?.modelName,
+		skillSyncContext: params.skillSyncContext,
 	});
 	const persistedMessages: AgentMessage[] = sm ? sm.buildSessionContext().messages : [];
 	return {
@@ -91,5 +151,6 @@ export function buildInspectSnapshot(params: {
 			role: m.role,
 			summary: summarizeMessage(m),
 		})),
+		...(params.skillsSnapshot ? { skills: params.skillsSnapshot } : {}),
 	};
 }

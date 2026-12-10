@@ -163,19 +163,21 @@ export function registerExecutionTools(server: McpServer, hub: SessionHub): void
 				hub.listSessions(),
 				hub.getModelsSnapshot({ includeDisabled: true }),
 			]);
+			const skillsSnapshot = hub.getSkillsSnapshot({ conversationId });
 			const active = hub.getStatus(conversationId);
 			const version = getRunningVersion();
 			return {
 				content: [
 					{
 						type: "text",
-						text: `Pi Partner Dashboard v${version} (${sessions.length} session(s), default=${modelsSnapshot.defaultModel ?? "none"}, enabled=${modelsSnapshot.enabledCount}/${modelsSnapshot.totalCount}).${active ? `\n${formatRunText(active)}` : ""}`,
+						text: `Pi Partner Dashboard v${version} (${sessions.length} session(s), default=${modelsSnapshot.defaultModel ?? "none"}, enabled=${modelsSnapshot.enabledCount}/${modelsSnapshot.totalCount}, skills=${skillsSnapshot.loadedCount}/${skillsSnapshot.totalCount}).${active ? `\n${formatRunText(active)}` : ""}`,
 					},
 				],
 				structuredContent: {
 					version,
 					sessions,
 					active,
+					skills: skillsSnapshot,
 					models: modelsSnapshot.models,
 					defaultModel: modelsSnapshot.defaultModel,
 					defaultSource: modelsSnapshot.defaultSource,

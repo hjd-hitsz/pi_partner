@@ -19,10 +19,13 @@ import {
 } from "./hub/model-policy.js";
 import {
 	buildInspectSnapshot,
+	buildSkillSyncContext,
 	collectModifiedFiles,
 	DEFAULT_TOOLS,
+	expandExplicitSkillPrompt,
 	type ManagedSession,
 	readSyncCursor,
+	resolveSkillsSnapshot,
 	safeId,
 	summarize,
 	type SyncCursor,
@@ -41,6 +44,7 @@ import type {
 	ModelsSnapshot,
 	RunState,
 	SessionSummary,
+	SkillsSnapshot,
 	ThinkingLevelValue,
 } from "./types.js";
 
@@ -97,6 +101,8 @@ export class SessionHub {
 		const { targetModel, effectiveThinking } = resolveTargetModelForRun(avail, config, cid, opts);
 
 		const sm = existing ? existing.session.sessionManager : SessionManager.open(this.sessionFileFor(cid), this.paths.sessionsDir, cwd);
+		const skillsSnapshot = resolveSkillsSnapshot(cwd);
+		const skillSyncContext = buildSkillSyncContext(skillsSnapshot);
 		const cursor = readSyncCursor(sm);
 		const delta = translateTranscriptDelta({
 			transcriptPath: bridge?.transcriptPath,
@@ -104,6 +110,7 @@ export class SessionHub {
 			afterStepIndex: cursor.lastSyncedStepIndex,
 			prevArtifactHashes: cursor.artifactHashes,
 			fallbackModel: bridge?.modelName,
+			skillSyncContext,
 		});
 
 		if (delta.messages.length > 0 || delta.lastStepIndex > cursor.lastSyncedStepIndex) {
@@ -121,9 +128,14 @@ export class SessionHub {
 		}
 
 		const current = this.managed.get(cid);
-		if (current && current.cwd === cwd && current.toolsKey === toolsKey) {
+		if (
+			current &&
+			current.cwd === cwd &&
+			current.toolsKey === toolsKey &&
+			current.skillsFingerprint === skillsSnapshot.fingerprint
+		) {
 			await applyModelToSession(current.session, targetModel, effectiveThinking as ThinkingLevelValue);
-			return { cid, cwd, session: current.session, delta };
+			return { cid, cwd, session: current.session, delta, skillsSnapshot };
 		}
 
 		if (current) {
@@ -132,7 +144,7 @@ export class SessionHub {
 		}
 
 		const settingsManager = createIsolatedSettingsManager(cwd, this.paths);
-		const resourceLoader = await createIsolatedResourceLoader(cwd, this.paths.agentDir);
+		const resourceLoader = await createIsolatedResourceLoader(cwd, this.paths.agentDir, skillsSnapshot);
 		const { session } = await createAgentSession({
 			cwd,
 			agentDir: this.paths.agentDir,
@@ -151,8 +163,14 @@ export class SessionHub {
 		}
 		await applyModelToSession(session, targetModel, effectiveThinking as ThinkingLevelValue);
 
-		this.managed.set(cid, { session, cwd, toolsKey });
-		return { cid, cwd, session, delta };
+		this.managed.set(cid, {
+			session,
+			cwd,
+			toolsKey,
+			skillsFingerprint: skillsSnapshot.fingerprint,
+			skillsSnapshot,
+		});
+		return { cid, cwd, session, delta, skillsSnapshot };
 	}
 
 	async execute(params: {
@@ -205,8 +223,9 @@ export class SessionHub {
 		let cwd: string;
 		let session: AgentSession;
 		let delta: ReturnType<typeof translateTranscriptDelta>;
+		let skillsSnapshot: SkillsSnapshot;
 		try {
-			({ cid, cwd, session, delta } = await this.syncAndOpen(params));
+			({ cid, cwd, session, delta, skillsSnapshot } = await this.syncAndOpen(params));
 		} catch (err) {
 			this.runs.delete(runId);
 			if (prevLatest) this.latestRunByConv.set(prelimCid, prevLatest);
@@ -298,7 +317,8 @@ export class SessionHub {
 				if (params.signal?.aborted) {
 					run.status = "aborted";
 				} else {
-					await session.prompt(params.task, { expandPromptTemplates: false });
+					const effectivePrompt = expandExplicitSkillPrompt(params.task, skillsSnapshot);
+					await session.prompt(effectivePrompt, { expandPromptTemplates: false });
 				}
 				run.outputText = session.getLastAssistantText() || run.outputText;
 				run.modifiedFiles = collectModifiedFiles(cwd, touchedByPi);
@@ -441,15 +461,28 @@ export class SessionHub {
 		return out.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
 	}
 
+	getSkillsSnapshot(opts?: { conversationId?: string; cwd?: string }): SkillsSnapshot {
+		const cid = this.resolveConversationId(opts?.conversationId);
+		const active = this.managed.get(cid);
+		const bridge = readBridgeContext(cid === "default" ? undefined : cid) ?? readBridgeContext();
+		const cwd = opts?.cwd || active?.cwd || bridge?.cwd || process.cwd();
+		return resolveSkillsSnapshot(cwd);
+	}
+
 	inspectSync(conversationId?: string): InspectInfo {
 		const cid = this.resolveConversationId(conversationId);
+		const active = this.managed.get(cid);
 		const bridge = readBridgeContext(cid === "default" ? undefined : cid) ?? readBridgeContext();
+		const cwd = active?.cwd || bridge?.cwd || process.cwd();
+		const skillsSnapshot = resolveSkillsSnapshot(cwd);
 		return buildInspectSnapshot({
 			cid,
 			bridge,
 			sessionFile: this.sessionFileFor(cid),
 			sessionsDir: this.paths.sessionsDir,
-			active: this.managed.get(cid),
+			active,
+			skillsSnapshot,
+			skillSyncContext: buildSkillSyncContext(skillsSnapshot),
 		});
 	}
 

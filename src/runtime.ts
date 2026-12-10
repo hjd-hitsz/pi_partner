@@ -3,6 +3,19 @@ import path from "node:path";
 import type { AuthOperationOptions, Credential, CredentialInfo, CredentialStore } from "@earendil-works/pi-ai";
 import { DefaultResourceLoader, ModelRuntime, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { getDataDir, getHostPiAgentDir } from "./bridge.js";
+import type { SkillsSnapshot } from "./types.js";
+
+export const ANTIGRAVITY_TOOL_ALIAS_HINT = [
+	"Tool Compatibility Note for Loaded Antigravity Skills:",
+	"Some loaded skills may reference Antigravity host tool names. Execute those instructions using your equivalent Pi built-in tools:",
+	"- view_file / read_file -> read",
+	"- write_to_file / write_file -> write",
+	"- replace_file_content / multi_replace_file_content / edit_file -> edit",
+	"- run_command -> bash",
+	"- grep_search / search_directory -> grep",
+	"- find_by_name / find_file -> find",
+	"- list_dir / list_directory -> ls",
+].join("\n");
 
 function readJsonRecord<T>(filePath: string): Record<string, T> {
 	if (!fs.existsSync(filePath)) return {};
@@ -156,12 +169,23 @@ export async function createIsolatedModelRuntime(paths = getIsolatedPaths()): Pr
 	});
 }
 
-export async function createIsolatedResourceLoader(cwd: string, agentDir: string): Promise<DefaultResourceLoader> {
+export async function createIsolatedResourceLoader(
+	cwd: string,
+	agentDir: string,
+	skillsSnapshot?: SkillsSnapshot,
+): Promise<DefaultResourceLoader> {
 	const extraRules = collectAntigravityRules(cwd);
+	const additionalSkillPaths = skillsSnapshot ? skillsSnapshot.loaded.map((s) => s.filePath) : [];
+	const appendSystemPrompt = additionalSkillPaths.length > 0 ? [ANTIGRAVITY_TOOL_ALIAS_HINT] : [];
 	const loader = new DefaultResourceLoader({
 		cwd,
 		agentDir,
 		noExtensions: true,
+		noSkills: true,
+		noPromptTemplates: true,
+		noThemes: true,
+		additionalSkillPaths,
+		appendSystemPrompt,
 		agentsFilesOverride: (current) => ({
 			agentsFiles: [...current.agentsFiles, ...extraRules],
 		}),

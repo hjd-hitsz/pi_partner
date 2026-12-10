@@ -19,6 +19,16 @@ export function getHostPiAgentDir(): string {
 	return process.env.PI_PARTNER_HOST_PI_DIR || path.join(os.homedir(), ".pi", "agent");
 }
 
+export function getAntigravityConfigDir(): string {
+	return process.env.PI_PARTNER_AGY_CONFIG_DIR || path.join(os.homedir(), ".gemini", "config");
+}
+
+export function getPluginRootDir(): string {
+	return path.resolve(
+		process.env.PI_PARTNER_PLUGIN_ROOT || process.env.PLUGIN_ROOT || path.resolve(import.meta.dirname, ".."),
+	);
+}
+
 export function readBridgeContext(conversationId?: string): BridgeContext | undefined {
 	const dir = getBridgeDir();
 	const file = conversationId

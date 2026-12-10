@@ -142,6 +142,8 @@ describe("Built MCP Apps UI bundles", () => {
 		expect(dashboardHtml).toContain("实时执行");
 		expect(dashboardHtml).toContain("Memory");
 		expect(dashboardHtml).toContain("对话记忆");
+		expect(dashboardHtml).toContain("Synced Skills");
+		expect(dashboardHtml).toContain("已同步技能");
 		expect(dashboardHtml).toContain("Global Default");
 		expect(dashboardHtml).toContain("全局默认");
 		expect(dashboardHtml).toContain("Models");

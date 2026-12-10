@@ -121,4 +121,57 @@ describe("translateTranscriptDelta", () => {
 		expect(second.messages).toHaveLength(0);
 		expect(second.stats.syncedSteps).toBe(0);
 	});
+
+	it("translates lookup_skill/lookup_skills/get_skill_resources into path pointers for eligible skills and skips excluded/list_skills", () => {
+		const dir = tmpDir();
+		const transcriptPath = path.join(dir, "transcript.jsonl");
+		const longSkillText = "x".repeat(3000);
+
+		const steps = [
+			{ step_index: 0, type: "USER_INPUT", content: "<USER_REQUEST>Use team-tdd</USER_REQUEST>" },
+			{
+				step_index: 1,
+				type: "PLANNER_RESPONSE",
+				content: "Checking skills.",
+				tool_calls: [
+					{ name: "list_skills", args: {} },
+					{ name: "lookup_skill", args: { skill_name: "team-tdd" } },
+					{ name: "lookup_skill", args: { skill_name: "pi-delegate" } },
+					{ name: "lookup_skills", args: { skill_names: ["team-tdd", "generative_ui"] } },
+					{ name: "get_skill_resources", args: { name: "team-tdd", filenames: ["scripts/verify.sh"] } },
+					{ name: "get_skill_resources", args: { name: "generative_ui", filenames: ["docs/ui.md"] } },
+				],
+			},
+			{ step_index: 2, type: "GENERIC", content: "list output" },
+			{ step_index: 3, type: "GENERIC", content: longSkillText },
+			{ step_index: 4, type: "GENERIC", content: "delegate instructions" },
+			{ step_index: 5, type: "GENERIC", content: "multi lookup" },
+			{ step_index: 6, type: "GENERIC", content: "resource content" },
+			{ step_index: 7, type: "GENERIC", content: "ignored resource" },
+		];
+		fs.writeFileSync(transcriptPath, `${steps.map((s) => JSON.stringify(s)).join("\n")}\n`);
+
+		const res = translateTranscriptDelta({
+			transcriptPath,
+			afterStepIndex: -1,
+			skillSyncContext: {
+				eligibleByName: new Map([
+					["team-tdd", { name: "team-tdd", filePath: "/repo/.agents/skills/team-tdd/SKILL.md", dirPath: "/repo/.agents/skills/team-tdd" }],
+				]),
+				excludedNames: new Set(["pi-delegate", "generative_ui"]),
+			},
+		});
+
+		expect(res.stats.skippedEchoCalls).toBe(3);
+		expect(res.stats.externalNotes).toBe(3);
+		const assistant = res.messages[1] as AssistantMessage;
+		const textBlock = assistant.content.find((c) => c.type === "text");
+		const text = textBlock && "text" in textBlock ? textBlock.text : "";
+		expect(text).toContain('Antigravity consulted skill "team-tdd" -> read /repo/.agents/skills/team-tdd/SKILL.md');
+		expect(text).toContain('Antigravity consulted skill resources for "team-tdd" in /repo/.agents/skills/team-tdd: scripts/verify.sh');
+		expect(text).not.toContain("pi-delegate");
+		expect(text).not.toContain("generative_ui");
+		expect(text).not.toContain(longSkillText.slice(0, 100));
+	});
 });
+

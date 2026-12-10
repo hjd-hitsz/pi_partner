@@ -177,14 +177,61 @@ function mapToolCall(name: string, args: Record<string, unknown>): { name: strin
 	}
 }
 
+export interface SkillSyncContext {
+	eligibleByName: ReadonlyMap<string, { name: string; filePath: string; dirPath: string }>;
+	excludedNames: ReadonlySet<string>;
+}
+
+const SKILL_TOOL_NAMES = new Set(["list_skills", "lookup_skill", "lookup_skills", "get_skill_resources"]);
+
+function formatSkillSyncNote(
+	toolName: string,
+	args: Record<string, unknown>,
+	ctx: SkillSyncContext,
+): string | undefined {
+	if (toolName === "list_skills") {
+		return undefined;
+	}
+	if (toolName === "lookup_skill") {
+		const rawName = typeof args.skill_name === "string" ? args.skill_name : typeof args.name === "string" ? args.name : "";
+		const info = ctx.eligibleByName.get(rawName.trim().toLowerCase());
+		if (!info) return undefined;
+		return `[Antigravity consulted skill "${info.name}" -> read ${info.filePath} for full instructions]`;
+	}
+	if (toolName === "lookup_skills") {
+		const rawNames = Array.isArray(args.skill_names) ? args.skill_names : [];
+		const lines: string[] = [];
+		for (const item of rawNames) {
+			if (typeof item !== "string") continue;
+			const info = ctx.eligibleByName.get(item.trim().toLowerCase());
+			if (info) {
+				lines.push(`[Antigravity consulted skill "${info.name}" -> read ${info.filePath} for full instructions]`);
+			}
+		}
+		return lines.length > 0 ? lines.join("\n") : undefined;
+	}
+	if (toolName === "get_skill_resources") {
+		const rawName = typeof args.name === "string" ? args.name : typeof args.skill_name === "string" ? args.skill_name : "";
+		const info = ctx.eligibleByName.get(rawName.trim().toLowerCase());
+		if (!info) return undefined;
+		const files = Array.isArray(args.filenames)
+			? args.filenames.filter((f): f is string => typeof f === "string" && f.trim().length > 0)
+			: [];
+		const suffix = files.length > 0 ? `: ${files.join(", ")}` : "";
+		return `[Antigravity consulted skill resources for "${info.name}" in ${info.dirPath}${suffix}]`;
+	}
+	return undefined;
+}
+
 export function translateTranscriptDelta(options: {
 	transcriptPath?: string;
 	artifactDirectoryPath?: string;
 	afterStepIndex: number;
 	prevArtifactHashes?: Record<string, string>;
 	fallbackModel?: string;
+	skillSyncContext?: SkillSyncContext;
 }): TranslateResult {
-	const { transcriptPath, artifactDirectoryPath, afterStepIndex, fallbackModel } = options;
+	const { transcriptPath, artifactDirectoryPath, afterStepIndex, fallbackModel, skillSyncContext } = options;
 	const artifactHashes: Record<string, string> = { ...(options.prevArtifactHashes ?? {}) };
 	const messages: AgentMessage[] = [];
 	const stats = { syncedSteps: 0, mappedToolCalls: 0, skippedEchoCalls: 0, externalNotes: 0, syncedArtifacts: 0 };
@@ -252,6 +299,17 @@ export function translateTranscriptDelta(options: {
 
 				if (isEchoCall(tc.name, args)) {
 					stats.skippedEchoCalls++;
+					continue;
+				}
+
+				if (skillSyncContext && SKILL_TOOL_NAMES.has(tc.name)) {
+					const skillNote = formatSkillSyncNote(tc.name, args, skillSyncContext);
+					if (skillNote) {
+						assistantTextParts.push(skillNote);
+						stats.externalNotes++;
+					} else {
+						stats.skippedEchoCalls++;
+					}
 					continue;
 				}
 

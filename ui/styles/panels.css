@@ -191,6 +191,61 @@
 	line-height: 1.5;
 }
 
+.skills-chip-list {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 6px;
+}
+
+.skill-chip {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	padding: 3px 8px;
+	border-radius: var(--radius-sm);
+	border: 1px solid var(--border);
+	background: var(--surface-subtle);
+	font-size: 12px;
+	line-height: 1.4;
+}
+
+.skill-chip-tier {
+	font-size: 11px;
+	color: var(--fg-muted);
+}
+
+.skills-excluded-list {
+	display: flex;
+	flex-direction: column;
+	gap: 5px;
+	margin-top: 8px;
+}
+
+.skills-excluded-row {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+	flex-wrap: wrap;
+	padding: 5px 8px;
+	border-radius: var(--radius-sm);
+	border: 1px solid var(--border);
+	background: var(--surface-subtle);
+	font-size: 12px;
+}
+
+.skills-excluded-meta {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	flex-wrap: wrap;
+}
+
+.skills-excluded-signals {
+	font-size: 11px;
+	color: var(--fg-muted);
+}
+
 /* Models Tab */
 .default-grid {
 	display: grid;

@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -189,6 +190,7 @@ describe("Pi Partner real Pi SDK & MCP stdio integration", () => {
 	let tempRoot: string;
 	let workspace: string;
 	let hostPiDir: string;
+	let agyConfigDir: string;
 	let bridgeDir: string;
 	let dataDir: string;
 	let transcriptPath: string;
@@ -200,10 +202,12 @@ describe("Pi Partner real Pi SDK & MCP stdio integration", () => {
 		tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pi-partner-e2e-"));
 		workspace = path.join(tempRoot, "workspace");
 		hostPiDir = path.join(tempRoot, "host-pi");
+		agyConfigDir = path.join(tempRoot, "agy-config");
 		bridgeDir = path.join(tempRoot, "bridge");
 		dataDir = path.join(tempRoot, "data");
 		fs.mkdirSync(workspace, { recursive: true });
 		fs.mkdirSync(hostPiDir, { recursive: true });
+		fs.mkdirSync(agyConfigDir, { recursive: true });
 		fs.mkdirSync(path.join(bridgeDir, "conversations"), { recursive: true });
 		fs.mkdirSync(dataDir, { recursive: true });
 
@@ -295,6 +299,7 @@ describe("Pi Partner real Pi SDK & MCP stdio integration", () => {
 		fs.writeFileSync(path.join(bridgeDir, "latest.json"), JSON.stringify(bridgeRecord));
 
 		process.env.PI_PARTNER_HOST_PI_DIR = hostPiDir;
+		process.env.PI_PARTNER_AGY_CONFIG_DIR = agyConfigDir;
 		process.env.PI_PARTNER_BRIDGE_DIR = bridgeDir;
 		process.env.PI_PARTNER_DATA_DIR = dataDir;
 	});
@@ -738,6 +743,257 @@ describe("Pi Partner real Pi SDK & MCP stdio integration", () => {
 			expect(finalStatus).toBe("aborted");
 		} finally {
 			await client.close();
+		}
+	});
+
+	it("disables native Pi scanning, syncs only eligible Antigravity skills, hot-reloads on changes, expands /skill:<name>, and exposes read-only snapshots", async () => {
+		const skillTemp = path.join(tempRoot, "skills-e2e");
+		const skillWs = path.join(skillTemp, "workspace");
+		const skillDataDir = path.join(skillTemp, "data");
+		const skillAgyDir = path.join(skillTemp, "agy-config");
+		const skillHostPiDir = path.join(skillTemp, "host-pi");
+		const skillBridgeDir = path.join(skillTemp, "bridge");
+
+		fs.mkdirSync(skillWs, { recursive: true });
+		execFileSync("git", ["init"], { cwd: skillWs, stdio: "ignore" });
+		fs.mkdirSync(path.join(skillWs, ".pi", "skills", "native-ws-pi"), { recursive: true });
+		fs.mkdirSync(path.join(skillWs, ".agent", "skills", "ws-agent-skill"), { recursive: true });
+		fs.mkdirSync(path.join(skillWs, ".agents", "skills", "manual-check"), { recursive: true });
+		fs.mkdirSync(path.join(skillDataDir, "agent", "skills", "isolated-pi-skill"), { recursive: true });
+		fs.mkdirSync(skillHostPiDir, { recursive: true });
+		fs.mkdirSync(path.join(skillHostPiDir, "skills", "host-pi-skill"), { recursive: true });
+		fs.mkdirSync(path.join(skillAgyDir, "skills", "global-agy-skill"), { recursive: true });
+		fs.mkdirSync(path.join(skillAgyDir, "plugins", "sub-plug", "skills", "blocked-subagent"), { recursive: true });
+		fs.mkdirSync(path.join(skillAgyDir, "plugins", "mcp-plug", "skills", "blocked-mcp"), { recursive: true });
+		fs.mkdirSync(path.join(skillAgyDir, "plugins", "pi-partner", "skills", "pi-delegate"), { recursive: true });
+		fs.mkdirSync(path.join(skillBridgeDir, "conversations"), { recursive: true });
+
+		// Copy host Pi auth/models/settings
+		for (const fileName of ["auth.json", "models.json", "settings.json"]) {
+			fs.copyFileSync(path.join(hostPiDir, fileName), path.join(skillHostPiDir, fileName));
+		}
+
+		// Native Pi skills (MUST NEVER be scanned)
+		fs.writeFileSync(
+			path.join(skillWs, ".pi", "skills", "native-ws-pi", "SKILL.md"),
+			"---\nname: native-ws-pi\ndescription: Native Pi workspace skill MUST_NOT_LOAD\n---\nNative ws",
+		);
+		fs.writeFileSync(
+			path.join(skillDataDir, "agent", "skills", "isolated-pi-skill", "SKILL.md"),
+			"---\nname: isolated-pi-skill\ndescription: Isolated Pi agent skill MUST_NOT_LOAD\n---\nIsolated",
+		);
+		fs.writeFileSync(
+			path.join(skillHostPiDir, "skills", "host-pi-skill", "SKILL.md"),
+			"---\nname: host-pi-skill\ndescription: Host Pi skill MUST_NOT_LOAD\n---\nHost pi",
+		);
+
+		// Eligible Antigravity workspace + global skills + manual-only compatible skill
+		fs.writeFileSync(
+			path.join(skillWs, ".agent", "skills", "ws-agent-skill", "SKILL.md"),
+			"---\nname: ws-agent-skill\ndescription: Eligible workspace Antigravity skill OK\n---\nWS_AGENT_BODY_MARKER: use view_file and run_command.",
+		);
+		fs.writeFileSync(
+			path.join(skillWs, ".agents", "skills", "manual-check", "SKILL.md"),
+			"---\nname: manual-check\ndescription: Manual slash only check DISABLED_AUTO\ndisable-model-invocation: true\n---\nMANUAL_CHECK_BODY_MARKER: run targeted check.",
+		);
+		fs.writeFileSync(
+			path.join(skillAgyDir, "skills", "global-agy-skill", "SKILL.md"),
+			"---\nname: global-agy-skill\ndescription: Eligible global Antigravity skill OK\n---\nGLOBAL_AGY_BODY_MARKER",
+		);
+
+		// Incompatible Antigravity skills
+		fs.writeFileSync(
+			path.join(skillAgyDir, "plugins", "sub-plug", "plugin.json"),
+			JSON.stringify({ name: "sub-plug" }),
+		);
+		fs.writeFileSync(
+			path.join(skillAgyDir, "plugins", "sub-plug", "skills", "blocked-subagent", "SKILL.md"),
+			"---\nname: blocked-subagent\ndescription: Needs Antigravity subagent\n---\nCall invoke_subagent to delegate.",
+		);
+		fs.writeFileSync(
+			path.join(skillAgyDir, "plugins", "mcp-plug", "plugin.json"),
+			JSON.stringify({ name: "mcp-plug" }),
+		);
+		fs.writeFileSync(
+			path.join(skillAgyDir, "plugins", "mcp-plug", "mcp_config.json"),
+			JSON.stringify({ mcpServers: {} }),
+		);
+		fs.writeFileSync(
+			path.join(skillAgyDir, "plugins", "mcp-plug", "skills", "blocked-mcp", "SKILL.md"),
+			"---\nname: blocked-mcp\ndescription: Needs Figma MCP tool\n---\nBLOCKED_MCP_BODY_MARKER",
+		);
+		fs.writeFileSync(
+			path.join(skillAgyDir, "plugins", "pi-partner", "plugin.json"),
+			JSON.stringify({ name: "pi-partner" }),
+		);
+		fs.writeFileSync(
+			path.join(skillAgyDir, "plugins", "pi-partner", "skills", "pi-delegate", "SKILL.md"),
+			"---\nname: pi-delegate\ndescription: Self plugin delegation\n---\nSELF_DELEGATE_MARKER",
+		);
+
+		const bridgeRecord = {
+			conversationId: "conv-skills-e2e",
+			workspacePaths: [skillWs],
+			cwd: skillWs,
+			modelName: "gemini-4-neon",
+			updatedAt: new Date().toISOString(),
+		};
+		fs.writeFileSync(path.join(skillBridgeDir, "conversations", "conv-skills-e2e.json"), JSON.stringify(bridgeRecord));
+		fs.writeFileSync(path.join(skillBridgeDir, "latest.json"), JSON.stringify(bridgeRecord));
+
+		const prevHostPi = process.env.PI_PARTNER_HOST_PI_DIR;
+		const prevAgyCfg = process.env.PI_PARTNER_AGY_CONFIG_DIR;
+		const prevBridge = process.env.PI_PARTNER_BRIDGE_DIR;
+		const prevData = process.env.PI_PARTNER_DATA_DIR;
+
+		process.env.PI_PARTNER_HOST_PI_DIR = skillHostPiDir;
+		process.env.PI_PARTNER_AGY_CONFIG_DIR = skillAgyDir;
+		process.env.PI_PARTNER_BRIDGE_DIR = skillBridgeDir;
+		process.env.PI_PARTNER_DATA_DIR = skillDataDir;
+
+		const extractContentText = (content: unknown): string => {
+			if (typeof content === "string") return content;
+			if (Array.isArray(content)) {
+				return content
+					.map((part) =>
+						part && typeof part === "object" && "text" in part && typeof (part as { text?: unknown }).text === "string"
+							? (part as { text: string }).text
+							: JSON.stringify(part ?? ""),
+					)
+					.join("\n");
+			}
+			return JSON.stringify(content ?? "");
+		};
+		const sysText = (req: RecordedRequest) =>
+			req.messages
+				.filter((m) => m.role === "system")
+				.map((m) => extractContentText(m.content))
+				.join("\n");
+		const userTexts = (req: RecordedRequest) =>
+			req.messages
+				.filter((m) => m.role === "user")
+				.map((m) => extractContentText(m.content))
+				.join("\n");
+
+		const hub = new SessionHub();
+		let client: Client | undefined;
+		try {
+			// 1. Initial execute: only eligible Antigravity skills + alias hint appear in system prompt
+			const r1Start = mockServer.requests.length;
+			const run1 = await hub.execute({ conversationId: "conv-skills-e2e", cwd: skillWs, task: "Inspect skills" });
+			expect(run1.status).toBe("completed");
+			const s1 = sysText(mockServer.requests[r1Start]);
+			expect(s1).toContain("ws-agent-skill");
+			expect(s1).toContain("global-agy-skill");
+			expect(s1).toContain("Tool Compatibility Note for Loaded Antigravity Skills");
+			expect(s1).not.toContain("native-ws-pi");
+			expect(s1).not.toContain("isolated-pi-skill");
+			expect(s1).not.toContain("host-pi-skill");
+			expect(s1).not.toContain("manual-check");
+			expect(s1).not.toContain("blocked-subagent");
+			expect(s1).not.toContain("blocked-mcp");
+			expect(s1).not.toContain("pi-delegate");
+
+			// 2. Fingerprint hot reload when adding a new workspace Antigravity skill
+			const hotSkillDir = path.join(skillWs, ".agents", "skills", "ws-hot-reload");
+			fs.mkdirSync(hotSkillDir, { recursive: true });
+			fs.writeFileSync(
+				path.join(hotSkillDir, "SKILL.md"),
+				"---\nname: ws-hot-reload\ndescription: Added dynamically after startup\n---\nHot body",
+			);
+			const r2Start = mockServer.requests.length;
+			const run2 = await hub.execute({ conversationId: "conv-skills-e2e", cwd: skillWs, task: "Check hot reload" });
+			expect(run2.status).toBe("completed");
+			const s2 = sysText(mockServer.requests[r2Start]);
+			expect(s2).toContain("ws-hot-reload");
+			expect(s2).toContain("ws-agent-skill");
+
+			// 3. Explicit /skill:<name> expansion: allowed for eligible & disable-model-invocation, blocked for incompatible
+			const r3Start = mockServer.requests.length;
+			await hub.execute({
+				conversationId: "conv-skills-e2e",
+				cwd: skillWs,
+				task: "/skill:ws-agent-skill Please verify carefully",
+			});
+			const u3 = userTexts(mockServer.requests[r3Start]);
+			expect(u3).toContain('<skill name="ws-agent-skill"');
+			expect(u3).toContain("WS_AGENT_BODY_MARKER");
+			expect(u3).toContain("Please verify carefully");
+
+			const r4Start = mockServer.requests.length;
+			await hub.execute({
+				conversationId: "conv-skills-e2e",
+				cwd: skillWs,
+				task: "/skill:manual-check Execute manual workflow",
+			});
+			const u4 = userTexts(mockServer.requests[r4Start]);
+			expect(u4).toContain('<skill name="manual-check"');
+			expect(u4).toContain("MANUAL_CHECK_BODY_MARKER");
+			expect(u4).toContain("Execute manual workflow");
+
+			const r5Start = mockServer.requests.length;
+			await hub.execute({
+				conversationId: "conv-skills-e2e",
+				cwd: skillWs,
+				task: "/skill:blocked-mcp Should remain literal",
+			});
+			const u5 = userTexts(mockServer.requests[r5Start]);
+			expect(u5).not.toContain("BLOCKED_MCP_BODY_MARKER");
+			expect(u5).toContain("/skill:blocked-mcp Should remain literal");
+
+			// 4. Verify sessions(inspect) and monitor return accurate read-only skills snapshots over MCP stdio
+			const distServer = path.resolve(import.meta.dirname, "..", "dist", "mcp-server.mjs");
+			const transport = new StdioClientTransport({
+				command: "node",
+				args: [distServer],
+				env: {
+					...process.env,
+					PI_PARTNER_HOST_PI_DIR: skillHostPiDir,
+					PI_PARTNER_AGY_CONFIG_DIR: skillAgyDir,
+					PI_PARTNER_BRIDGE_DIR: skillBridgeDir,
+					PI_PARTNER_DATA_DIR: skillDataDir,
+					PI_PARTNER_UPDATE_API_BASE: mockServer.origin,
+				},
+			});
+			client = new Client({ name: "skills-e2e-client", version: "0.1.0" });
+			await client.connect(transport);
+
+			const inspectRes = await client.callTool({
+				name: "sessions",
+				arguments: { action: "inspect", conversationId: "conv-skills-e2e" },
+			});
+			const inspectSkills = (inspectRes.structuredContent as {
+				skills?: { loadedCount: number; excludedCount: number; totalCount: number; loaded: Array<{ name: string }>; excluded: Array<{ name: string; reason: string }> };
+			}).skills;
+			expect(inspectSkills?.loadedCount).toBe(3);
+			expect(inspectSkills?.excludedCount).toBe(4);
+			expect(inspectSkills?.totalCount).toBe(7);
+			expect(inspectSkills?.loaded.map((s) => s.name)).toEqual(["ws-hot-reload", "ws-agent-skill", "global-agy-skill"]);
+			expect(inspectSkills?.excluded.find((s) => s.name === "manual-check")?.reason).toBe("disable-model-invocation");
+			expect(inspectSkills?.excluded.find((s) => s.name === "blocked-subagent")?.reason).toBe("host-tool-dependency");
+			expect(inspectSkills?.excluded.find((s) => s.name === "blocked-mcp")?.reason).toBe("plugin-requires-mcp");
+			expect(inspectSkills?.excluded.find((s) => s.name === "pi-delegate")?.reason).toBe("self-plugin");
+
+			const monitorRes = await client.callTool({
+				name: "monitor",
+				arguments: { conversationId: "conv-skills-e2e" },
+			});
+			const monitorText = (monitorRes.content as Array<{ text: string }>)[0].text;
+			expect(monitorText).toContain("skills=3/7");
+			const monitorSkills = (monitorRes.structuredContent as { skills?: { loadedCount: number; totalCount: number } }).skills;
+			expect(monitorSkills?.loadedCount).toBe(3);
+			expect(monitorSkills?.totalCount).toBe(7);
+		} finally {
+			if (client) await client.close();
+			hub.disposeAll();
+			if (prevHostPi === undefined) delete process.env.PI_PARTNER_HOST_PI_DIR;
+			else process.env.PI_PARTNER_HOST_PI_DIR = prevHostPi;
+			if (prevAgyCfg === undefined) delete process.env.PI_PARTNER_AGY_CONFIG_DIR;
+			else process.env.PI_PARTNER_AGY_CONFIG_DIR = prevAgyCfg;
+			if (prevBridge === undefined) delete process.env.PI_PARTNER_BRIDGE_DIR;
+			else process.env.PI_PARTNER_BRIDGE_DIR = prevBridge;
+			if (prevData === undefined) delete process.env.PI_PARTNER_DATA_DIR;
+			else process.env.PI_PARTNER_DATA_DIR = prevData;
 		}
 	});
 });
