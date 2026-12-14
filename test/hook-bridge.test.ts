@@ -61,4 +61,230 @@ describe("hook-bridge.mjs", () => {
 		});
 		expect(preUpdate).toEqual({ decision: "allow" });
 	});
+
+	it("nudges once via PreInvocation after 4+ workspace edits while ignoring artifacts and never altering PostToolUse", () => {
+		const bridgeDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-partner-nudge-edits-"));
+		const artifactDir = "/tmp/brain/conv-edits";
+		const cid = "conv-edits";
+
+		expect(
+			runHook(bridgeDir, {
+				hookEventName: "PreInvocation",
+				conversationId: cid,
+				invocationNum: 0,
+				cwd: "/tmp/repo",
+				artifactDirectoryPath: artifactDir,
+			}),
+		).toEqual({});
+
+		// Artifact writes (4+) should not count toward workspace edit threshold
+		for (let i = 1; i <= 4; i++) {
+			const postArtifact = runHook(bridgeDir, {
+				hookEventName: "PostToolUse",
+				conversationId: cid,
+				cwd: "/tmp/repo",
+				artifactDirectoryPath: artifactDir,
+				toolCall: {
+					id: `a${i}`,
+					name: "write_to_file",
+					args: { TargetFile: `${artifactDir}/note-${i}.md` },
+				},
+			});
+			expect(postArtifact).toEqual({});
+		}
+		expect(
+			runHook(bridgeDir, {
+				hookEventName: "PreInvocation",
+				conversationId: cid,
+				invocationNum: 1,
+				cwd: "/tmp/repo",
+				artifactDirectoryPath: artifactDir,
+			}),
+		).toEqual({});
+
+		// 1..3 direct workspace edits must not trigger nudge
+		for (let i = 1; i <= 3; i++) {
+			const postEdit = runHook(bridgeDir, {
+				hookEventName: "PostToolUse",
+				conversationId: cid,
+				cwd: "/tmp/repo",
+				artifactDirectoryPath: artifactDir,
+				toolCall: {
+					id: `e${i}`,
+					name: "replace_file_content",
+					args: { TargetFile: `/tmp/repo/src/file-${i}.ts` },
+				},
+			});
+			expect(postEdit).toEqual({});
+			expect(postEdit).not.toHaveProperty("overwriteResult");
+
+			expect(
+				runHook(bridgeDir, {
+					hookEventName: "PreInvocation",
+					conversationId: cid,
+					invocationNum: i + 1,
+					cwd: "/tmp/repo",
+					artifactDirectoryPath: artifactDir,
+				}),
+			).toEqual({});
+		}
+
+		// 4th direct edit crosses threshold -> triggers one PreInvocation nudge
+		expect(
+			runHook(bridgeDir, {
+				hookEventName: "PostToolUse",
+				conversationId: cid,
+				cwd: "/tmp/repo",
+				artifactDirectoryPath: artifactDir,
+				toolCall: {
+					id: "e4",
+					name: "write_to_file",
+					args: { TargetFile: "src/file-4.ts" },
+				},
+			}),
+		).toEqual({});
+
+		const nudgeRes = runHook(bridgeDir, {
+			hookEventName: "PreInvocation",
+			conversationId: cid,
+			invocationNum: 5,
+			cwd: "/tmp/repo",
+			artifactDirectoryPath: artifactDir,
+		}) as { injectSteps?: Array<{ systemMessage?: { systemMessage?: string } }> };
+		expect(nudgeRes.injectSteps).toHaveLength(1);
+		const msg = nudgeRes.injectSteps?.[0]?.systemMessage?.systemMessage ?? "";
+		expect(msg).toContain("4 direct edits across 4 file(s)");
+		expect(msg).toContain("mcp_pi-partner_pi_execute");
+
+		// Idempotent within the same turn
+		expect(
+			runHook(bridgeDir, {
+				hookEventName: "PreInvocation",
+				conversationId: cid,
+				invocationNum: 6,
+				cwd: "/tmp/repo",
+				artifactDirectoryPath: artifactDir,
+			}),
+		).toEqual({});
+
+		// New turn (invocationNum: 0) resets state
+		expect(
+			runHook(bridgeDir, {
+				hookEventName: "PreInvocation",
+				conversationId: cid,
+				invocationNum: 0,
+				cwd: "/tmp/repo",
+				artifactDirectoryPath: artifactDir,
+			}),
+		).toEqual({});
+		expect(
+			runHook(bridgeDir, {
+				hookEventName: "PreInvocation",
+				conversationId: cid,
+				invocationNum: 1,
+				cwd: "/tmp/repo",
+				artifactDirectoryPath: artifactDir,
+			}),
+		).toEqual({});
+	});
+
+	it("tracks edit-verify-fail loops accurately and suppresses nudges after calling pi_execute", () => {
+		const bridgeDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-partner-nudge-loops-"));
+		const cid = "conv-loops";
+
+		runHook(bridgeDir, { hookEventName: "PreInvocation", conversationId: cid, invocationNum: 0, cwd: "/tmp/repo" });
+
+		// Edit -> failed command (loop 1) -> second consecutive failed command without edit (still loop 1)
+		runHook(bridgeDir, {
+			hookEventName: "PostToolUse",
+			conversationId: cid,
+			cwd: "/tmp/repo",
+			toolCall: { id: "e1", name: "edit_file", args: { Path: "/tmp/repo/a.ts" } },
+		});
+		runHook(bridgeDir, {
+			hookEventName: "PostToolUse",
+			conversationId: cid,
+			cwd: "/tmp/repo",
+			error: "exit status 1",
+			toolCall: { id: "c1", name: "run_command", args: { CommandLine: "npm test" } },
+		});
+		runHook(bridgeDir, {
+			hookEventName: "PostToolUse",
+			conversationId: cid,
+			cwd: "/tmp/repo",
+			error: "exit status 1",
+			toolCall: { id: "c2", name: "run_command", args: { CommandLine: "npm test" } },
+		});
+		expect(
+			runHook(bridgeDir, { hookEventName: "PreInvocation", conversationId: cid, invocationNum: 1, cwd: "/tmp/repo" }),
+		).toEqual({});
+
+		// Edit -> successful command clears hadEditSinceLastCmd (no new fix loop)
+		runHook(bridgeDir, {
+			hookEventName: "PostToolUse",
+			conversationId: cid,
+			cwd: "/tmp/repo",
+			toolCall: { id: "e2", name: "edit_file", args: { Path: "/tmp/repo/a.ts" } },
+		});
+		runHook(bridgeDir, {
+			hookEventName: "PostToolUse",
+			conversationId: cid,
+			cwd: "/tmp/repo",
+			toolCall: { id: "c3", name: "run_command", args: { CommandLine: "npm test" } },
+		});
+		runHook(bridgeDir, {
+			hookEventName: "PostToolUse",
+			conversationId: cid,
+			cwd: "/tmp/repo",
+			error: "exit status 1",
+			toolCall: { id: "c4", name: "run_command", args: { CommandLine: "npm test" } },
+		});
+		expect(
+			runHook(bridgeDir, { hookEventName: "PreInvocation", conversationId: cid, invocationNum: 2, cwd: "/tmp/repo" }),
+		).toEqual({});
+
+		// Edit -> failed command (loop 2) triggers nudge even with only 3 edits
+		runHook(bridgeDir, {
+			hookEventName: "PostToolUse",
+			conversationId: cid,
+			cwd: "/tmp/repo",
+			toolCall: { id: "e3", name: "edit_file", args: { Path: "/tmp/repo/a.ts" } },
+		});
+		runHook(bridgeDir, {
+			hookEventName: "PostToolUse",
+			conversationId: cid,
+			cwd: "/tmp/repo",
+			error: "exit status 1",
+			toolCall: { id: "c5", name: "run_command", args: { CommandLine: "npm test" } },
+		});
+
+		const loopNudge = runHook(bridgeDir, {
+			hookEventName: "PreInvocation",
+			conversationId: cid,
+			invocationNum: 3,
+			cwd: "/tmp/repo",
+		}) as { injectSteps?: Array<{ systemMessage?: { systemMessage?: string } }> };
+		expect(loopNudge.injectSteps).toHaveLength(1);
+		expect(loopNudge.injectSteps?.[0]?.systemMessage?.systemMessage).toContain("2 edit-verify-fail loop(s)");
+
+		// New turn: calling pi_execute early suppresses nudges even if 4+ direct edits happen afterwards
+		runHook(bridgeDir, { hookEventName: "PreInvocation", conversationId: cid, invocationNum: 0, cwd: "/tmp/repo" });
+		runHook(bridgeDir, {
+			hookEventName: "PreToolUse",
+			conversationId: cid,
+			cwd: "/tmp/repo",
+			toolCall: { id: "x1", name: "mcp_pi-partner_pi_execute", args: { task: "Implement feature" } },
+		});
+		for (let i = 1; i <= 5; i++) {
+			runHook(bridgeDir, {
+				hookEventName: "PostToolUse",
+				conversationId: cid,
+				cwd: "/tmp/repo",
+				toolCall: { id: `se${i}`, name: "write_file", args: { Path: `/tmp/repo/f${i}.ts` } },
+			});
+		}
+		expect(
+			runHook(bridgeDir, { hookEventName: "PreInvocation", conversationId: cid, invocationNum: 1, cwd: "/tmp/repo" }),
+		).toEqual({});
+	});
 });

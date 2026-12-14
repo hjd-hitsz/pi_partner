@@ -19,7 +19,8 @@ const server = new McpServer(
 	{
 		instructions: [
 			"Pi Partner delegates workspace coding, refactoring, bug fixes, test creation, and build/test verification to the user's configured local Pi Coding Agent models.",
-			"- For workspace edits or build/test loops, delegate via `execute` (`mcp_pi-partner_pi_execute`) rather than editing files directly (load the `pi-delegate` skill for structured complex tasks).",
+			"- Handle pure Q&A and small deterministic edits (1–3 tool calls, or whenever the exact file content or diff is already known) directly using built-in tools—never use `execute` as a verbatim file-writing proxy.",
+			"- Delegate substantial coding tasks (multi-file features, refactoring, boilerplate/test generation, batch edits, or iterative edit -> build/test -> fix loops) via `execute` (`mcp_pi-partner_pi_execute`) using a contract of goal, constraints, and verification commands (load `pi-delegate` for structured complex tasks).",
 			"- `execute` runs automatically as a native Antigravity background task until full completion: omit `mode` and `waitSeconds`, call `monitor` (`mcp_pi-partner_pi_monitor`) once immediately in the same turn to open/refresh the live right-hand Side Panel (`aux_pane`), then end your turn and wait for automatic wakeup. NEVER use timers (`schedule`) or loops to poll `status`.",
 			"- Use `steer`, `abort`, or `status` only when the user explicitly asks to redirect, cancel, or inspect an active run.",
 			"- Use `monitor`, `models`, or `sessions` (or load the `pi-monitor` skill) when the user asks to open the dashboard, switch local models/thinking levels, inspect synced context, manage sessions, or check plugin updates.",

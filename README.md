@@ -14,8 +14,8 @@
 ## Architecture
 
 ```text
-Antigravity (Gemini Planner / pi-partner Read-Only Agent)
-  ├── hooks.json (scripts/hook-bridge.mjs) ──▶ ~/.pi-partner/bridge/
+Antigravity (Gemini Planner / pi-partner Agent)
+  ├── hooks.json (scripts/hook-bridge.mjs) ──▶ ~/.pi-partner/bridge/ (session sync + non-blocking loop nudge)
   ├── rules/AGENTS.md & agents/pi-partner.md
   └── mcp_config.json (dist/mcp-server.mjs, execute background: "always", monitor background: "off", timeoutSeconds: -1)
         ├── Translator (transcript.jsonl + artifacts ──▶ Pi User/Assistant/ToolResult)
@@ -74,7 +74,7 @@ The plugin installs enabled immediately with zero configuration prompts.
 | `models` | No | `list` models (with optional `includeDisabled`), `set_default` global model/thinking level, `set` or `use_default` per-conversation override, or `set_enabled` to toggle which models are enabled. |
 | `update` | No | Dashboard helper (`visibility: ["app"]`): `check` GitHub Releases or `install` a SHA-256 verified release archive. |
 
-- **Bundled Read-Only Primary Agent (`agents/pi-partner.md`)**: Select **Pi Partner** as the primary conversation agent in Antigravity App, `/agents` in CLI, or `agy --agent pi-partner` to enforce strict read-only planning & review (local `write_file`/`edit_file` tools are omitted so all edits route cleanly through `mcp_pi-partner_pi_execute`).
+- **Bundled Collaborative Primary Agent (`agents/pi-partner.md`)**: Select **Pi Partner** as the primary conversation agent in Antigravity App, `/agents` in CLI, or `agy --agent pi-partner`; uses prompt-first routing so pure Q&A and quick deterministic edits (1–3 steps or already-known code) run directly without using Pi as a copy-paste proxy, while substantial multi-step coding and build/test loops route by contract through `mcp_pi-partner_pi_execute` backed by a non-blocking `PostToolUse` + `PreInvocation` soft nudge in `hooks.json`.
 - **Slash commands**: `/pi-delegate` and `/pi-monitor`.
 
 ## Upgrading in Antigravity & Releases

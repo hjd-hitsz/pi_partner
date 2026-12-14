@@ -12,9 +12,14 @@ export function registerExecutionTools(server: McpServer, hub: SessionHub): void
 		{
 			title: "Execute in Pi Partner",
 			description:
-				"Sync active Antigravity context into Pi SessionManager and execute a coding task with the user's configured Pi model. Runs automatically as a native background task until completion—call `monitor` once in the same turn to open the right-hand live dashboard, do NOT set timers or poll status, and yield the turn to wait for automatic wakeup.",
+				"Sync active Antigravity context into Pi SessionManager and execute a substantial coding, refactoring, or build/test verification task with the user's configured Pi model (avoid delegating trivial single-file writes whose exact content is already known). Runs automatically as a native background task until completion—call `monitor` once in the same turn to open the right-hand live dashboard, do NOT set timers or poll status, and yield the turn to wait for automatic wakeup.",
 			inputSchema: {
-				task: z.string().min(1).describe("Scoped implementation or verification prompt for Pi"),
+				task: z
+					.string()
+					.min(1)
+					.describe(
+						"Contract prompt for Pi specifying functional goal, target files/boundaries, constraints, and verification commands (avoid pasting full verbatim file contents for trivial writes)",
+					),
 				conversationId: z.string().optional().describe("Antigravity conversation UUID (auto-injected by hook)"),
 				cwd: z.string().optional().describe("Workspace directory override"),
 				mode: z

@@ -1241,9 +1241,11 @@ function registerExecutionTools(server2, hub2) {
     "execute",
     {
       title: "Execute in Pi Partner",
-      description: "Sync active Antigravity context into Pi SessionManager and execute a coding task with the user's configured Pi model. Runs automatically as a native background task until completion\u2014call `monitor` once in the same turn to open the right-hand live dashboard, do NOT set timers or poll status, and yield the turn to wait for automatic wakeup.",
+      description: "Sync active Antigravity context into Pi SessionManager and execute a substantial coding, refactoring, or build/test verification task with the user's configured Pi model (avoid delegating trivial single-file writes whose exact content is already known). Runs automatically as a native background task until completion\u2014call `monitor` once in the same turn to open the right-hand live dashboard, do NOT set timers or poll status, and yield the turn to wait for automatic wakeup.",
       inputSchema: {
-        task: z2.string().min(1).describe("Scoped implementation or verification prompt for Pi"),
+        task: z2.string().min(1).describe(
+          "Contract prompt for Pi specifying functional goal, target files/boundaries, constraints, and verification commands (avoid pasting full verbatim file contents for trivial writes)"
+        ),
         conversationId: z2.string().optional().describe("Antigravity conversation UUID (auto-injected by hook)"),
         cwd: z2.string().optional().describe("Workspace directory override"),
         mode: z2.enum(["sync", "async"]).optional().describe(
@@ -4113,7 +4115,8 @@ var server = new McpServer(
   {
     instructions: [
       "Pi Partner delegates workspace coding, refactoring, bug fixes, test creation, and build/test verification to the user's configured local Pi Coding Agent models.",
-      "- For workspace edits or build/test loops, delegate via `execute` (`mcp_pi-partner_pi_execute`) rather than editing files directly (load the `pi-delegate` skill for structured complex tasks).",
+      "- Handle pure Q&A and small deterministic edits (1\u20133 tool calls, or whenever the exact file content or diff is already known) directly using built-in tools\u2014never use `execute` as a verbatim file-writing proxy.",
+      "- Delegate substantial coding tasks (multi-file features, refactoring, boilerplate/test generation, batch edits, or iterative edit -> build/test -> fix loops) via `execute` (`mcp_pi-partner_pi_execute`) using a contract of goal, constraints, and verification commands (load `pi-delegate` for structured complex tasks).",
       "- `execute` runs automatically as a native Antigravity background task until full completion: omit `mode` and `waitSeconds`, call `monitor` (`mcp_pi-partner_pi_monitor`) once immediately in the same turn to open/refresh the live right-hand Side Panel (`aux_pane`), then end your turn and wait for automatic wakeup. NEVER use timers (`schedule`) or loops to poll `status`.",
       "- Use `steer`, `abort`, or `status` only when the user explicitly asks to redirect, cancel, or inspect an active run.",
       "- Use `monitor`, `models`, or `sessions` (or load the `pi-monitor` skill) when the user asks to open the dashboard, switch local models/thinking levels, inspect synced context, manage sessions, or check plugin updates."

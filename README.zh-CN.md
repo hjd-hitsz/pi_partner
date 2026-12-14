@@ -61,7 +61,7 @@ agy plugin install .tmp/release/pi-partner
 | `models` | 否 | 列出模型（`list`，支持 `includeDisabled` 与各模型实际思考档位）、设置全局默认模型与思考深度（`set_default`）、设置或清除单对话覆盖（`set` / `use_default`），或启用/停用模型（`set_enabled`） |
 | `update` | 否 | 面向控制面板（`visibility: ["app"]`）：检查 GitHub Release（`check`）或下载校验 SHA-256 并原子升级插件（`install`） |
 
-- **内置只读规划主代理（`agents/pi-partner.md`）**：可在 Antigravity App 会话代理选择器、CLI `/agents` 或 `agy --agent pi-partner` 中选为对话主代理；该代理物理移除了本地 `write_file`/`edit_file` 工具，从能力边界上确保所有修改 100% 委派给 `mcp_pi-partner_pi_execute`。
+- **内置协作规划主代理（`agents/pi-partner.md`）**：可在 Antigravity App 会话代理选择器、CLI `/agents` 或 `agy --agent pi-partner` 中选为对话主代理；采用提示词优先分流策略——纯问答及 1–3 步可直出的短改动直接本地完成（不拿执行器当写文件代理），实质性多文件实现、重构与编译测试闭环按契约委派给 `mcp_pi-partner_pi_execute`，并由 `hooks.json`（`PostToolUse` + `PreInvocation`）在陷入多轮直改/试错循环时发出非阻塞软提醒。
 - **斜杠命令**：`/pi-delegate`、`/pi-monitor`。
 
 ## 在 Antigravity 中升级与发版
