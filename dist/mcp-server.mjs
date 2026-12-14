@@ -484,9 +484,15 @@ async function httpGet(rawUrl, opts) {
             socket.unshift(head);
           }
           resetIdle();
+          const tunneledHeaders = {
+            ...reqHeaders,
+            Host: targetUrl.host
+          };
           const tunneledReq = https.request(targetUrl, {
             method: "GET",
-            headers: reqHeaders,
+            defaultPort: 443,
+            port: Number(targetPort),
+            headers: tunneledHeaders,
             createConnection: () => tls.connect({
               socket,
               servername: net.isIP(targetHost) !== 0 ? void 0 : targetHost,

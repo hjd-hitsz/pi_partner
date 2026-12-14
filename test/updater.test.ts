@@ -6,6 +6,7 @@ import https from "node:https";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import tls from "node:tls";
 import type { App } from "@modelcontextprotocol/ext-apps";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
@@ -878,6 +879,153 @@ describe("updater proxy resolution, HTTPS CONNECT tunneling, and idle timeouts",
 					env: { HTTPS_PROXY: `http://bad:creds@127.0.0.1:${proxyPort}` },
 				}),
 			).rejects.toThrow(/407/);
+		} finally {
+			for (const sock of tunnelSockets) {
+				sock.destroy();
+			}
+			tunnelSockets.clear();
+			connectProxy.closeAllConnections?.();
+			httpsServer.closeAllConnections?.();
+			await new Promise<void>((resolve) => connectProxy.close(() => resolve()));
+			await new Promise<void>((resolve) => httpsServer.close(() => resolve()));
+			fs.rmSync(certDir, { recursive: true, force: true });
+		}
+	});
+
+	it("sends canonical Host header without :80 and uses the CONNECT tunnel for default-port HTTPS URLs", async () => {
+		const certDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-partner-tls-host-"));
+		const keyPath = path.join(certDir, "key.pem");
+		const certPath = path.join(certDir, "cert.pem");
+		execFileSync(
+			"openssl",
+			[
+				"req",
+				"-x509",
+				"-newkey",
+				"rsa:2048",
+				"-nodes",
+				"-keyout",
+				keyPath,
+				"-out",
+				certPath,
+				"-days",
+				"1",
+				"-subj",
+				"/CN=api.github.test",
+				"-addext",
+				"subjectAltName=DNS:api.github.test,IP:127.0.0.1",
+			],
+			{ stdio: "pipe" },
+		);
+		const keyPem = fs.readFileSync(keyPath);
+		const certPem = fs.readFileSync(certPath);
+
+		const receivedRequests: Array<{ url: string | undefined; host: string | undefined; servername: string | false | null | undefined }> = [];
+		const httpsServer = https.createServer({ key: keyPem, cert: certPem }, (req, res) => {
+			const tlsSock = req.socket as tls.TLSSocket;
+			receivedRequests.push({
+				url: req.url,
+				host: req.headers.host,
+				servername: tlsSock.servername,
+			});
+			if (req.url?.startsWith("/repos/") && req.headers.host !== "api.github.test") {
+				res.writeHead(400, { "Content-Type": "text/plain" });
+				res.end("Bad request");
+				return;
+			}
+			res.writeHead(200, { "Content-Type": "application/json" });
+			res.end(JSON.stringify({ ok: true, host: req.headers.host }));
+		});
+		await new Promise<void>((resolve) => httpsServer.listen(0, "127.0.0.1", () => resolve()));
+		const httpsPort = (httpsServer.address() as { port: number }).port;
+
+		const connectTargets: string[] = [];
+		const tunnelSockets = new Set<net.Socket>();
+		const connectProxy = http.createServer((_req, res) => {
+			res.writeHead(405).end();
+		});
+		connectProxy.on("connect", (req, clientSocket, head) => {
+			const cSock = clientSocket as net.Socket;
+			tunnelSockets.add(cSock);
+			cSock.once("close", () => tunnelSockets.delete(cSock));
+
+			const authority = req.url || "";
+			connectTargets.push(authority);
+			if (authority !== "api.github.test:443" && authority !== `127.0.0.1:${httpsPort}`) {
+				cSock.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+				cSock.destroy();
+				return;
+			}
+
+			const upstream = net.connect(httpsPort, "127.0.0.1", () => {
+				cSock.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+				if (head.length > 0) upstream.write(head);
+				upstream.pipe(cSock);
+				cSock.pipe(upstream);
+			});
+			tunnelSockets.add(upstream);
+			upstream.once("close", () => tunnelSockets.delete(upstream));
+			const closeBoth = () => {
+				upstream.destroy();
+				cSock.destroy();
+			};
+			upstream.on("error", closeBoth);
+			cSock.on("error", closeBoth);
+			upstream.on("close", () => cSock.destroy());
+			cSock.on("close", () => upstream.destroy());
+		});
+		await new Promise<void>((resolve) => connectProxy.listen(0, "127.0.0.1", () => resolve()));
+		const proxyPort = (connectProxy.address() as { port: number }).port;
+
+		try {
+			const proxyEnv = { HTTPS_PROXY: `http://127.0.0.1:${proxyPort}` };
+
+			// 1. Default HTTPS port (omitted in URL) must send Host: api.github.test (not :80) and go via CONNECT
+			const resDefault = await httpGet("https://api.github.test/repos/hjd-hitsz/pi_partner/releases/latest", {
+				timeoutMs: 10_000,
+				maxBytes: 1024 * 1024,
+				tlsCa: certPem,
+				env: proxyEnv,
+			});
+			expect(resDefault.status).toBe(200);
+			expect(JSON.parse(resDefault.body.toString("utf8"))).toEqual({ ok: true, host: "api.github.test" });
+			expect(connectTargets[0]).toBe("api.github.test:443");
+			expect(receivedRequests[0]).toEqual({
+				url: "/repos/hjd-hitsz/pi_partner/releases/latest",
+				host: "api.github.test",
+				servername: "api.github.test",
+			});
+
+			// 2. Explicit :443 port must also omit :443 in Host header
+			const resExplicit443 = await httpGet("https://api.github.test:443/repos/hjd-hitsz/pi_partner/releases/latest", {
+				timeoutMs: 10_000,
+				maxBytes: 1024 * 1024,
+				tlsCa: certPem,
+				env: proxyEnv,
+			});
+			expect(resExplicit443.status).toBe(200);
+			expect(JSON.parse(resExplicit443.body.toString("utf8"))).toEqual({ ok: true, host: "api.github.test" });
+			expect(connectTargets[1]).toBe("api.github.test:443");
+			expect(receivedRequests[1]).toEqual({
+				url: "/repos/hjd-hitsz/pi_partner/releases/latest",
+				host: "api.github.test",
+				servername: "api.github.test",
+			});
+
+			// 3. Explicit non-default port must retain :port in Host header
+			const resCustomPort = await httpGet(`https://127.0.0.1:${httpsPort}/hello`, {
+				timeoutMs: 10_000,
+				maxBytes: 1024 * 1024,
+				tlsCa: certPem,
+				env: proxyEnv,
+			});
+			expect(resCustomPort.status).toBe(200);
+			expect(JSON.parse(resCustomPort.body.toString("utf8"))).toEqual({ ok: true, host: `127.0.0.1:${httpsPort}` });
+			expect(connectTargets[2]).toBe(`127.0.0.1:${httpsPort}`);
+			expect(receivedRequests[2]).toMatchObject({
+				url: "/hello",
+				host: `127.0.0.1:${httpsPort}`,
+			});
 		} finally {
 			for (const sock of tunnelSockets) {
 				sock.destroy();

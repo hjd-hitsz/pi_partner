@@ -528,9 +528,21 @@ export async function httpGet(rawUrl: string | URL, opts: UpdaterHttpOptions): P
 					}
 					resetIdle();
 
+					const tunneledHeaders: Record<string, string> = {
+						...reqHeaders,
+						Host: targetUrl.host,
+					};
+					// Do NOT set `agent: false` here: in Node's ClientRequest, `agent: false`
+					// instantiates `new https.Agent()` and takes `agent.addRequest(...)`, which
+					// ignores `createConnection` and bypasses the CONNECT proxy tunnel. Because
+					// `this.agent` is undefined when using `createConnection`, set `defaultPort: 443`
+					// and `Host: targetUrl.host` so default-port HTTPS URLs don't fall back to
+					// port 80 and emit `Host: <hostname>:80` (which GitHub rejects with HTTP 400).
 					const tunneledReq = https.request(targetUrl, {
 						method: "GET",
-						headers: reqHeaders,
+						defaultPort: 443,
+						port: Number(targetPort),
+						headers: tunneledHeaders,
 						createConnection: () =>
 							tls.connect({
 								socket,
