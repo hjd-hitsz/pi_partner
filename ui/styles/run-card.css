@@ -48,3 +48,9 @@ body.page-card {
 .trace-disclosure .step-timeline {
 	margin-top: 8px;
 }
+
+.card-body-stack {
+	display: flex;
+	flex-direction: column;
+	gap: 10px;
+}

@@ -45,8 +45,8 @@ function renderModelRow(m: ModelInfo, s: DashboardState, busy: boolean): string 
 	`;
 }
 
-export function renderModelsTab(s: DashboardState): string {
-	const { lang, initialLoaded, allModels, enabledCount, totalCount, defaultModel, defaultSource, defaultThinkingLevel, draftDefaultModel, draftDefaultThinking, modelSearch, modelFilter, busyAction } = s;
+export function renderModelsTop(s: DashboardState): string {
+	const { lang, initialLoaded, allModels, enabledCount, defaultModel, defaultSource, defaultThinkingLevel, draftDefaultModel, draftDefaultThinking, busyAction } = s;
 
 	if (!initialLoaded && allModels.length === 0) {
 		return `
@@ -89,19 +89,6 @@ export function renderModelsTab(s: DashboardState): string {
 		Boolean(enabledModels.length) &&
 		(draftDefaultModel !== (defaultModel ?? "") || draftDefaultThinking !== defaultThinkingLevel);
 	const busy = busyAction === "toggleModels" || busyAction === "saveDefault";
-
-	const filtered = getFilteredModels(s);
-	const disabledCount = Math.max(0, allModels.length - enabledCount);
-	const canEnableAny = filtered.some((m) => !m.enabled);
-	const canDisableAny = filtered.some((m) => m.enabled);
-
-	const byProvider = new Map<string, ModelInfo[]>();
-	for (const m of filtered) {
-		const list = byProvider.get(m.provider);
-		if (list) list.push(m);
-		else byProvider.set(m.provider, [m]);
-	}
-	const providers = [...byProvider.keys()].sort();
 
 	return `
 		${
@@ -160,62 +147,78 @@ export function renderModelsTab(s: DashboardState): string {
 				}
 			</div>
 		</section>
-
-		<section class="surface-card">
-			<div class="section-head">
-				<h2 class="section-title">${icons.sliders()}<span>${esc(t(lang, "models.summaryTitle"))}</span></h2>
-				<span class="meta-chip num">${esc(t(lang, "models.enabledCount", { enabled: enabledCount, total: totalCount }))}</span>
-			</div>
-			<div class="model-toolbar">
-				<div class="model-search-wrap">
-					${icons.search()}
-					<input id="model-search-input" class="model-search-input" type="search" value="${esc(modelSearch)}" aria-label="${esc(t(lang, "models.searchAriaLabel"))}" placeholder="${esc(t(lang, "models.searchPlaceholder"))}" />
-				</div>
-				<div class="model-toolbar-row">
-					<div class="segmented" role="group" aria-label="${esc(t(lang, "models.filterGroupAriaLabel"))}">
-						<button type="button" id="filter-all-btn" class="seg-btn ${modelFilter === "all" ? "active" : ""}" aria-pressed="${modelFilter === "all"}">${esc(t(lang, "models.filterAll", { count: allModels.length }))}</button>
-						<button type="button" id="filter-enabled-btn" class="seg-btn ${modelFilter === "enabled" ? "active" : ""}" aria-pressed="${modelFilter === "enabled"}">${esc(t(lang, "models.filterEnabled", { count: enabledCount }))}</button>
-						<button type="button" id="filter-disabled-btn" class="seg-btn ${modelFilter === "disabled" ? "active" : ""}" aria-pressed="${modelFilter === "disabled"}">${esc(t(lang, "models.filterDisabled", { count: disabledCount }))}</button>
-					</div>
-					<div class="btn-group">
-						<button type="button" id="bulk-enable-btn" class="btn btn-xs" ${!canEnableAny || busy ? "disabled" : ""}>${esc(t(lang, "models.enableAll"))}</button>
-						<button type="button" id="bulk-disable-btn" class="btn btn-xs" ${!canDisableAny || busy ? "disabled" : ""}>${esc(t(lang, "models.disableAll"))}</button>
-					</div>
-				</div>
-			</div>
-		</section>
-
-		${
-			filtered.length === 0
-				? `<section class="empty-state">
-					<p class="empty-desc">${esc(t(lang, "models.noMatches"))}</p>
-					<button type="button" id="clear-model-filter-btn" class="btn btn-sm">${esc(t(lang, "models.clearFilter"))}</button>
-				</section>`
-				: providers
-						.map((provider) => {
-							const list = byProvider.get(provider)!;
-							const provEnabled = list.filter((m) => m.enabled).length;
-							const provCanEnable = list.some((m) => !m.enabled);
-							const provCanDisable = list.some((m) => m.enabled);
-							return `
-								<section class="surface-card">
-									<div class="section-head">
-										<div class="btn-group">
-											<span class="mono" style="font-weight:600">${esc(provider)}</span>
-											<span class="tab-count num">${esc(t(lang, "models.providerCount", { enabled: provEnabled, total: list.length }))}</span>
-										</div>
-										<div class="btn-group">
-											<button type="button" class="btn btn-xs provider-enable-btn" data-provider="${esc(provider)}" ${!provCanEnable || busy ? "disabled" : ""}>${esc(t(lang, "models.enableAll"))}</button>
-											<button type="button" class="btn btn-xs provider-disable-btn" data-provider="${esc(provider)}" ${!provCanDisable || busy ? "disabled" : ""}>${esc(t(lang, "models.disableAll"))}</button>
-										</div>
-									</div>
-									<div class="model-list">
-										${list.map((m) => renderModelRow(m, s, busy)).join("")}
-									</div>
-								</section>
-							`;
-						})
-						.join("")
-		}
 	`;
+}
+
+export function renderModelsToolbarRow(s: DashboardState): string {
+	const { lang, allModels, enabledCount, modelFilter, busyAction } = s;
+	if (allModels.length === 0) return "";
+
+	const busy = busyAction === "toggleModels" || busyAction === "saveDefault";
+	const filtered = getFilteredModels(s);
+	const disabledCount = Math.max(0, allModels.length - enabledCount);
+	const canEnableAny = filtered.some((m) => !m.enabled);
+	const canDisableAny = filtered.some((m) => m.enabled);
+
+	return `
+		<div class="segmented" role="group" aria-label="${esc(t(lang, "models.filterGroupAriaLabel"))}">
+			<button type="button" id="filter-all-btn" class="seg-btn ${modelFilter === "all" ? "active" : ""}" aria-pressed="${modelFilter === "all"}">${esc(t(lang, "models.filterAll", { count: allModels.length }))}</button>
+			<button type="button" id="filter-enabled-btn" class="seg-btn ${modelFilter === "enabled" ? "active" : ""}" aria-pressed="${modelFilter === "enabled"}">${esc(t(lang, "models.filterEnabled", { count: enabledCount }))}</button>
+			<button type="button" id="filter-disabled-btn" class="seg-btn ${modelFilter === "disabled" ? "active" : ""}" aria-pressed="${modelFilter === "disabled"}">${esc(t(lang, "models.filterDisabled", { count: disabledCount }))}</button>
+		</div>
+		<div class="btn-group">
+			<button type="button" id="bulk-enable-btn" class="btn btn-xs" ${!canEnableAny || busy ? "disabled" : ""}>${esc(t(lang, "models.enableAll"))}</button>
+			<button type="button" id="bulk-disable-btn" class="btn btn-xs" ${!canDisableAny || busy ? "disabled" : ""}>${esc(t(lang, "models.disableAll"))}</button>
+		</div>
+	`;
+}
+
+export function renderModelsList(s: DashboardState): string {
+	const { lang, allModels, busyAction } = s;
+	if (allModels.length === 0) return "";
+
+	const busy = busyAction === "toggleModels" || busyAction === "saveDefault";
+	const filtered = getFilteredModels(s);
+	if (filtered.length === 0) {
+		return `
+			<section class="empty-state">
+				<p class="empty-desc">${esc(t(lang, "models.noMatches"))}</p>
+				<button type="button" id="clear-model-filter-btn" class="btn btn-sm">${esc(t(lang, "models.clearFilter"))}</button>
+			</section>
+		`;
+	}
+
+	const byProvider = new Map<string, ModelInfo[]>();
+	for (const m of filtered) {
+		const list = byProvider.get(m.provider);
+		if (list) list.push(m);
+		else byProvider.set(m.provider, [m]);
+	}
+	const providers = [...byProvider.keys()].sort();
+
+	return providers
+		.map((provider) => {
+			const list = byProvider.get(provider)!;
+			const provEnabled = list.filter((m) => m.enabled).length;
+			const provCanEnable = list.some((m) => !m.enabled);
+			const provCanDisable = list.some((m) => m.enabled);
+			return `
+				<section class="surface-card">
+					<div class="section-head">
+						<div class="btn-group">
+							<span class="mono" style="font-weight:600">${esc(provider)}</span>
+							<span class="tab-count num">${esc(t(lang, "models.providerCount", { enabled: provEnabled, total: list.length }))}</span>
+						</div>
+						<div class="btn-group">
+							<button type="button" class="btn btn-xs provider-enable-btn" data-provider="${esc(provider)}" ${!provCanEnable || busy ? "disabled" : ""}>${esc(t(lang, "models.enableAll"))}</button>
+							<button type="button" class="btn btn-xs provider-disable-btn" data-provider="${esc(provider)}" ${!provCanDisable || busy ? "disabled" : ""}>${esc(t(lang, "models.disableAll"))}</button>
+						</div>
+					</div>
+					<div class="model-list">
+						${list.map((m) => renderModelRow(m, s, busy)).join("")}
+					</div>
+				</section>
+			`;
+		})
+		.join("");
 }

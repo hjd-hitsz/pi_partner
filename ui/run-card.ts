@@ -13,11 +13,13 @@ import {
 } from "./shared/components.js";
 import { applyHostTheme, captureFocusSnapshot, copyToClipboard, esc, extractToolError, restoreFocusSnapshot } from "./shared/dom.js";
 import { splitModelLabel } from "./shared/format.js";
+import { bindImeInput, createImeGuard } from "./shared/ime.js";
 
 declare const __PI_PARTNER_VERSION__: string;
 
 const root = document.getElementById("app")!;
 const app = new App({ name: "pi-partner-card", version: __PI_PARTNER_VERSION__ });
+const steerIme = createImeGuard();
 
 let lang: Lang = getInitialLang();
 let currentRun: RunState | undefined;
@@ -34,6 +36,15 @@ let busyAction: "steer" | "abort" | null = null;
 let cardError: string | null = null;
 let copiedKey: "task" | "output" | null = null;
 let copiedTimer: number | undefined;
+
+let shellMounted = false;
+let cardBodyEl!: HTMLElement;
+let steerFormEl!: HTMLFormElement;
+let steerInputEl!: HTMLInputElement;
+let steerSubmitBtnEl!: HTMLButtonElement;
+let abortBtnEl!: HTMLButtonElement;
+let lastSteerSubmitKey = "";
+let lastAbortKey = "";
 
 async function handleCopy(text: string, key: "task" | "output") {
 	if (!(await copyToClipboard(text))) return;
@@ -53,11 +64,99 @@ function setLanguage(next: Lang) {
 	render();
 }
 
-function bindEvents(r: RunState) {
+async function submitSteer() {
+	const msg = steerDraft.trim();
+	if (!msg || !currentRun) return;
+	cardError = null;
+	busyAction = "steer";
+	render();
+	try {
+		const res = await app.callServerTool({
+			name: "steer",
+			arguments: { conversationId: currentRun.conversationId, message: msg, delivery: "steer" },
+		});
+		const errMsg = extractToolError(res);
+		if (errMsg) throw new Error(errMsg);
+		steerDraft = "";
+	} catch (err) {
+		cardError = t(lang, "toast.error", { message: err instanceof Error ? err.message : String(err) });
+	} finally {
+		busyAction = null;
+		render();
+	}
+}
+
+async function triggerAbort() {
+	if (!currentRun) return;
+	cardError = null;
+	busyAction = "abort";
+	render();
+	try {
+		const res = await app.callServerTool({
+			name: "abort",
+			arguments: { conversationId: currentRun.conversationId },
+		});
+		const errMsg = extractToolError(res);
+		if (errMsg) throw new Error(errMsg);
+		await pollOnce();
+	} catch (err) {
+		cardError = t(lang, "toast.error", { message: err instanceof Error ? err.message : String(err) });
+	} finally {
+		busyAction = null;
+		render();
+	}
+}
+
+function mountShell() {
+	if (shellMounted) return;
+	shellMounted = true;
+
+	root.innerHTML = `
+		<div class="card-shell">
+			<div id="card-body" class="card-body-stack"></div>
+			<form id="steer-form" class="composer-form-row" hidden>
+				<input id="steer-input" class="composer-input" type="text" />
+				<button type="submit" id="card-steer-submit" class="btn btn-primary btn-sm"></button>
+				<button type="button" id="abort-btn" class="btn btn-danger btn-sm"></button>
+			</form>
+		</div>
+	`;
+
+	cardBodyEl = document.getElementById("card-body")!;
+	steerFormEl = document.getElementById("steer-form") as HTMLFormElement;
+	steerInputEl = document.getElementById("steer-input") as HTMLInputElement;
+	steerSubmitBtnEl = document.getElementById("card-steer-submit") as HTMLButtonElement;
+	abortBtnEl = document.getElementById("abort-btn") as HTMLButtonElement;
+
+	steerSubmitBtnEl.addEventListener("pointerdown", () => steerIme.onPointerSubmitIntent());
+	steerSubmitBtnEl.addEventListener("mousedown", () => steerIme.onPointerSubmitIntent());
+
+	bindImeInput({
+		input: steerInputEl,
+		guard: steerIme,
+		onValueChange: (val) => {
+			steerDraft = val;
+		},
+	});
+
+	steerFormEl.addEventListener("submit", (e) => {
+		e.preventDefault();
+		if (steerIme.shouldBlockFormSubmit() || busyAction === "steer") return;
+		steerDraft = steerInputEl.value;
+		void submitSteer();
+	});
+
+	abortBtnEl.addEventListener("click", () => {
+		void triggerAbort();
+	});
+}
+
+function bindCardBodyEvents(r?: RunState) {
 	const enBtn = document.getElementById("card-lang-en");
 	const zhBtn = document.getElementById("card-lang-zh");
 	if (enBtn) enBtn.onclick = () => setLanguage("en");
 	if (zhBtn) zhBtn.onclick = () => setLanguage("zh");
+	if (!r) return;
 
 	const filesDisclosure = document.getElementById("card-files-disclosure") as HTMLDetailsElement | null;
 	if (filesDisclosure) {
@@ -91,66 +190,51 @@ function bindEvents(r: RunState) {
 	if (copyBtn && r.outputText) {
 		copyBtn.onclick = () => void handleCopy(r.outputText, "output");
 	}
+}
 
-	const steerInput = document.getElementById("steer-input") as HTMLInputElement | null;
-	if (steerInput) {
-		steerInput.oninput = () => {
-			steerDraft = steerInput.value;
-		};
+function syncSteerForm() {
+	const showForm = Boolean(currentRun && currentRun.status === "running");
+	steerFormEl.hidden = !showForm;
+	if (!showForm) return;
+
+	const inputAria = t(lang, "steer.inputAriaLabel");
+	if (steerInputEl.getAttribute("aria-label") !== inputAria) {
+		steerInputEl.setAttribute("aria-label", inputAria);
+	}
+	const placeholder = t(lang, "steer.cardPlaceholder");
+	if (steerInputEl.placeholder !== placeholder) {
+		steerInputEl.placeholder = placeholder;
+	}
+	const isSteerBusy = busyAction === "steer";
+	if (steerInputEl.disabled !== isSteerBusy) {
+		steerInputEl.disabled = isSteerBusy;
+	}
+	if (!steerIme.isComposing && steerInputEl.value !== steerDraft) {
+		steerInputEl.value = steerDraft;
 	}
 
-	const form = document.getElementById("steer-form") as HTMLFormElement | null;
-	if (form) {
-		form.onsubmit = async (e) => {
-			e.preventDefault();
-			const msg = steerDraft.trim();
-			if (!msg || !currentRun) return;
-			cardError = null;
-			busyAction = "steer";
-			render();
-			try {
-				const res = await app.callServerTool({
-					name: "steer",
-					arguments: { conversationId: currentRun.conversationId, message: msg, delivery: "steer" },
-				});
-				const errMsg = extractToolError(res);
-				if (errMsg) throw new Error(errMsg);
-				steerDraft = "";
-			} catch (err) {
-				cardError = t(lang, "toast.error", { message: err instanceof Error ? err.message : String(err) });
-			} finally {
-				busyAction = null;
-				render();
-			}
-		};
+	if (steerSubmitBtnEl.disabled !== isSteerBusy) {
+		steerSubmitBtnEl.disabled = isSteerBusy;
+	}
+	const submitKey = `${lang}:${isSteerBusy}`;
+	if (lastSteerSubmitKey !== submitKey) {
+		lastSteerSubmitKey = submitKey;
+		steerSubmitBtnEl.innerHTML = `${icons.send()}<span>${esc(t(lang, isSteerBusy ? "steer.sending" : "steer.steer"))}</span>`;
+	}
 
-		const abortBtn = document.getElementById("abort-btn");
-		if (abortBtn) {
-			abortBtn.onclick = async () => {
-				if (!currentRun) return;
-				cardError = null;
-				busyAction = "abort";
-				render();
-				try {
-					const res = await app.callServerTool({
-						name: "abort",
-						arguments: { conversationId: currentRun.conversationId },
-					});
-					const errMsg = extractToolError(res);
-					if (errMsg) throw new Error(errMsg);
-					await pollOnce();
-				} catch (err) {
-					cardError = t(lang, "toast.error", { message: err instanceof Error ? err.message : String(err) });
-				} finally {
-					busyAction = null;
-					render();
-				}
-			};
-		}
+	const isAbortBusy = busyAction === "abort";
+	if (abortBtnEl.disabled !== isAbortBusy) {
+		abortBtnEl.disabled = isAbortBusy;
+	}
+	const abortKey = `${lang}:${isAbortBusy}`;
+	if (lastAbortKey !== abortKey) {
+		lastAbortKey = abortKey;
+		abortBtnEl.innerHTML = `${icons.stop()}<span>${esc(t(lang, isAbortBusy ? "steer.aborting" : "steer.abort"))}</span>`;
 	}
 }
 
 function render() {
+	mountShell();
 	applyDocumentLang(lang, "page.cardTitle");
 
 	const focusSnap = captureFocusSnapshot(root, (el) =>
@@ -161,18 +245,15 @@ function render() {
 	const prevOutputScroll = document.getElementById("card-output-pre")?.scrollTop ?? null;
 
 	if (!currentRun) {
-		root.innerHTML = `
-			<div class="card-shell">
-				<div class="card-topbar">
-					<span class="meta-chip">${icons.refresh(true)}<span>${esc(t(lang, "empty.loadingTitle"))}</span></span>
-					${renderLangSwitch(lang, { enId: "card-lang-en", zhId: "card-lang-zh" })}
-				</div>
+		cardBodyEl.innerHTML = `
+			<div class="card-topbar">
+				<span class="meta-chip">${icons.refresh(true)}<span>${esc(t(lang, "empty.loadingTitle"))}</span></span>
+				${renderLangSwitch(lang, { enId: "card-lang-en", zhId: "card-lang-zh" })}
 			</div>
 		`;
-		const enBtn = document.getElementById("card-lang-en");
-		const zhBtn = document.getElementById("card-lang-zh");
-		if (enBtn) enBtn.onclick = () => setLanguage("en");
-		if (zhBtn) zhBtn.onclick = () => setLanguage("zh");
+		syncSteerForm();
+		bindCardBodyEvents();
+		restoreFocusSnapshot(root, focusSnap);
 		return;
 	}
 
@@ -180,92 +261,75 @@ function render() {
 	const thinkingText = formatThinkingLevel(r.thinkingLevel ?? "off", lang);
 	const isTraceOpen = traceListOpen ?? r.status === "running";
 
-	root.innerHTML = `
-		<div class="card-shell">
-			<div class="card-topbar">
-				<div class="card-meta-row">
-					${renderStatusPill(r.status, lang)}
-					<span class="meta-chip mono">#${esc(r.runId)}</span>
-					<span class="meta-chip mono">${esc(splitModelLabel(r.model).name)}</span>
-					<span class="meta-chip">${esc(thinkingText)}</span>
-				</div>
-				<div class="card-meta-row">
-					<span class="meta-chip num">${icons.clock()}<span class="live-duration">${esc(formatDuration(r.startedAt, r.endedAt, lang))}</span></span>
-					${renderLangSwitch(lang, { enId: "card-lang-en", zhId: "card-lang-zh" })}
-				</div>
+	cardBodyEl.innerHTML = `
+		<div class="card-topbar">
+			<div class="card-meta-row">
+				${renderStatusPill(r.status, lang)}
+				<span class="meta-chip mono">#${esc(r.runId)}</span>
+				<span class="meta-chip mono">${esc(splitModelLabel(r.model).name)}</span>
+				<span class="meta-chip">${esc(thinkingText)}</span>
 			</div>
-
-			${renderTelemetryBlock({
-				usage: r.usage,
-				modifiedFiles: r.modifiedFiles,
-				filesListOpen,
-				disclosureId: "card-files-disclosure",
-				lang,
-			})}
-
-			${renderTaskPanel({
-				task: r.task,
-				copied: copiedKey === "task",
-				copyBtnId: "card-copy-task-btn",
-				mdId: "card-task-md",
-				lang,
-			})}
-
-			${
-				r.toolTrace.length
-					? `<details id="card-trace-details" class="trace-disclosure" ${isTraceOpen ? "open" : ""}>
-						<summary>
-							<span class="card-meta-row">
-								<span class="disclosure-chevron">${icons.chevronRight()}</span>
-								${icons.terminal()}
-								<span>${esc(t(lang, "run.steps"))}</span>
-							</span>
-							<span class="tab-count num">${esc(t(lang, "run.stepCount", { count: r.toolTrace.length }))}</span>
-						</summary>
-						<div class="step-timeline">
-							${r.toolTrace.map((item) => renderStepCard(item, openToolIds, lang)).join("")}
-						</div>
-					</details>`
-					: ""
-			}
-
-			${r.error ? renderErrorPanel(r.error, lang) : ""}
-
-			${renderOutputPanel({
-				outputText: r.outputText,
-				status: r.status,
-				copied: copiedKey === "output",
-				copyBtnId: "card-copy-btn",
-				preId: "card-output-pre",
-				mdId: "card-output-md",
-				lang,
-			})}
-
-			${
-				cardError
-					? `<div class="inline-drawer is-error" role="alert"><div class="inline-drawer-title">${icons.alertCircle()}<span>${esc(cardError)}</span></div></div>`
-					: ""
-			}
-
-			${
-				r.status === "running"
-					? `<form id="steer-form" class="composer-form-row">
-						<input id="steer-input" class="composer-input" type="text" value="${esc(steerDraft)}" aria-label="${esc(t(lang, "steer.inputAriaLabel"))}" placeholder="${esc(t(lang, "steer.cardPlaceholder"))}" ${busyAction === "steer" ? "disabled" : ""} />
-						<button type="submit" class="btn btn-primary btn-sm" ${busyAction === "steer" ? "disabled" : ""}>
-							${icons.send()}
-							<span>${esc(t(lang, busyAction === "steer" ? "steer.sending" : "steer.steer"))}</span>
-						</button>
-						<button type="button" id="abort-btn" class="btn btn-danger btn-sm" ${busyAction === "abort" ? "disabled" : ""}>
-							${icons.stop()}
-							<span>${esc(t(lang, busyAction === "abort" ? "steer.aborting" : "steer.abort"))}</span>
-						</button>
-					</form>`
-					: ""
-			}
+			<div class="card-meta-row">
+				<span class="meta-chip num">${icons.clock()}<span class="live-duration">${esc(formatDuration(r.startedAt, r.endedAt, lang))}</span></span>
+				${renderLangSwitch(lang, { enId: "card-lang-en", zhId: "card-lang-zh" })}
+			</div>
 		</div>
+
+		${renderTelemetryBlock({
+			usage: r.usage,
+			modifiedFiles: r.modifiedFiles,
+			filesListOpen,
+			disclosureId: "card-files-disclosure",
+			lang,
+		})}
+
+		${renderTaskPanel({
+			task: r.task,
+			copied: copiedKey === "task",
+			copyBtnId: "card-copy-task-btn",
+			mdId: "card-task-md",
+			lang,
+		})}
+
+		${
+			r.toolTrace.length
+				? `<details id="card-trace-details" class="trace-disclosure" ${isTraceOpen ? "open" : ""}>
+					<summary>
+						<span class="card-meta-row">
+							<span class="disclosure-chevron">${icons.chevronRight()}</span>
+							${icons.terminal()}
+							<span>${esc(t(lang, "run.steps"))}</span>
+						</span>
+						<span class="tab-count num">${esc(t(lang, "run.stepCount", { count: r.toolTrace.length }))}</span>
+					</summary>
+					<div class="step-timeline">
+						${r.toolTrace.map((item) => renderStepCard(item, openToolIds, lang)).join("")}
+					</div>
+				</details>`
+				: ""
+		}
+
+		${r.error ? renderErrorPanel(r.error, lang) : ""}
+
+		${renderOutputPanel({
+			outputText: r.outputText,
+			status: r.status,
+			copied: copiedKey === "output",
+			copyBtnId: "card-copy-btn",
+			preId: "card-output-pre",
+			mdId: "card-output-md",
+			lang,
+		})}
+
+		${
+			cardError
+				? `<div class="inline-drawer is-error" role="alert"><div class="inline-drawer-title">${icons.alertCircle()}<span>${esc(cardError)}</span></div></div>`
+				: ""
+		}
 	`;
 
-	bindEvents(r);
+	syncSteerForm();
+	bindCardBodyEvents(r);
 	restoreFocusSnapshot(root, focusSnap);
 	if (prevOutputScroll !== null) {
 		const nextPre = document.getElementById("card-output-pre");
@@ -338,6 +402,7 @@ app.ontoolresult = (result) => {
 };
 
 void (async () => {
+	mountShell();
 	render();
 	await app.connect();
 	applyHostTheme(app.getHostContext());

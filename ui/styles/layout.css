@@ -505,3 +505,14 @@
 	flex-direction: column;
 	gap: 12px;
 }
+
+.chrome-slot {
+	display: flex;
+	flex-direction: column;
+	gap: inherit;
+}
+
+.chrome-slot:empty,
+.tab-panel:empty {
+	display: none;
+}

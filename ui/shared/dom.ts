@@ -91,6 +91,9 @@ export function restoreFocusSnapshot(root: HTMLElement, snap: FocusSnapshot, pen
 				: null;
 
 	if (focusTarget && !(focusTarget as HTMLButtonElement | HTMLInputElement | HTMLSelectElement).disabled) {
+		if (document.activeElement === focusTarget) {
+			return;
+		}
 		focusTarget.focus({ preventScroll: true });
 		if (!usedPending && focusTarget instanceof HTMLInputElement && snap.selStart !== null && snap.selEnd !== null) {
 			try {

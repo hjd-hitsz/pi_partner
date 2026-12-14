@@ -1,4 +1,4 @@
-import { formatDuration, t } from "../../i18n.js";
+import { formatDuration, t, type Lang } from "../../i18n.js";
 import { icons } from "../../icons.js";
 import {
 	renderErrorPanel,
@@ -11,8 +11,8 @@ import {
 import { esc } from "../../shared/dom.js";
 import type { DashboardState } from "../state.js";
 
-export function renderExecutionTab(s: DashboardState): string {
-	const { lang, activeRun, initialLoaded, busyAction, filesListOpen, openToolIds, copiedKey, deliveryDraft, steerDraft } = s;
+export function renderExecutionBody(s: DashboardState): string {
+	const { lang, activeRun, initialLoaded, busyAction, filesListOpen, openToolIds, copiedKey } = s;
 
 	if (!activeRun) {
 		if (!initialLoaded) {
@@ -97,34 +97,12 @@ export function renderExecutionTab(s: DashboardState): string {
 			mdId: "run-output-md",
 			lang,
 		})}
+	`;
+}
 
-		<section class="composer-box">
-			<div class="composer-top">
-				<div class="segmented" role="group" aria-label="${esc(t(lang, "steer.deliveryAriaLabel"))}">
-					<button type="button" id="mode-steer-btn" class="seg-btn ${deliveryDraft === "steer" ? "active" : ""}" aria-pressed="${deliveryDraft === "steer"}">${esc(t(lang, "steer.steer"))}</button>
-					<button type="button" id="mode-followup-btn" class="seg-btn ${deliveryDraft === "followUp" ? "active" : ""}" aria-pressed="${deliveryDraft === "followUp"}">${esc(t(lang, "steer.followUp"))}</button>
-				</div>
-				${
-					r.status === "running"
-						? `<button type="button" id="dash-abort-btn" class="btn btn-xs btn-danger" ${busyAction === "abort" ? "disabled" : ""}>${icons.stop()}<span>${esc(t(lang, busyAction === "abort" ? "steer.aborting" : "steer.abort"))}</span></button>`
-						: ""
-				}
-			</div>
-			<form id="dash-steer-form" class="composer-form-row">
-				<input id="dash-steer-input" class="composer-input" type="text" value="${esc(steerDraft)}" aria-label="${esc(t(lang, "steer.inputAriaLabel"))}" placeholder="${esc(t(lang, "steer.placeholder"))}" ${busyAction === "steer" ? "disabled" : ""} />
-				<button type="submit" class="btn btn-primary btn-sm" ${busyAction === "steer" ? "disabled" : ""}>
-					${icons.send()}
-					<span>${esc(t(lang, busyAction === "steer" ? "steer.sending" : "steer.send"))}</span>
-				</button>
-			</form>
-			${
-				r.logPath
-					? `<div class="log-row">
-						<span class="mono truncate" title="${esc(r.logPath)}">${esc(t(lang, "run.log"))}: ${esc(r.logPath)}</span>
-						<button type="button" id="copy-log-btn" class="btn btn-xs">${copiedKey === "log" ? icons.check() : icons.copy()}<span>${esc(t(lang, copiedKey === "log" ? "run.copied" : "run.copy"))}</span></button>
-					</div>`
-					: ""
-			}
-		</section>
+export function renderExecutionLogRow(logPath: string, copied: boolean, lang: Lang): string {
+	return `
+		<span class="mono truncate" title="${esc(logPath)}">${esc(t(lang, "run.log"))}: ${esc(logPath)}</span>
+		<button type="button" id="copy-log-btn" class="btn btn-xs">${copied ? icons.check() : icons.copy()}<span>${esc(t(lang, copied ? "run.copied" : "run.copy"))}</span></button>
 	`;
 }

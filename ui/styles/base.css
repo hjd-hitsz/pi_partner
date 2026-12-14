@@ -22,6 +22,10 @@ body {
 	transition: none !important;
 }
 
+[hidden] {
+	display: none !important;
+}
+
 button,
 input,
 select,

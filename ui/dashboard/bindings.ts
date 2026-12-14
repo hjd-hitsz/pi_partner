@@ -5,21 +5,20 @@ import { clampThinkingToSupported, resolveThinkingCapabilities } from "../shared
 import type { DashboardActions } from "./actions.js";
 import {
 	type DashboardState,
-	type DashboardTab,
 	FOLLOW_DEFAULT_VALUE,
 	getEffectiveModelAndThinking,
 	getEnabledModels,
 	getFilteredModels,
 } from "./state.js";
 
-interface BindDeps {
+export interface BindDeps {
 	state: DashboardState;
 	render: () => void;
 	actions: DashboardActions;
 	setLanguage: (next: Lang) => void;
 }
 
-function bindTopbarEvents({ state, render, actions, setLanguage }: BindDeps): void {
+export function bindTopbarEvents({ state, render, actions, setLanguage }: BindDeps): void {
 	document.getElementById("lang-en-btn")!.onclick = () => setLanguage("en");
 	document.getElementById("lang-zh-btn")!.onclick = () => setLanguage("zh");
 
@@ -124,7 +123,7 @@ function bindTopbarEvents({ state, render, actions, setLanguage }: BindDeps): vo
 	});
 }
 
-function bindPolicyEvents({ state, render, actions }: BindDeps): void {
+export function bindPolicyEvents({ state, render, actions }: BindDeps): void {
 	const policyBtn = document.getElementById("policy-drawer-btn");
 	if (policyBtn) {
 		policyBtn.onclick = () => {
@@ -214,30 +213,13 @@ function bindPolicyEvents({ state, render, actions }: BindDeps): void {
 	if (applyModelBtn) applyModelBtn.onclick = () => void actions.applySessionModel();
 }
 
-function bindTabEvents({ state, actions }: BindDeps): void {
+export function bindTabButtons({ actions }: BindDeps): void {
 	document.getElementById("tab-live")!.onclick = () => void actions.activateTab("live");
 	document.getElementById("tab-context")!.onclick = () => void actions.activateTab("context");
 	document.getElementById("tab-models")!.onclick = () => void actions.activateTab("models");
-
-	const tablist = document.getElementById("dashboard-tablist");
-	if (tablist) {
-		const tabOrder: DashboardTab[] = ["live", "context", "models"];
-		tablist.onkeydown = (e) => {
-			const idx = tabOrder.indexOf(state.tab);
-			let nextIdx = -1;
-			if (e.key === "ArrowRight") nextIdx = (idx + 1) % tabOrder.length;
-			else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + tabOrder.length) % tabOrder.length;
-			else if (e.key === "Home") nextIdx = 0;
-			else if (e.key === "End") nextIdx = tabOrder.length - 1;
-			if (nextIdx >= 0) {
-				e.preventDefault();
-				void actions.activateTab(tabOrder[nextIdx], true);
-			}
-		};
-	}
 }
 
-function bindExecutionEvents({ state, render, actions }: BindDeps): void {
+export function bindExecutionBodyEvents({ state, actions }: BindDeps): void {
 	const emptyInspectBtn = document.getElementById("empty-inspect-btn");
 	if (emptyInspectBtn) emptyInspectBtn.onclick = () => void actions.activateTab("context");
 
@@ -259,43 +241,6 @@ function bindExecutionEvents({ state, render, actions }: BindDeps): void {
 	if (copyOutBtn && state.activeRun?.outputText) {
 		copyOutBtn.onclick = () => void actions.copyWithFeedback(state.activeRun!.outputText, "output");
 	}
-	const copyLogBtn = document.getElementById("copy-log-btn");
-	if (copyLogBtn && state.activeRun?.logPath) {
-		copyLogBtn.onclick = () => void actions.copyWithFeedback(state.activeRun!.logPath, "log");
-	}
-
-	const modeSteerBtn = document.getElementById("mode-steer-btn");
-	if (modeSteerBtn) {
-		modeSteerBtn.onclick = () => {
-			state.deliveryDraft = "steer";
-			render();
-		};
-	}
-	const modeFollowupBtn = document.getElementById("mode-followup-btn");
-	if (modeFollowupBtn) {
-		modeFollowupBtn.onclick = () => {
-			state.deliveryDraft = "followUp";
-			render();
-		};
-	}
-
-	const steerInput = document.getElementById("dash-steer-input") as HTMLInputElement | null;
-	if (steerInput) {
-		steerInput.oninput = () => {
-			state.steerDraft = steerInput.value;
-		};
-	}
-
-	const steerForm = document.getElementById("dash-steer-form") as HTMLFormElement | null;
-	if (steerForm) {
-		steerForm.onsubmit = (e) => {
-			e.preventDefault();
-			void actions.sendSteer();
-		};
-	}
-
-	const abortBtn = document.getElementById("dash-abort-btn");
-	if (abortBtn) abortBtn.onclick = () => void actions.abortRun();
 
 	document.querySelectorAll<HTMLDetailsElement>(".step-card[data-tool-id]").forEach((el) => {
 		el.ontoggle = () => {
@@ -307,7 +252,14 @@ function bindExecutionEvents({ state, render, actions }: BindDeps): void {
 	});
 }
 
-function bindModelsEvents({ state, render, actions }: BindDeps): void {
+export function bindExecutionLogEvents({ state, actions }: BindDeps): void {
+	const copyLogBtn = document.getElementById("copy-log-btn");
+	if (copyLogBtn && state.activeRun?.logPath) {
+		copyLogBtn.onclick = () => void actions.copyWithFeedback(state.activeRun!.logPath, "log");
+	}
+}
+
+export function bindModelsTopEvents({ state, render, actions }: BindDeps): void {
 	const defaultModelSelect = document.getElementById("default-model-select") as HTMLSelectElement | null;
 	if (defaultModelSelect) {
 		defaultModelSelect.onchange = () => {
@@ -343,15 +295,9 @@ function bindModelsEvents({ state, render, actions }: BindDeps): void {
 			await actions.saveDefaultModel(parsed.provider, parsed.model, thinking);
 		};
 	}
+}
 
-	const modelSearchInput = document.getElementById("model-search-input") as HTMLInputElement | null;
-	if (modelSearchInput) {
-		modelSearchInput.oninput = () => {
-			state.modelSearch = modelSearchInput.value;
-			render();
-		};
-	}
-
+export function bindModelsFilteredEvents({ state, render, actions }: BindDeps): void {
 	const filterAllBtn = document.getElementById("filter-all-btn");
 	if (filterAllBtn) filterAllBtn.onclick = () => { state.modelFilter = "all"; render(); };
 	const filterEnabledBtn = document.getElementById("filter-enabled-btn");
@@ -438,12 +384,4 @@ function bindModelsEvents({ state, render, actions }: BindDeps): void {
 			void actions.saveDefaultModel(provider, modelId, level);
 		};
 	});
-}
-
-export function bindDashboardEvents(deps: BindDeps): void {
-	bindTopbarEvents(deps);
-	bindPolicyEvents(deps);
-	bindTabEvents(deps);
-	bindExecutionEvents(deps);
-	bindModelsEvents(deps);
 }

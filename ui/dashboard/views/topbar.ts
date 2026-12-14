@@ -22,61 +22,63 @@ function renderUpdateBadge(s: DashboardState): string {
 	return "";
 }
 
-export function renderTopbar(s: DashboardState): string {
+export function renderTopbarInner(s: DashboardState): string {
 	const { lang, activeRun, runningVersion, sessionsPopoverOpen, moreMenuOpen, checkingUpdate, installingUpdate, busyAction, selectedCid } = s;
 	const currentSession = s.sessions.find((item) => item.conversationId === selectedCid);
 	const sessionBtnLabel = currentSession ? workspaceName(currentSession.cwd) : t(lang, "topbar.sessionsTrigger");
 
 	return `
-		<header class="topbar">
-			${activeRun?.status === "running" ? `<div class="topbar-running-line" aria-hidden="true"></div>` : ""}
-			<div class="topbar-inner">
-				<div class="topbar-left">
-					<div class="brand-inline">
-						${icons.brandMark(20)}
-						<h1 class="brand-name">${esc(t(lang, "brand.name"))}</h1>
-						<span class="version-pill mono">v${esc(runningVersion)}</span>
-					</div>
-					${renderUpdateBadge(s)}
-					<button type="button" id="sessions-trigger-btn" class="sessions-trigger" aria-expanded="${sessionsPopoverOpen}">
-						${icons.layers()}
-						<span class="truncate">${esc(sessionBtnLabel)}</span>
-						${icons.chevronDown()}
-					</button>
+		${activeRun?.status === "running" ? `<div class="topbar-running-line" aria-hidden="true"></div>` : ""}
+		<div class="topbar-inner">
+			<div class="topbar-left">
+				<div class="brand-inline">
+					${icons.brandMark(20)}
+					<h1 class="brand-name">${esc(t(lang, "brand.name"))}</h1>
+					<span class="version-pill mono">v${esc(runningVersion)}</span>
 				</div>
-				<div class="topbar-right">
-					${renderLangSwitch(lang, { enId: "lang-en-btn", zhId: "lang-zh-btn" })}
-					<button type="button" id="refresh-btn" class="btn btn-icon btn-sm" ${busyAction === "refresh" ? "disabled" : ""} title="${esc(t(lang, "controls.refresh"))}" aria-label="${esc(t(lang, busyAction === "refresh" ? "controls.refreshing" : "controls.refresh"))}">
-						${icons.refresh(busyAction === "refresh")}
+				${renderUpdateBadge(s)}
+				<button type="button" id="sessions-trigger-btn" class="sessions-trigger" aria-expanded="${sessionsPopoverOpen}">
+					${icons.layers()}
+					<span class="truncate">${esc(sessionBtnLabel)}</span>
+					${icons.chevronDown()}
+				</button>
+			</div>
+			<div class="topbar-right">
+				${renderLangSwitch(lang, { enId: "lang-en-btn", zhId: "lang-zh-btn" })}
+				<button type="button" id="refresh-btn" class="btn btn-icon btn-sm" ${busyAction === "refresh" ? "disabled" : ""} title="${esc(t(lang, "controls.refresh"))}" aria-label="${esc(t(lang, busyAction === "refresh" ? "controls.refreshing" : "controls.refresh"))}">
+					${icons.refresh(busyAction === "refresh")}
+				</button>
+				<div class="more-wrap">
+					<button type="button" id="more-menu-btn" class="btn btn-icon btn-sm" aria-haspopup="menu" aria-expanded="${moreMenuOpen}" title="${esc(t(lang, "controls.moreActions"))}" aria-label="${esc(t(lang, "controls.moreActions"))}">
+						${icons.moreHorizontal()}
 					</button>
-					<div class="more-wrap">
-						<button type="button" id="more-menu-btn" class="btn btn-icon btn-sm" aria-haspopup="menu" aria-expanded="${moreMenuOpen}" title="${esc(t(lang, "controls.moreActions"))}" aria-label="${esc(t(lang, "controls.moreActions"))}">
-							${icons.moreHorizontal()}
-						</button>
-						${
-							moreMenuOpen
-								? `<div class="overflow-menu" role="menu">
-									<button type="button" id="menu-check-update-btn" class="menu-item" role="menuitem" ${checkingUpdate || installingUpdate ? "disabled" : ""}>
-										${checkingUpdate ? icons.refresh(true) : icons.download()}
-										<span>${esc(t(lang, checkingUpdate ? "update.checking" : "update.check"))}</span>
-									</button>
-									<button type="button" id="menu-compact-btn" class="menu-item" role="menuitem" ${!selectedCid || busyAction === "compact" ? "disabled" : ""}>
-										${icons.compact()}
-										<span>${esc(t(lang, busyAction === "compact" ? "controls.compacting" : "controls.compact"))}</span>
-									</button>
-									<div class="menu-divider"></div>
-									<button type="button" id="menu-reset-btn" class="menu-item is-danger" role="menuitem" ${!selectedCid || busyAction === "reset" ? "disabled" : ""}>
-										${icons.reset()}
-										<span>${esc(t(lang, busyAction === "reset" ? "controls.resetting" : "controls.reset"))}</span>
-									</button>
-								</div>`
-								: ""
-						}
-					</div>
+					${
+						moreMenuOpen
+							? `<div class="overflow-menu" role="menu">
+								<button type="button" id="menu-check-update-btn" class="menu-item" role="menuitem" ${checkingUpdate || installingUpdate ? "disabled" : ""}>
+									${checkingUpdate ? icons.refresh(true) : icons.download()}
+									<span>${esc(t(lang, checkingUpdate ? "update.checking" : "update.check"))}</span>
+								</button>
+								<button type="button" id="menu-compact-btn" class="menu-item" role="menuitem" ${!selectedCid || busyAction === "compact" ? "disabled" : ""}>
+									${icons.compact()}
+									<span>${esc(t(lang, busyAction === "compact" ? "controls.compacting" : "controls.compact"))}</span>
+								</button>
+								<div class="menu-divider"></div>
+								<button type="button" id="menu-reset-btn" class="menu-item is-danger" role="menuitem" ${!selectedCid || busyAction === "reset" ? "disabled" : ""}>
+									${icons.reset()}
+									<span>${esc(t(lang, busyAction === "reset" ? "controls.resetting" : "controls.reset"))}</span>
+								</button>
+							</div>`
+							: ""
+					}
 				</div>
 			</div>
-		</header>
+		</div>
 	`;
+}
+
+export function renderTopbar(s: DashboardState): string {
+	return `<header class="topbar">${renderTopbarInner(s)}</header>`;
 }
 
 function renderSessionListItems(s: DashboardState, buttonClassPrefix: string): string {
@@ -104,16 +106,22 @@ function renderSessionListItems(s: DashboardState, buttonClassPrefix: string): s
 		.join("");
 }
 
+export function renderSidebarInner(s: DashboardState): string {
+	return `
+		<div class="sidebar-head">
+			<span>${esc(t(s.lang, "sessions.title"))}</span>
+			<span class="tab-count num">${s.sessions.length}</span>
+		</div>
+		<div class="session-nav-list">
+			${renderSessionListItems(s, "sidebar-session-btn")}
+		</div>
+	`;
+}
+
 export function renderSidebar(s: DashboardState): string {
 	return `
 		<aside class="sidebar" aria-label="${esc(t(s.lang, "sessions.title"))}">
-			<div class="sidebar-head">
-				<span>${esc(t(s.lang, "sessions.title"))}</span>
-				<span class="tab-count num">${s.sessions.length}</span>
-			</div>
-			<div class="session-nav-list">
-				${renderSessionListItems(s, "sidebar-session-btn")}
-			</div>
+			${renderSidebarInner(s)}
 		</aside>
 	`;
 }
