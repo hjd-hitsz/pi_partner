@@ -9,27 +9,37 @@ import {
 	type ModelRuntime,
 	SessionManager,
 } from "@earendil-works/pi-coding-agent";
+import { findGitRepoRoot } from "./antigravity-skills.js";
 import { listBridgeContexts, readBridgeContext } from "./bridge.js";
-import { ModelService } from "./hub/model-service.js";
+import { BranchStore, MAIN_BRANCH_ID } from "./hub/branch-store.js";
+import { buildContextUsageSnapshot } from "./hub/context-usage.js";
+import { captureGitBaseline, computeNetDeltaDiff, type GitBaseline } from "./hub/git-diff.js";
 import {
 	applyModelToSession,
 	clampThinking,
 	resolveEffectiveDefault,
 	resolveTargetModelForRun,
 } from "./hub/model-policy.js";
+import { ModelService } from "./hub/model-service.js";
+import {
+	DEFAULT_MAX_OUTPUT_CHARS,
+	readFullOutput,
+	saveFullOutput,
+	sliceOutputPage,
+	truncateMarkdownBlockSafe,
+} from "./hub/output-paging.js";
 import {
 	buildInspectSnapshot,
 	buildSkillSyncContext,
-	collectModifiedFiles,
 	DEFAULT_TOOLS,
 	expandExplicitSkillPrompt,
 	type ManagedSession,
 	readSyncCursor,
 	resolveSkillsSnapshot,
-	safeId,
 	summarize,
 	type SyncCursor,
 } from "./hub/session-helpers.js";
+import { WorktreeManager } from "./hub/worktree-manager.js";
 import { ModelConfigStore, modelKey } from "./model-config.js";
 import {
 	createIsolatedModelRuntime,
@@ -37,30 +47,60 @@ import {
 	createIsolatedSettingsManager,
 	getIsolatedPaths,
 } from "./runtime.js";
+import { RuntimeConfigStore } from "./runtime-config.js";
 import { translateTranscriptDelta } from "./translator.js";
 import type {
+	ContextUsageSnapshot,
 	InspectInfo,
 	ModelInfo,
 	ModelsSnapshot,
+	OutputPage,
 	RunState,
+	SessionBranchMeta,
 	SessionSummary,
 	SkillsSnapshot,
 	ThinkingLevelValue,
+	WorktreeMode,
+	WorktreeRecord,
 } from "./types.js";
+
+const MAX_RUNS_PER_CONV = 20;
+const LIVE_DIFF_THROTTLE_MS = 1500;
 
 export class SessionHub {
 	private paths = getIsolatedPaths();
 	private modelConfig = new ModelConfigStore(this.paths);
+	private runtimeConfig = new RuntimeConfigStore(this.paths);
+	private branchStore = new BranchStore(this.paths);
+	private worktreeManager = new WorktreeManager(this.paths);
 	private runtimePromise?: Promise<ModelRuntime>;
 	private managed = new Map<string, ManagedSession>();
 	private runs = new Map<string, RunState>();
 	private latestRunByConv = new Map<string, RunState>();
+	private activeRunsByConv = new Map<string, Set<string>>();
+	private runHistoryByConv = new Map<string, string[]>();
+	private activeInPlaceByRepo = new Map<string, string>();
+	private runCwds = new Map<string, string>();
+	private runBaselines = new Map<string, GitBaseline>();
+	private runSymlinks = new Map<string, ReadonlySet<string>>();
+	private runTouchedFiles = new Map<string, Set<string>>();
+	private runFullOutputs = new Map<string, string>();
+	private pendingCompactKeys = new Set<string>();
+
 	private modelService = new ModelService({
 		getModelRuntime: () => this.getModelRuntime(),
 		modelConfig: this.modelConfig,
-		managed: this.managed,
+		listManagedSessions: () => [...this.managed.values()],
 		resolveConversationId: (cid) => this.resolveConversationId(cid),
 	});
+
+	constructor() {
+		try {
+			this.worktreeManager.pruneOrphans();
+		} catch {
+			// Best-effort cleanup of stale worktree records on startup.
+		}
+	}
 
 	private getModelRuntime(): Promise<ModelRuntime> {
 		this.runtimePromise ??= createIsolatedModelRuntime(this.paths);
@@ -72,13 +112,108 @@ export class SessionHub {
 		return readBridgeContext()?.conversationId ?? "default";
 	}
 
-	private sessionFileFor(cid: string): string {
-		return path.join(this.paths.sessionsDir, `${safeId(cid)}.jsonl`);
+	private managedKey(cid: string, branchId: string, cwd: string): string {
+		return `${cid}::${branchId}::${path.resolve(cwd)}`;
+	}
+
+	private compactKey(cid: string, branchId: string): string {
+		return `${cid}::${branchId}`;
+	}
+
+	private isBranchStreaming(cid: string, branchId: string): boolean {
+		for (const entry of this.managed.values()) {
+			if (entry.conversationId === cid && entry.branchId === branchId && entry.session.isStreaming) {
+				return true;
+			}
+		}
+		const activeIds = this.activeRunsByConv.get(cid);
+		if (activeIds) {
+			for (const rid of activeIds) {
+				const r = this.runs.get(rid);
+				if (r && r.status === "running" && (r.branchId ?? MAIN_BRANCH_ID) === branchId) {
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+
+	private runningBranchIdsForConv(cid: string): Set<string> {
+		const out = new Set<string>();
+		const activeIds = this.activeRunsByConv.get(cid);
+		if (activeIds) {
+			for (const rid of activeIds) {
+				const r = this.runs.get(rid);
+				if (r && r.status === "running") {
+					out.add(r.branchId ?? MAIN_BRANCH_ID);
+				}
+			}
+		}
+		for (const entry of this.managed.values()) {
+			if (entry.conversationId === cid && entry.session.isStreaming) {
+				out.add(entry.branchId);
+			}
+		}
+		return out;
+	}
+
+	private findManagedForBranch(cid: string, branchId: string, cwd?: string): ManagedSession | undefined {
+		if (cwd) {
+			const exact = this.managed.get(this.managedKey(cid, branchId, cwd));
+			if (exact) return exact;
+		}
+		for (const entry of this.managed.values()) {
+			if (entry.conversationId === cid && entry.branchId === branchId) {
+				return entry;
+			}
+		}
+		return undefined;
+	}
+
+	private disposeManagedWhere(predicate: (entry: ManagedSession) => boolean): void {
+		for (const [k, entry] of this.managed.entries()) {
+			if (predicate(entry)) {
+				entry.session.dispose();
+				this.managed.delete(k);
+			}
+		}
+	}
+
+	private resolveBranchContextUsage(
+		cid: string,
+		branchId: string,
+		cwd?: string,
+		fallbackWindow?: number,
+	): ContextUsageSnapshot {
+		const pendingCompact = this.pendingCompactKeys.has(this.compactKey(cid, branchId));
+		const active = this.findManagedForBranch(cid, branchId, cwd);
+		if (active) {
+			return buildContextUsageSnapshot({
+				session: active.session,
+				contextWindow: active.session.model?.contextWindow ?? fallbackWindow,
+				pendingCompact,
+			});
+		}
+		const branchMeta = this.branchStore.getBranch(cid, branchId);
+		if (fs.existsSync(branchMeta.sessionFile)) {
+			try {
+				const sm = SessionManager.open(branchMeta.sessionFile, this.paths.sessionsDir, cwd || process.cwd());
+				return buildContextUsageSnapshot({
+					sm,
+					contextWindow: fallbackWindow,
+					pendingCompact,
+				});
+			} catch {
+				// Fall through to unknown snapshot.
+			}
+		}
+		return buildContextUsageSnapshot({ contextWindow: fallbackWindow, pendingCompact });
 	}
 
 	private async syncAndOpen(opts: {
 		conversationId?: string;
-		cwd?: string;
+		branchId: string;
+		cwd: string;
 		provider?: string;
 		model?: string;
 		thinkingLevel?: ThinkingLevel;
@@ -86,21 +221,27 @@ export class SessionHub {
 	}) {
 		const cid = this.resolveConversationId(opts.conversationId);
 		const bridge = readBridgeContext(cid === "default" ? undefined : cid) ?? readBridgeContext();
-		const cwd = opts.cwd || bridge?.cwd || process.cwd();
+		const cwd = path.resolve(opts.cwd);
 		const tools = opts.tools ?? DEFAULT_TOOLS;
 		const toolsKey = tools.join(",");
+		const mKey = this.managedKey(cid, opts.branchId, cwd);
 
-		const existing = this.managed.get(cid);
+		const existing = this.managed.get(mKey);
 		if (existing?.session.isStreaming) {
-			throw new Error(`Pi Partner already has an active run for conversation ${cid}. Use steer, status, or abort.`);
+			throw new Error(
+				`Pi Partner already has an active run on branch ${opts.branchId} for conversation ${cid}. Use steer, status, or abort.`,
+			);
 		}
 
+		const branchMeta = this.branchStore.getBranch(cid, opts.branchId);
 		const modelRuntime = await this.getModelRuntime();
 		const avail = await modelRuntime.getAvailable();
 		const config = this.modelConfig.read();
 		const { targetModel, effectiveThinking } = resolveTargetModelForRun(avail, config, cid, opts);
 
-		const sm = existing ? existing.session.sessionManager : SessionManager.open(this.sessionFileFor(cid), this.paths.sessionsDir, cwd);
+		const sm = existing
+			? existing.session.sessionManager
+			: SessionManager.open(branchMeta.sessionFile, this.paths.sessionsDir, cwd);
 		const skillsSnapshot = resolveSkillsSnapshot(cwd);
 		const skillSyncContext = buildSkillSyncContext(skillsSnapshot);
 		const cursor = readSyncCursor(sm);
@@ -116,7 +257,7 @@ export class SessionHub {
 		if (delta.messages.length > 0 || delta.lastStepIndex > cursor.lastSyncedStepIndex) {
 			if (existing) {
 				existing.session.dispose();
-				this.managed.delete(cid);
+				this.managed.delete(mKey);
 			}
 			for (const msg of delta.messages) {
 				sm.appendMessage(msg as Parameters<SessionManager["appendMessage"]>[0]);
@@ -127,7 +268,7 @@ export class SessionHub {
 			} satisfies SyncCursor);
 		}
 
-		const current = this.managed.get(cid);
+		const current = this.managed.get(mKey);
 		if (
 			current &&
 			current.cwd === cwd &&
@@ -135,12 +276,12 @@ export class SessionHub {
 			current.skillsFingerprint === skillsSnapshot.fingerprint
 		) {
 			await applyModelToSession(current.session, targetModel, effectiveThinking as ThinkingLevelValue);
-			return { cid, cwd, session: current.session, delta, skillsSnapshot };
+			return { cid, branchId: opts.branchId, cwd, session: current.session, delta, skillsSnapshot };
 		}
 
 		if (current) {
 			current.session.dispose();
-			this.managed.delete(cid);
+			this.managed.delete(mKey);
 		}
 
 		const settingsManager = createIsolatedSettingsManager(cwd, this.paths);
@@ -163,14 +304,16 @@ export class SessionHub {
 		}
 		await applyModelToSession(session, targetModel, effectiveThinking as ThinkingLevelValue);
 
-		this.managed.set(cid, {
+		this.managed.set(mKey, {
+			conversationId: cid,
+			branchId: opts.branchId,
 			session,
 			cwd,
 			toolsKey,
 			skillsFingerprint: skillsSnapshot.fingerprint,
 			skillsSnapshot,
 		});
-		return { cid, cwd, session, delta, skillsSnapshot };
+		return { cid, branchId: opts.branchId, cwd, session, delta, skillsSnapshot };
 	}
 
 	async execute(params: {
@@ -183,28 +326,117 @@ export class SessionHub {
 		model?: string;
 		thinkingLevel?: ThinkingLevel;
 		tools?: string[];
+		label?: string;
+		branchId?: string;
+		fork?: boolean;
+		forkLabel?: string;
+		worktree?: boolean | "auto";
+		maxOutputChars?: number;
 		signal?: AbortSignal;
 		onProgress?: (info: { progress: number; message: string }) => void;
 	}): Promise<RunState> {
 		if (params.signal?.aborted) {
 			throw new Error("Pi Partner execution was aborted before start.");
 		}
-		const prelimCid = this.resolveConversationId(params.conversationId);
-		const existingPrelim = this.managed.get(prelimCid);
-		if (existingPrelim?.session.isStreaming) {
-			throw new Error(`Pi Partner already has an active run for conversation ${prelimCid}. Use steer, status, or abort.`);
+
+		const cid = this.resolveConversationId(params.conversationId);
+		const bridge = readBridgeContext(cid === "default" ? undefined : cid) ?? readBridgeContext();
+		const primaryCwd = path.resolve(params.cwd || bridge?.cwd || process.cwd());
+		const repoRoot = findGitRepoRoot(primaryCwd);
+		const repoLockKey = repoRoot || primaryCwd;
+		const repoBusyInPlace = this.activeInPlaceByRepo.has(repoLockKey);
+
+		const effectivePolicy: WorktreeMode =
+			typeof params.worktree === "boolean"
+				? params.worktree
+					? "always"
+					: "in_place"
+				: this.runtimeConfig.read().worktreeMode;
+
+		if (effectivePolicy === "in_place" && repoBusyInPlace) {
+			const holder = this.activeInPlaceByRepo.get(repoLockKey);
+			throw new Error(
+				`Workspace already has an active in-place run (${holder}). Wait for completion or pass worktree=true for isolated concurrent execution.`,
+			);
+		}
+		if (effectivePolicy === "smart" && repoBusyInPlace && !repoRoot) {
+			const holder = this.activeInPlaceByRepo.get(repoLockKey);
+			throw new Error(
+				`Non-Git workspace already has an active in-place run (${holder}). Wait for it to finish before starting another.`,
+			);
 		}
 
+		const useWorktree = effectivePolicy === "always" || (effectivePolicy === "smart" && repoBusyInPlace);
 		const runId = randomUUID().slice(0, 8);
+
+		// Resolve branch & fork (auto-fork if requested or if target branch is already streaming)
+		const baseBranchId = params.branchId ?? this.branchStore.getActiveBranchId(cid);
+		this.branchStore.getBranch(cid, baseBranchId);
+
+		let targetBranchId = baseBranchId;
+		if (params.fork) {
+			const forked = this.branchStore.forkBranch(cid, {
+				fromBranchId: baseBranchId,
+				label: params.forkLabel ?? params.label,
+				cwd: primaryCwd,
+				setActive: false,
+			});
+			targetBranchId = forked.branchId;
+		} else if (this.isBranchStreaming(cid, baseBranchId)) {
+			const forked = this.branchStore.forkBranch(cid, {
+				fromBranchId: baseBranchId,
+				label: params.label || `worker-${runId}`,
+				cwd: primaryCwd,
+				setActive: false,
+			});
+			targetBranchId = forked.branchId;
+		}
+
+		let inPlaceLockReserved = false;
+		let wtRecord: WorktreeRecord | undefined;
+		let baseline: GitBaseline;
+		let runCwd: string;
+		let ignoredDirs: ReadonlySet<string> = new Set();
+
+		try {
+			if (useWorktree) {
+				const wt = this.worktreeManager.createWorktree({
+					primaryCwd,
+					runId,
+					conversationId: cid,
+					branchId: targetBranchId,
+					copyDirty: !repoBusyInPlace,
+				});
+				wtRecord = wt.record;
+				baseline = wt.baseline;
+				runCwd = wtRecord.worktreeCwd;
+				ignoredDirs = new Set(wtRecord.symlinkedDirs);
+			} else {
+				this.activeInPlaceByRepo.set(repoLockKey, runId);
+				inPlaceLockReserved = true;
+				runCwd = primaryCwd;
+				baseline = captureGitBaseline(primaryCwd);
+			}
+		} catch (err) {
+			if (inPlaceLockReserved && this.activeInPlaceByRepo.get(repoLockKey) === runId) {
+				this.activeInPlaceByRepo.delete(repoLockKey);
+			}
+			throw err;
+		}
+
 		const logPath = path.join(this.paths.logsDir, `${runId}.log`);
 		const touchedByPi = new Set<string>();
-		const prevLatest = this.latestRunByConv.get(prelimCid);
+		const prevLatest = this.latestRunByConv.get(cid);
 
 		const run: RunState = {
 			runId,
-			conversationId: prelimCid,
+			conversationId: cid,
 			status: "running",
 			task: params.task,
+			...(params.label?.trim() ? { label: params.label.trim() } : {}),
+			branchId: targetBranchId,
+			executionMode: useWorktree ? "worktree" : "in_place",
+			...(wtRecord ? { worktree: wtRecord } : {}),
 			model: params.provider && params.model ? `${params.provider}/${params.model}` : params.model,
 			thinkingLevel: params.thinkingLevel,
 			startedAt: new Date().toISOString(),
@@ -217,36 +449,78 @@ export class SessionHub {
 		};
 
 		this.runs.set(runId, run);
-		this.latestRunByConv.set(prelimCid, run);
+		this.latestRunByConv.set(cid, run);
+		this.runCwds.set(runId, runCwd);
+		this.runBaselines.set(runId, baseline);
+		this.runSymlinks.set(runId, ignoredDirs);
+		this.runTouchedFiles.set(runId, touchedByPi);
 
-		let cid: string;
-		let cwd: string;
+		const history = this.runHistoryByConv.get(cid) ?? [];
+		history.unshift(runId);
+		if (history.length > MAX_RUNS_PER_CONV) history.length = MAX_RUNS_PER_CONV;
+		this.runHistoryByConv.set(cid, history);
+
+		let activeSet = this.activeRunsByConv.get(cid);
+		if (!activeSet) {
+			activeSet = new Set<string>();
+			this.activeRunsByConv.set(cid, activeSet);
+		}
+		activeSet.add(runId);
+
 		let session: AgentSession;
 		let delta: ReturnType<typeof translateTranscriptDelta>;
 		let skillsSnapshot: SkillsSnapshot;
 		try {
-			({ cid, cwd, session, delta, skillsSnapshot } = await this.syncAndOpen(params));
+			({ session, delta, skillsSnapshot } = await this.syncAndOpen({
+				conversationId: cid,
+				branchId: targetBranchId,
+				cwd: runCwd,
+				provider: params.provider,
+				model: params.model,
+				thinkingLevel: params.thinkingLevel,
+				tools: params.tools,
+			}));
 		} catch (err) {
+			activeSet.delete(runId);
+			if (activeSet.size === 0) this.activeRunsByConv.delete(cid);
+			if (inPlaceLockReserved && this.activeInPlaceByRepo.get(repoLockKey) === runId) {
+				this.activeInPlaceByRepo.delete(repoLockKey);
+			}
+			if (wtRecord) {
+				try {
+					this.worktreeManager.cleanupWorktree(runId, { force: true });
+				} catch {
+					// Ignore cleanup errors on startup failure.
+				}
+			}
 			this.runs.delete(runId);
-			if (prevLatest) this.latestRunByConv.set(prelimCid, prevLatest);
-			else this.latestRunByConv.delete(prelimCid);
+			this.runCwds.delete(runId);
+			this.runBaselines.delete(runId);
+			this.runSymlinks.delete(runId);
+			this.runTouchedFiles.delete(runId);
+			const hIdx = history.indexOf(runId);
+			if (hIdx !== -1) history.splice(hIdx, 1);
+			if (prevLatest) this.latestRunByConv.set(cid, prevLatest);
+			else this.latestRunByConv.delete(cid);
 			throw err;
 		}
 
-		if (cid !== prelimCid) {
-			if (prevLatest) this.latestRunByConv.set(prelimCid, prevLatest);
-			else this.latestRunByConv.delete(prelimCid);
-		}
-		run.conversationId = cid;
 		run.model = session.model ? `${session.model.provider}/${session.model.id}` : run.model;
 		run.thinkingLevel = session.thinkingLevel;
 		run.syncedSteps = delta.stats.syncedSteps;
 		run.translatedMessages = delta.messages.length;
-		this.latestRunByConv.set(cid, run);
+		run.contextUsage = buildContextUsageSnapshot({
+			session,
+			contextWindow: session.model?.contextWindow,
+			pendingCompact: this.pendingCompactKeys.has(this.compactKey(cid, targetBranchId)),
+		});
+		this.branchStore.recordRun(cid, targetBranchId, runId, "running");
 
 		const logStream = fs.createWriteStream(logPath, { flags: "a" });
 		const log = (line: string) => logStream.write(`[${new Date().toISOString()}] ${line}\n`);
-		log(`RUN ${runId} cid=${cid} cwd=${cwd} model=${run.model} syncedSteps=${run.syncedSteps}`);
+		log(
+			`RUN ${runId} cid=${cid} branch=${targetBranchId} mode=${run.executionMode} cwd=${runCwd} model=${run.model} syncedSteps=${run.syncedSteps}`,
+		);
 
 		let progressStep = 0;
 		const emitProgress = (message: string) => {
@@ -254,14 +528,14 @@ export class SessionHub {
 			try {
 				params.onProgress({ progress: progressStep, message });
 			} catch {
-				// Ignore progress notification transport failures
+				// Ignore progress notification transport failures.
 			}
 		};
-		emitProgress(`Started Pi Partner run ${runId} (${run.model ?? "default"})`);
+		emitProgress(`Started Pi Partner run ${runId} (${run.model ?? "default"}, branch=${targetBranchId})`);
 
 		const onSignalAbort = () => {
 			log(`SIGNAL_ABORT cid=${cid} runId=${runId}`);
-			void this.abort(cid).catch(() => undefined);
+			void this.abort(cid, runId).catch(() => undefined);
 		};
 		if (params.signal) {
 			if (params.signal.aborted) onSignalAbort();
@@ -269,9 +543,26 @@ export class SessionHub {
 		}
 
 		let assistantAborted = false;
+		let lastDiffSyncMs = 0;
+		let rawOutputAccumulator = "";
+
+		const refreshLiveDiff = () => {
+			const now = Date.now();
+			if (now - lastDiffSyncMs < LIVE_DIFF_THROTTLE_MS) return;
+			lastDiffSyncMs = now;
+			try {
+				const net = computeNetDeltaDiff(runCwd, baseline, touchedByPi, { ignoredDirs });
+				run.modifiedFiles = net.modifiedFiles;
+				run.diffSummary = net.diffSummary;
+			} catch {
+				// Ignore transient git lock during live execution.
+			}
+		};
+
 		const unsub = session.subscribe((event) => {
 			if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") {
-				run.outputText += event.assistantMessageEvent.delta;
+				rawOutputAccumulator += event.assistantMessageEvent.delta;
+				run.outputText = rawOutputAccumulator;
 			} else if (event.type === "tool_execution_start") {
 				const args = (event.args ?? {}) as Record<string, unknown>;
 				if ((event.toolName === "edit" || event.toolName === "write") && typeof args.path === "string") {
@@ -296,6 +587,9 @@ export class SessionHub {
 					item.resultPreview = resPreview;
 					item.endedAt = new Date().toISOString();
 				}
+				if (event.toolName === "edit" || event.toolName === "write" || event.toolName === "bash") {
+					refreshLiveDiff();
+				}
 				emitProgress(`Finished ${event.toolName} (${event.isError ? "error" : "ok"})`);
 				log(`TOOL_END ${event.toolName} error=${event.isError} ${resPreview}`);
 			} else if (event.type === "message_end" && event.message.role === "assistant") {
@@ -309,6 +603,11 @@ export class SessionHub {
 				};
 				if (msg.stopReason === "aborted") assistantAborted = true;
 				if (msg.stopReason === "error" && msg.errorMessage) run.error = msg.errorMessage;
+				run.contextUsage = buildContextUsageSnapshot({
+					session,
+					contextWindow: session.model?.contextWindow,
+					pendingCompact: this.pendingCompactKeys.has(this.compactKey(cid, targetBranchId)),
+				});
 			}
 		});
 
@@ -320,18 +619,89 @@ export class SessionHub {
 					const effectivePrompt = expandExplicitSkillPrompt(params.task, skillsSnapshot);
 					await session.prompt(effectivePrompt, { expandPromptTemplates: false });
 				}
-				run.outputText = session.getLastAssistantText() || run.outputText;
-				run.modifiedFiles = collectModifiedFiles(cwd, touchedByPi);
+
+				const fullOutput = session.getLastAssistantText() || rawOutputAccumulator || run.outputText;
+				this.runFullOutputs.set(runId, fullOutput);
+				try {
+					saveFullOutput(this.paths.logsDir, runId, fullOutput);
+				} catch {
+					// Keep full output in memory even if disk write fails.
+				}
+
+				const paged = truncateMarkdownBlockSafe(
+					fullOutput,
+					params.maxOutputChars ?? DEFAULT_MAX_OUTPUT_CHARS,
+				);
+				run.outputText = paged.preview;
+				run.outputTotalChars = paged.totalChars;
+				run.outputTruncated = paged.truncated;
+				run.outputNextOffset = paged.nextOffset;
+
+				const net = computeNetDeltaDiff(runCwd, baseline, touchedByPi, { ignoredDirs });
+				run.modifiedFiles = net.modifiedFiles;
+				run.diffSummary = net.diffSummary;
+
 				if (run.status === "running") {
 					run.status = assistantAborted ? "aborted" : run.error ? "failed" : "completed";
 				}
-				log(`DONE status=${run.status}\n${run.outputText}`);
+
+				if (wtRecord) {
+					run.worktree = this.worktreeManager.markStatus(runId, "ready") ?? wtRecord;
+				}
+
+				const cKey = this.compactKey(cid, targetBranchId);
+				if (run.status === "completed" && this.pendingCompactKeys.has(cKey)) {
+					this.pendingCompactKeys.delete(cKey);
+					try {
+						await session.compact();
+						run.compactedAfterRun = true;
+					} catch (compactErr) {
+						log(`QUEUED_COMPACT_ERROR ${compactErr instanceof Error ? compactErr.message : String(compactErr)}`);
+					}
+				}
+
+				run.contextUsage = buildContextUsageSnapshot({
+					session,
+					contextWindow: session.model?.contextWindow,
+					pendingCompact: this.pendingCompactKeys.has(cKey),
+				});
+				this.branchStore.recordRun(cid, targetBranchId, runId, run.status);
+				log(`DONE status=${run.status}\n${fullOutput}`);
 			} catch (err) {
 				run.status = run.status === "aborted" ? "aborted" : "failed";
 				run.error = err instanceof Error ? err.message : String(err);
+				const fullOutput = rawOutputAccumulator || run.outputText;
+				if (fullOutput) {
+					this.runFullOutputs.set(runId, fullOutput);
+					try {
+						saveFullOutput(this.paths.logsDir, runId, fullOutput);
+					} catch {
+						// Ignore disk error.
+					}
+					const paged = truncateMarkdownBlockSafe(
+						fullOutput,
+						params.maxOutputChars ?? DEFAULT_MAX_OUTPUT_CHARS,
+					);
+					run.outputText = paged.preview;
+					run.outputTotalChars = paged.totalChars;
+					run.outputTruncated = paged.truncated;
+					run.outputNextOffset = paged.nextOffset;
+				}
+				if (wtRecord) {
+					run.worktree = this.worktreeManager.markStatus(runId, "ready") ?? wtRecord;
+				}
+				this.branchStore.recordRun(cid, targetBranchId, runId, run.status);
 				log(`ERROR ${run.error}`);
 			} finally {
 				params.signal?.removeEventListener("abort", onSignalAbort);
+				if (inPlaceLockReserved && this.activeInPlaceByRepo.get(repoLockKey) === runId) {
+					this.activeInPlaceByRepo.delete(repoLockKey);
+				}
+				const setForConv = this.activeRunsByConv.get(cid);
+				if (setForConv) {
+					setForConv.delete(runId);
+					if (setForConv.size === 0) this.activeRunsByConv.delete(cid);
+				}
 				run.endedAt = new Date().toISOString();
 				emitProgress(`Completed run ${runId} [${run.status}]`);
 				unsub();
@@ -359,41 +729,159 @@ export class SessionHub {
 		return structuredClone(run);
 	}
 
-	getStatus(conversationId?: string, runId?: string): RunState | undefined {
-		if (runId) {
-			const r = this.runs.get(runId);
-			return r ? structuredClone(r) : undefined;
-		}
+	getConversationRuns(conversationId?: string): RunState[] {
 		const cid = this.resolveConversationId(conversationId);
-		const r = this.latestRunByConv.get(cid);
-		return r ? structuredClone(r) : undefined;
+		const ids = this.runHistoryByConv.get(cid) ?? [];
+		const out: RunState[] = [];
+		for (const rid of ids) {
+			const r = this.runs.get(rid);
+			if (r) out.push(structuredClone(r));
+		}
+		return out;
 	}
 
-	async steer(conversationId: string | undefined, message: string, delivery: "steer" | "followUp") {
+	getStatus(
+		conversationId?: string,
+		runId?: string,
+		opts?: {
+			includeDiff?: boolean;
+			diffFile?: string;
+			offset?: number;
+			limit?: number;
+			includeRuns?: boolean;
+		},
+	): (RunState & { outputPage?: OutputPage; runs?: RunState[] }) | undefined {
+		const r = runId
+			? this.runs.get(runId)
+			: this.latestRunByConv.get(this.resolveConversationId(conversationId));
+		if (!r) return undefined;
+
+		const cloned: RunState & { outputPage?: OutputPage; runs?: RunState[] } = structuredClone(r);
+		const baseline = this.runBaselines.get(r.runId);
+		const ignoredDirs = this.runSymlinks.get(r.runId);
+		const runCwd = this.runCwds.get(r.runId);
+
+		if (opts?.includeDiff || opts?.diffFile) {
+			if (runCwd && baseline && r.worktree?.status !== "cleaned" && fs.existsSync(runCwd)) {
+				const touched = this.runTouchedFiles.get(r.runId) ?? new Set<string>();
+				if (opts.diffFile) {
+					const single = computeNetDeltaDiff(runCwd, baseline, touched, {
+						ignoredDirs,
+						targetFile: opts.diffFile,
+					});
+					const foundFile = single.diffSummary.files[0];
+					if (foundFile) {
+						const baseFiles = cloned.diffSummary?.files ? [...cloned.diffSummary.files] : [];
+						const idx = baseFiles.findIndex((f) => f.path === foundFile.path);
+						if (idx !== -1) baseFiles[idx] = foundFile;
+						else baseFiles.push(foundFile);
+						cloned.diffSummary = {
+							isGitRepo: single.diffSummary.isGitRepo,
+							filesCount: Math.max(cloned.diffSummary?.filesCount ?? 0, baseFiles.length),
+							totalAdditions: cloned.diffSummary?.totalAdditions ?? foundFile.additions,
+							totalDeletions: cloned.diffSummary?.totalDeletions ?? foundFile.deletions,
+							truncated: false,
+							files: baseFiles,
+						};
+					}
+				} else {
+					const liveNet = computeNetDeltaDiff(runCwd, baseline, touched, { ignoredDirs });
+					cloned.modifiedFiles = liveNet.modifiedFiles;
+					cloned.diffSummary = liveNet.diffSummary;
+				}
+			}
+		}
+
+		if (opts?.offset !== undefined || opts?.limit !== undefined) {
+			const fullText =
+				this.runFullOutputs.get(r.runId) ?? readFullOutput(this.paths.logsDir, r.runId) ?? r.outputText;
+			cloned.outputPage = sliceOutputPage(fullText, opts.offset ?? 0, opts.limit ?? DEFAULT_MAX_OUTPUT_CHARS);
+		}
+
+		if (opts?.includeRuns) {
+			cloned.runs = this.getConversationRuns(r.conversationId);
+		}
+
+		return cloned;
+	}
+
+	private resolveTargetRunOrSession(conversationId: string | undefined, runId?: string): {
+		cid: string;
+		run?: RunState;
+		entry?: ManagedSession;
+	} {
+		if (runId) {
+			const run = this.runs.get(runId);
+			if (!run) throw new Error(`Run not found: ${runId}`);
+			const entry = this.findManagedForBranch(
+				run.conversationId,
+				run.branchId ?? MAIN_BRANCH_ID,
+				this.runCwds.get(run.runId),
+			);
+			return { cid: run.conversationId, run, entry };
+		}
+
 		const cid = this.resolveConversationId(conversationId);
-		const entry = this.managed.get(cid);
-		if (!entry) throw new Error(`No active Pi session for conversation ${cid}`);
+		const activeIds = [...(this.activeRunsByConv.get(cid) ?? [])];
+		if (activeIds.length > 1) {
+			throw new Error(
+				`Multiple active Pi Partner runs for conversation ${cid}: ${activeIds.join(", ")}. Specify runId.`,
+			);
+		}
+		if (activeIds.length === 1) {
+			const run = this.runs.get(activeIds[0]);
+			const entry = run
+				? this.findManagedForBranch(cid, run.branchId ?? MAIN_BRANCH_ID, this.runCwds.get(run.runId))
+				: undefined;
+			return { cid, run, entry };
+		}
+
+		const activeBranchId = this.branchStore.getActiveBranchId(cid);
+		const entry = this.findManagedForBranch(cid, activeBranchId);
+		return { cid, run: this.latestRunByConv.get(cid), entry };
+	}
+
+	async steer(
+		conversationId: string | undefined,
+		message: string,
+		delivery: "steer" | "followUp",
+		runId?: string,
+	) {
+		const { cid, run, entry } = this.resolveTargetRunOrSession(conversationId, runId);
+		if (!entry) throw new Error(`No active Pi session for conversation ${cid}${runId ? ` (run ${runId})` : ""}`);
 		if (delivery === "followUp") await entry.session.followUp(message);
 		else await entry.session.steer(message);
-		return { conversationId: cid, delivery, isStreaming: entry.session.isStreaming };
+		return {
+			conversationId: cid,
+			runId: run?.runId,
+			delivery,
+			isStreaming: entry.session.isStreaming,
+		};
 	}
 
-	async abort(conversationId?: string) {
-		const cid = this.resolveConversationId(conversationId);
-		const active = this.latestRunByConv.get(cid);
-		if (active && active.status === "running") active.status = "aborted";
-		const entry = this.managed.get(cid);
-		if (!entry) return { conversationId: cid, aborted: false };
+	async abort(conversationId?: string, runId?: string) {
+		const { cid, run, entry } = this.resolveTargetRunOrSession(conversationId, runId);
+		if (run && run.status === "running") {
+			run.status = "aborted";
+		}
+		if (!entry) {
+			return { conversationId: cid, runId: run?.runId, aborted: false };
+		}
 		await entry.session.abort();
-		return { conversationId: cid, aborted: true };
+		return { conversationId: cid, runId: run?.runId, aborted: true };
 	}
 
 	async listSessions(): Promise<SessionSummary[]> {
 		const bridgeMap = new Map(listBridgeContexts().map((b) => [b.conversationId, b]));
-		const ids = new Set<string>([...bridgeMap.keys(), ...this.managed.keys()]);
+		const ids = new Set<string>([...bridgeMap.keys()]);
+		for (const entry of this.managed.values()) {
+			ids.add(entry.conversationId);
+		}
 		if (fs.existsSync(this.paths.sessionsDir)) {
 			for (const f of fs.readdirSync(this.paths.sessionsDir)) {
-				if (f.endsWith(".jsonl")) ids.add(f.slice(0, -6));
+				if (f.endsWith(".jsonl") && !f.includes("__fork_")) {
+					ids.add(f.slice(0, -6));
+				}
 			}
 		}
 
@@ -406,13 +894,18 @@ export class SessionHub {
 
 		const out: SessionSummary[] = [];
 		for (const cid of ids) {
-			const file = this.sessionFileFor(cid);
-			const active = this.managed.get(cid);
+			const activeBranchId = this.branchStore.getActiveBranchId(cid);
+			const activeBranch = this.branchStore.getBranch(cid, activeBranchId);
+			const runningBranches = this.runningBranchIdsForConv(cid);
+			const branches = this.branchStore.listBranches(cid, runningBranches);
+			const active = this.findManagedForBranch(cid, activeBranchId);
 			const bridge = bridgeMap.get(cid);
 			let lastSyncedStepIndex = -1;
 
-			if (fs.existsSync(file)) {
-				const sm = active?.session.sessionManager ?? SessionManager.open(file, this.paths.sessionsDir, bridge?.cwd || process.cwd());
+			if (fs.existsSync(activeBranch.sessionFile)) {
+				const sm =
+					active?.session.sessionManager ??
+					SessionManager.open(activeBranch.sessionFile, this.paths.sessionsDir, bridge?.cwd || process.cwd());
 				lastSyncedStepIndex = readSyncCursor(sm).lastSyncedStepIndex;
 			}
 
@@ -428,12 +921,14 @@ export class SessionHub {
 			let overrideModel: string | undefined;
 			let overrideThinkingLevel: string | undefined;
 			let thinkingLevel: string | undefined;
+			let contextWindow: number | undefined;
 
 			if (ov && ovAvailable) {
 				modelSource = "override";
 				model = modelKey(ovAvailable.provider, ovAvailable.id);
 				overrideModel = model;
 				overrideThinkingLevel = ov.thinkingLevel;
+				contextWindow = ovAvailable.contextWindow;
 				thinkingLevel = clampThinking(
 					ovAvailable,
 					ov.thinkingLevel ?? config.defaultThinkingLevel ?? (ovAvailable.reasoning ? "medium" : "off"),
@@ -441,13 +936,21 @@ export class SessionHub {
 			} else {
 				modelSource = "default";
 				model = effectiveDefault.model ? modelKey(effectiveDefault.model.provider, effectiveDefault.model.id) : undefined;
+				contextWindow = effectiveDefault.model?.contextWindow;
 				thinkingLevel = effectiveDefault.thinkingLevel;
 			}
+
+			const contextUsage = this.resolveBranchContextUsage(
+				cid,
+				activeBranchId,
+				active?.cwd || bridge?.cwd || process.cwd(),
+				contextWindow,
+			);
 
 			out.push({
 				conversationId: cid,
 				cwd: active?.cwd || bridge?.cwd || process.cwd(),
-				sessionFile: file,
+				sessionFile: activeBranch.sessionFile,
 				model,
 				modelSource,
 				overrideModel,
@@ -455,7 +958,11 @@ export class SessionHub {
 				thinkingLevel,
 				lastSyncedStepIndex,
 				lastRunStatus: this.latestRunByConv.get(cid)?.status,
-				updatedAt: bridge?.updatedAt || ov?.updatedAt || new Date().toISOString(),
+				activeBranchId,
+				branchCount: branches.length,
+				activeRunCount: this.activeRunsByConv.get(cid)?.size ?? 0,
+				contextUsage,
+				updatedAt: bridge?.updatedAt || ov?.updatedAt || activeBranch.updatedAt || new Date().toISOString(),
 			});
 		}
 		return out.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
@@ -463,7 +970,8 @@ export class SessionHub {
 
 	getSkillsSnapshot(opts?: { conversationId?: string; cwd?: string }): SkillsSnapshot {
 		const cid = this.resolveConversationId(opts?.conversationId);
-		const active = this.managed.get(cid);
+		const activeBranchId = this.branchStore.getActiveBranchId(cid);
+		const active = this.findManagedForBranch(cid, activeBranchId);
 		const bridge = readBridgeContext(cid === "default" ? undefined : cid) ?? readBridgeContext();
 		const cwd = opts?.cwd || active?.cwd || bridge?.cwd || process.cwd();
 		return resolveSkillsSnapshot(cwd);
@@ -471,37 +979,238 @@ export class SessionHub {
 
 	inspectSync(conversationId?: string): InspectInfo {
 		const cid = this.resolveConversationId(conversationId);
-		const active = this.managed.get(cid);
+		const activeBranchId = this.branchStore.getActiveBranchId(cid);
+		const branchMeta = this.branchStore.getBranch(cid, activeBranchId);
+		const active = this.findManagedForBranch(cid, activeBranchId);
 		const bridge = readBridgeContext(cid === "default" ? undefined : cid) ?? readBridgeContext();
 		const cwd = active?.cwd || bridge?.cwd || process.cwd();
 		const skillsSnapshot = resolveSkillsSnapshot(cwd);
-		return buildInspectSnapshot({
+		const snapshot = buildInspectSnapshot({
 			cid,
 			bridge,
-			sessionFile: this.sessionFileFor(cid),
+			sessionFile: branchMeta.sessionFile,
 			sessionsDir: this.paths.sessionsDir,
 			active,
 			skillsSnapshot,
 			skillSyncContext: buildSkillSyncContext(skillsSnapshot),
 		});
+
+		const runningBranches = this.runningBranchIdsForConv(cid);
+		const branches = this.branchStore.listBranches(cid, runningBranches);
+		const contextUsage = this.resolveBranchContextUsage(
+			cid,
+			activeBranchId,
+			cwd,
+			active?.session.model?.contextWindow,
+		);
+
+		return {
+			...snapshot,
+			activeBranchId,
+			branches,
+			contextUsage,
+			worktreeMode: this.runtimeConfig.read().worktreeMode,
+			worktrees: this.worktreeManager.listWorktrees(cid),
+		};
 	}
 
-	async compact(conversationId?: string) {
-		const { cid, session } = await this.syncAndOpen({ conversationId });
-		const result = await session.compact();
-		return { conversationId: cid, tokensBefore: result.tokensBefore, summary: result.summary };
-	}
-
-	reset(conversationId?: string) {
+	async compact(
+		conversationId?: string,
+		opts?: { branchId?: string; queueIfRunning?: boolean },
+	): Promise<{
+		conversationId: string;
+		branchId: string;
+		queued: boolean;
+		tokensBefore: number;
+		summary: string;
+		contextUsage?: ContextUsageSnapshot;
+	}> {
 		const cid = this.resolveConversationId(conversationId);
-		const active = this.managed.get(cid);
-		if (active) {
-			active.session.dispose();
-			this.managed.delete(cid);
+		const branchId = opts?.branchId ?? this.branchStore.getActiveBranchId(cid);
+		this.branchStore.getBranch(cid, branchId);
+		const cKey = this.compactKey(cid, branchId);
+
+		if (this.isBranchStreaming(cid, branchId)) {
+			if (opts?.queueIfRunning) {
+				this.pendingCompactKeys.add(cKey);
+				const latest = this.latestRunByConv.get(cid);
+				if (latest && (latest.branchId ?? MAIN_BRANCH_ID) === branchId && latest.contextUsage) {
+					latest.contextUsage.pendingCompact = true;
+				}
+				return {
+					conversationId: cid,
+					branchId,
+					queued: true,
+					tokensBefore: 0,
+					summary: "",
+					contextUsage: this.resolveBranchContextUsage(cid, branchId),
+				};
+			}
+			throw new Error(
+				`Pi Partner is currently running on branch ${branchId} for conversation ${cid}. Pass queueIfRunning=true to compact after completion.`,
+			);
 		}
-		const file = this.sessionFileFor(cid);
-		if (fs.existsSync(file)) fs.unlinkSync(file);
+
+		this.pendingCompactKeys.delete(cKey);
+		const bridge = readBridgeContext(cid === "default" ? undefined : cid) ?? readBridgeContext();
+		const existing = this.findManagedForBranch(cid, branchId);
+		const cwd = existing?.cwd || bridge?.cwd || process.cwd();
+		const { session } = await this.syncAndOpen({ conversationId: cid, branchId, cwd });
+		const result = await session.compact();
+		const contextUsage = buildContextUsageSnapshot({
+			session,
+			contextWindow: session.model?.contextWindow,
+			pendingCompact: false,
+		});
+
+		const latest = this.latestRunByConv.get(cid);
+		if (latest && (latest.branchId ?? MAIN_BRANCH_ID) === branchId) {
+			latest.contextUsage = contextUsage;
+		}
+
+		return {
+			conversationId: cid,
+			branchId,
+			queued: false,
+			tokensBefore: result.tokensBefore,
+			summary: result.summary,
+			contextUsage,
+		};
+	}
+
+	cancelQueuedCompact(conversationId?: string, branchId?: string) {
+		const cid = this.resolveConversationId(conversationId);
+		const targetBranchId = branchId ?? this.branchStore.getActiveBranchId(cid);
+		const cKey = this.compactKey(cid, targetBranchId);
+		const cancelled = this.pendingCompactKeys.delete(cKey);
+		const latest = this.latestRunByConv.get(cid);
+		if (latest && (latest.branchId ?? MAIN_BRANCH_ID) === targetBranchId && latest.contextUsage) {
+			latest.contextUsage.pendingCompact = false;
+		}
+		return {
+			conversationId: cid,
+			branchId: targetBranchId,
+			cancelled,
+			pendingCompact: false,
+		};
+	}
+
+	listBranches(conversationId?: string): {
+		conversationId: string;
+		activeBranchId: string;
+		branches: SessionBranchMeta[];
+	} {
+		const cid = this.resolveConversationId(conversationId);
+		const activeBranchId = this.branchStore.getActiveBranchId(cid);
+		const branches = this.branchStore.listBranches(cid, this.runningBranchIdsForConv(cid));
+		return { conversationId: cid, activeBranchId, branches };
+	}
+
+	forkBranch(
+		conversationId?: string,
+		opts?: { fromBranchId?: string; label?: string; setActive?: boolean },
+	): SessionBranchMeta & { conversationId: string } {
+		const cid = this.resolveConversationId(conversationId);
+		const bridge = readBridgeContext(cid === "default" ? undefined : cid) ?? readBridgeContext();
+		const cwd = bridge?.cwd || process.cwd();
+		const created = this.branchStore.forkBranch(cid, {
+			fromBranchId: opts?.fromBranchId,
+			label: opts?.label,
+			cwd,
+			setActive: opts?.setActive,
+		});
+		return { conversationId: cid, ...created };
+	}
+
+	switchBranch(conversationId: string | undefined, branchId: string): SessionBranchMeta & { conversationId: string } {
+		const cid = this.resolveConversationId(conversationId);
+		const switched = this.branchStore.switchBranch(cid, branchId);
+		return { conversationId: cid, ...switched };
+	}
+
+	deleteBranch(conversationId: string | undefined, branchId: string) {
+		const cid = this.resolveConversationId(conversationId);
+		const running = this.runningBranchIdsForConv(cid);
+		const res = this.branchStore.deleteBranch(cid, branchId, running);
+		this.disposeManagedWhere((e) => e.conversationId === cid && e.branchId === branchId);
+		this.pendingCompactKeys.delete(this.compactKey(cid, branchId));
+		return { conversationId: cid, branchId, ...res };
+	}
+
+	getWorktreeMode(): WorktreeMode {
+		return this.runtimeConfig.read().worktreeMode;
+	}
+
+	setWorktreeMode(mode: WorktreeMode): { worktreeMode: WorktreeMode } {
+		const cfg = this.runtimeConfig.setWorktreeMode(mode);
+		return { worktreeMode: cfg.worktreeMode };
+	}
+
+	listWorktrees(conversationId?: string): WorktreeRecord[] {
+		const cid = conversationId ? this.resolveConversationId(conversationId) : undefined;
+		return this.worktreeManager.listWorktrees(cid);
+	}
+
+	applyWorktree(runId: string, opts?: { cleanupAfter?: boolean }) {
+		const res = this.worktreeManager.applyWorktreeToPrimary(runId, opts);
+		const run = this.runs.get(runId);
+		if (run) {
+			run.worktree = res.record;
+		}
+		if (res.cleaned) {
+			this.disposeManagedWhere((e) => path.resolve(e.cwd) === path.resolve(res.record.worktreeCwd));
+		}
+		return res;
+	}
+
+	cleanupWorktree(runId: string, opts?: { force?: boolean }) {
+		const record = this.worktreeManager.getRecord(runId);
+		if (record) {
+			this.disposeManagedWhere((e) => path.resolve(e.cwd) === path.resolve(record.worktreeCwd));
+		}
+		const res = this.worktreeManager.cleanupWorktree(runId, opts);
+		const run = this.runs.get(runId);
+		if (run) {
+			run.worktree = res.record;
+		}
+		return res;
+	}
+
+	reset(conversationId?: string, branchId?: string) {
+		const cid = this.resolveConversationId(conversationId);
+		if (branchId && branchId !== MAIN_BRANCH_ID) {
+			return this.deleteBranch(cid, branchId);
+		}
+		const running = this.runningBranchIdsForConv(cid);
+		if (running.size > 0) {
+			throw new Error(`Cannot reset conversation ${cid} while runs are active. Abort active runs first.`);
+		}
+
+		this.disposeManagedWhere((e) => e.conversationId === cid);
+		this.branchStore.resetConversation(cid);
+
+		const history = this.runHistoryByConv.get(cid) ?? [];
+		for (const rid of history) {
+			const wt = this.worktreeManager.getRecord(rid);
+			if (wt && wt.status !== "cleaned") {
+				try {
+					this.worktreeManager.cleanupWorktree(rid, { force: true });
+				} catch {
+					// Ignore stale worktree cleanup errors.
+				}
+			}
+			this.runs.delete(rid);
+			this.runCwds.delete(rid);
+			this.runBaselines.delete(rid);
+			this.runSymlinks.delete(rid);
+			this.runTouchedFiles.delete(rid);
+			this.runFullOutputs.delete(rid);
+		}
+		this.runHistoryByConv.delete(cid);
 		this.latestRunByConv.delete(cid);
+		for (const k of [...this.pendingCompactKeys]) {
+			if (k.startsWith(`${cid}::`)) this.pendingCompactKeys.delete(k);
+		}
 		this.modelConfig.clearSessionOverride(cid);
 		return { conversationId: cid, reset: true };
 	}
@@ -518,7 +1227,12 @@ export class SessionHub {
 		return this.modelService.setDefaultModel(opts);
 	}
 
-	setModel(conversationId: string | undefined, provider: string | undefined, modelId: string, thinkingLevel?: ThinkingLevelValue) {
+	setModel(
+		conversationId: string | undefined,
+		provider: string | undefined,
+		modelId: string,
+		thinkingLevel?: ThinkingLevelValue,
+	) {
 		return this.modelService.setModel(conversationId, provider, modelId, thinkingLevel);
 	}
 

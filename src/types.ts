@@ -28,11 +28,90 @@ export interface UsageSummary {
 	totalTokens: number;
 }
 
+export type WorktreeMode = "smart" | "in_place" | "always";
+
+export type WorktreeStatus = "active" | "ready" | "applied" | "cleaned" | "conflict";
+
+export interface WorktreeRecord {
+	runId: string;
+	conversationId: string;
+	branchId: string;
+	repoRoot: string;
+	primaryCwd: string;
+	worktreeRoot: string;
+	worktreeCwd: string;
+	baselineSha: string;
+	symlinkedDirs: string[];
+	status: WorktreeStatus;
+	createdAt: string;
+	updatedAt: string;
+	appliedAt?: string;
+	cleanedAt?: string;
+	conflictFiles?: string[];
+}
+
+export interface ContextUsageSnapshot {
+	tokens: number | null;
+	contextWindow: number | null;
+	percent: number | null;
+	level: "ok" | "warn" | "critical" | "unknown";
+	pendingCompact: boolean;
+	compactionCount: number;
+	updatedAt: string;
+}
+
+export interface FileDiffItem {
+	path: string;
+	status: "A" | "M" | "D" | "R";
+	additions: number;
+	deletions: number;
+	binary: boolean;
+	truncated: boolean;
+	patch: string;
+}
+
+export interface DiffSummary {
+	isGitRepo: boolean;
+	filesCount: number;
+	totalAdditions: number;
+	totalDeletions: number;
+	truncated: boolean;
+	files: FileDiffItem[];
+}
+
+export interface OutputPage {
+	chunk: string;
+	offset: number;
+	limit: number;
+	totalChars: number;
+	hasMore: boolean;
+	nextOffset: number;
+}
+
+export interface SessionBranchMeta {
+	branchId: string;
+	label: string;
+	sessionFile: string;
+	parentBranchId?: string;
+	forkedFromLeafId?: string;
+	createdAt: string;
+	updatedAt: string;
+	messageCount?: number;
+	lastRunId?: string;
+	lastRunStatus?: RunState["status"];
+	isActive?: boolean;
+	isRunning?: boolean;
+}
+
 export interface RunState {
 	runId: string;
 	conversationId: string;
 	status: "running" | "completed" | "failed" | "aborted";
 	task: string;
+	label?: string;
+	branchId?: string;
+	executionMode?: "in_place" | "worktree";
+	worktree?: WorktreeRecord;
 	model?: string;
 	thinkingLevel?: string;
 	startedAt: string;
@@ -41,8 +120,14 @@ export interface RunState {
 	translatedMessages: number;
 	toolTrace: ToolTraceItem[];
 	outputText: string;
+	outputTotalChars?: number;
+	outputTruncated?: boolean;
+	outputNextOffset?: number;
 	modifiedFiles: string[];
+	diffSummary?: DiffSummary;
 	usage?: UsageSummary;
+	contextUsage?: ContextUsageSnapshot;
+	compactedAfterRun?: boolean;
 	error?: string;
 	logPath: string;
 }
@@ -88,6 +173,10 @@ export interface SessionSummary {
 	thinkingLevel?: string;
 	lastSyncedStepIndex: number;
 	lastRunStatus?: RunState["status"];
+	activeBranchId?: string;
+	branchCount?: number;
+	activeRunCount?: number;
+	contextUsage?: ContextUsageSnapshot;
 	updatedAt: string;
 }
 
@@ -192,5 +281,11 @@ export interface InspectInfo {
 	};
 	pendingPreview: Array<{ role: string; summary: string }>;
 	skills?: SkillsSnapshot;
+	activeBranchId?: string;
+	branches?: SessionBranchMeta[];
+	contextUsage?: ContextUsageSnapshot;
+	worktreeMode?: WorktreeMode;
+	worktrees?: WorktreeRecord[];
 }
+
 

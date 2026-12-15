@@ -1,4 +1,4 @@
-import type { ThinkingLevelValue } from "../../src/types.js";
+import type { ThinkingLevelValue, WorktreeMode } from "../../src/types.js";
 import { t, type Lang } from "../i18n.js";
 import { parseModelKey } from "../shared/format.js";
 import { clampThinkingToSupported, resolveThinkingCapabilities } from "../shared/thinking.js";
@@ -144,6 +144,12 @@ export function bindPolicyEvents({ state, render, actions }: BindDeps): void {
 	const jumpMemoryBtn = document.getElementById("jump-memory-btn");
 	if (jumpMemoryBtn) jumpMemoryBtn.onclick = () => void actions.activateTab("context");
 
+	const quickCompactBtn = document.getElementById("quick-compact-btn");
+	if (quickCompactBtn) quickCompactBtn.onclick = () => void actions.compactSession();
+
+	const cancelCompactBtn = document.getElementById("cancel-compact-btn");
+	if (cancelCompactBtn) cancelCompactBtn.onclick = () => void actions.cancelQueuedCompact();
+
 	const policyEditGlobalBtn = document.getElementById("policy-edit-global-btn");
 	if (policyEditGlobalBtn) {
 		policyEditGlobalBtn.onclick = () => {
@@ -209,6 +215,14 @@ export function bindPolicyEvents({ state, render, actions }: BindDeps): void {
 		};
 	});
 
+	document.querySelectorAll<HTMLButtonElement>("#worktree-mode-seg [data-worktree-mode]").forEach((btn) => {
+		btn.onclick = () => {
+			const mode = btn.dataset.worktreeMode as WorktreeMode | undefined;
+			if (!mode || mode === state.worktreeMode) return;
+			void actions.setWorktreeMode(mode);
+		};
+	});
+
 	const applyModelBtn = document.getElementById("apply-model-btn");
 	if (applyModelBtn) applyModelBtn.onclick = () => void actions.applySessionModel();
 }
@@ -226,6 +240,42 @@ export function bindExecutionBodyEvents({ state, actions }: BindDeps): void {
 	const emptyRefreshBtn = document.getElementById("empty-refresh-btn");
 	if (emptyRefreshBtn) emptyRefreshBtn.onclick = () => document.getElementById("refresh-btn")?.click();
 
+	document.querySelectorAll<HTMLButtonElement>("[data-select-run-id]").forEach((btn) => {
+		btn.onclick = () => {
+			const rid = btn.dataset.selectRunId;
+			if (rid) void actions.selectRun(rid);
+		};
+	});
+
+	const applyWtBtn = document.getElementById("apply-worktree-btn") as HTMLButtonElement | null;
+	if (applyWtBtn) {
+		applyWtBtn.onclick = () => {
+			const rid = applyWtBtn.dataset.worktreeRunId;
+			if (rid) void actions.applyWorktree(rid);
+		};
+	}
+
+	const cleanupWtBtn = document.getElementById("cleanup-worktree-btn") as HTMLButtonElement | null;
+	if (cleanupWtBtn) {
+		cleanupWtBtn.onclick = () => {
+			const rid = cleanupWtBtn.dataset.worktreeRunId;
+			if (rid) void actions.cleanupWorktree(rid);
+		};
+	}
+
+	document.querySelectorAll<HTMLButtonElement>("[data-diff-run-id][data-diff-path]").forEach((btn) => {
+		btn.onclick = () => {
+			const rid = btn.dataset.diffRunId;
+			const filePath = btn.dataset.diffPath;
+			if (rid && filePath) void actions.toggleFileDiff(rid, filePath);
+		};
+	});
+
+	const loadFullBtn = document.getElementById("load-full-output-btn");
+	if (loadFullBtn && state.activeRun?.runId) {
+		loadFullBtn.onclick = () => void actions.loadFullOutput(state.activeRun!.runId);
+	}
+
 	const filesDisclosure = document.getElementById("files-disclosure") as HTMLDetailsElement | null;
 	if (filesDisclosure) {
 		filesDisclosure.ontoggle = () => {
@@ -238,8 +288,11 @@ export function bindExecutionBodyEvents({ state, actions }: BindDeps): void {
 		copyTaskBtn.onclick = () => void actions.copyWithFeedback(state.activeRun!.task, "task");
 	}
 	const copyOutBtn = document.getElementById("copy-output-btn");
-	if (copyOutBtn && state.activeRun?.outputText) {
-		copyOutBtn.onclick = () => void actions.copyWithFeedback(state.activeRun!.outputText, "output");
+	if (copyOutBtn && state.activeRun) {
+		const outText = state.fullOutputByRun[state.activeRun.runId] ?? state.activeRun.outputText;
+		if (outText) {
+			copyOutBtn.onclick = () => void actions.copyWithFeedback(outText, "output");
+		}
 	}
 
 	document.querySelectorAll<HTMLDetailsElement>(".step-card[data-tool-id]").forEach((el) => {
@@ -248,6 +301,21 @@ export function bindExecutionBodyEvents({ state, actions }: BindDeps): void {
 			if (!id) return;
 			if (el.open) state.openToolIds.add(id);
 			else state.openToolIds.delete(id);
+		};
+	});
+}
+
+export function bindMemoryBranchEvents({ actions }: BindDeps): void {
+	document.querySelectorAll<HTMLButtonElement>("[data-switch-branch-id]").forEach((btn) => {
+		btn.onclick = () => {
+			const branchId = btn.dataset.switchBranchId;
+			if (branchId) void actions.switchBranch(branchId);
+		};
+	});
+	document.querySelectorAll<HTMLButtonElement>("[data-delete-branch-id]").forEach((btn) => {
+		btn.onclick = () => {
+			const branchId = btn.dataset.deleteBranchId;
+			if (branchId) void actions.deleteBranch(branchId);
 		};
 	});
 }

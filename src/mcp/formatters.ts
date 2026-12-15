@@ -1,19 +1,106 @@
 import { z } from "zod";
-import type { ModelsSnapshot, RunState, UpdateCheckResult } from "../types.js";
+import { DEFAULT_MAX_OUTPUT_CHARS, truncateMarkdownBlockSafe } from "../hub/output-paging.js";
+import type {
+	ModelsSnapshot,
+	OutputPage,
+	RunState,
+	SessionBranchMeta,
+	UpdateCheckResult,
+	WorktreeRecord,
+} from "../types.js";
 
 export const THINKING_LEVEL_ENUM = z.enum(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+export const WORKTREE_MODE_ENUM = z.enum(["smart", "in_place", "always"]);
 
-export function formatRunText(run: RunState): string {
+export function formatRunText(run: RunState, opts?: { maxOutputChars?: number }): string {
+	const labelPart = run.label ? ` "${run.label}"` : "";
 	const lines = [
-		`Run ${run.runId} [${run.status}] (${run.model ?? "unknown"}, thinking=${run.thinkingLevel ?? "off"})`,
-		`Synced steps: ${run.syncedSteps} (${run.translatedMessages} messages), tools run: ${run.toolTrace.length}`,
+		`Run ${run.runId}${labelPart} [${run.status}] (${run.model ?? "unknown"}, thinking=${run.thinkingLevel ?? "off"})`,
+		`Branch: ${run.branchId ?? "main"} | Mode: ${run.executionMode ?? "in_place"} | Synced steps: ${run.syncedSteps} (${run.translatedMessages} messages), tools run: ${run.toolTrace.length}`,
 	];
+	if (run.worktree) {
+		lines.push(`Worktree: ${run.worktree.worktreeCwd} (status=${run.worktree.status})`);
+		if (run.worktree.status === "ready") {
+			lines.push(
+				`Next: Review changes and call sessions(action="apply_worktree", runId="${run.runId}") or sessions(action="cleanup_worktree", runId="${run.runId}").`,
+			);
+		}
+	}
+	if (run.diffSummary?.isGitRepo && run.diffSummary.filesCount > 0) {
+		lines.push(
+			`Net diff: ${run.diffSummary.filesCount} file(s), +${run.diffSummary.totalAdditions} / -${run.diffSummary.totalDeletions}`,
+		);
+	}
 	if (run.modifiedFiles.length > 0) lines.push(`Modified files: ${run.modifiedFiles.join(", ")}`);
 	if (run.usage) lines.push(`Tokens: in=${run.usage.input} out=${run.usage.output} total=${run.usage.totalTokens}`);
+	if (run.contextUsage && run.contextUsage.percent !== null) {
+		const queuedTag = run.contextUsage.pendingCompact ? " [compact queued]" : "";
+		lines.push(
+			`Context: ${run.contextUsage.percent}% (${run.contextUsage.tokens ?? "?"}/${run.contextUsage.contextWindow ?? "?"})${queuedTag}`,
+		);
+	}
+	if (run.compactedAfterRun) lines.push("Post-run compaction: completed");
 	if (run.error) lines.push(`Error: ${run.error}`);
 	lines.push(`Log: ${run.logPath}`);
-	if (run.outputText) lines.push("", run.outputText);
+
+	if (run.outputText) {
+		if (run.outputTruncated && run.outputTotalChars !== undefined) {
+			const nextOff = run.outputNextOffset ?? run.outputText.length;
+			lines.push("", run.outputText);
+			lines.push(
+				"",
+				`[Output truncated: showing ${run.outputText.length} of ${run.outputTotalChars} chars. Call status(runId="${run.runId}", offset=${nextOff}, limit=${DEFAULT_MAX_OUTPUT_CHARS}) to read more.]`,
+			);
+		} else {
+			const maxChars = opts?.maxOutputChars ?? DEFAULT_MAX_OUTPUT_CHARS;
+			const safe = truncateMarkdownBlockSafe(run.outputText, maxChars);
+			lines.push("", safe.preview);
+			if (safe.truncated) {
+				lines.push(
+					"",
+					`[Output truncated: showing ${safe.preview.length} of ${safe.totalChars} chars. Call status(runId="${run.runId}", offset=${safe.nextOffset}, limit=${maxChars}) to read more.]`,
+				);
+			}
+		}
+	}
+
 	return lines.join("\n");
+}
+
+export function formatOutputPageText(run: RunState, page: OutputPage): string {
+	const header = `Run ${run.runId} output [${page.offset}..${page.offset + page.chunk.length} of ${page.totalChars} chars]`;
+	const lines = [header, "", page.chunk];
+	if (page.hasMore) {
+		lines.push(
+			"",
+			`[More output available. Call status(runId="${run.runId}", offset=${page.nextOffset}, limit=${page.limit}) to continue.]`,
+		);
+	}
+	return lines.join("\n");
+}
+
+export function formatBranchesText(cid: string, activeBranchId: string, branches: SessionBranchMeta[]): string {
+	const lines = [`Branches for ${cid} (active=${activeBranchId}):`];
+	for (const b of branches) {
+		const flags: string[] = [];
+		if (b.isActive) flags.push("active");
+		if (b.isRunning) flags.push("running");
+		if (b.parentBranchId) flags.push(`from:${b.parentBranchId}`);
+		if (b.lastRunStatus) flags.push(`last:${b.lastRunStatus}`);
+		const suffix = flags.length ? ` [${flags.join(", ")}]` : "";
+		lines.push(`- ${b.branchId} ("${b.label}", msgs=${b.messageCount ?? 0})${suffix}`);
+	}
+	return lines.join("\n");
+}
+
+export function formatWorktreesText(worktrees: WorktreeRecord[]): string {
+	if (worktrees.length === 0) return "No worktrees recorded.";
+	return worktrees
+		.map(
+			(w) =>
+				`- ${w.runId} [${w.status}] branch=${w.branchId} path=${w.worktreeCwd}${w.conflictFiles?.length ? ` conflicts=[${w.conflictFiles.join(", ")}]` : ""}`,
+		)
+		.join("\n");
 }
 
 export function formatModelsListText(snapshot: ModelsSnapshot, includeDisabled?: boolean): string {

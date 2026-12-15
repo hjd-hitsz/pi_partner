@@ -1,11 +1,12 @@
 import { App } from "@modelcontextprotocol/ext-apps";
-import type { RunState, SessionSummary } from "../src/types.js";
+import type { ContextUsageSnapshot, RunState, SessionBranchMeta, SessionSummary, WorktreeMode, WorktreeRecord } from "../src/types.js";
 import { applyDocumentLang, formatDuration, saveLang, t, type Lang } from "./i18n.js";
 import { icons } from "./icons.js";
 import { createDashboardActions } from "./dashboard/actions.js";
 import {
 	bindExecutionBodyEvents,
 	bindExecutionLogEvents,
+	bindMemoryBranchEvents,
 	bindModelsFilteredEvents,
 	bindModelsTopEvents,
 	bindPolicyEvents,
@@ -15,7 +16,7 @@ import {
 import { createDashboardState, type DashboardTab, hydrateModelsState, syncDraftsFromEffective } from "./dashboard/state.js";
 import { createToastController } from "./dashboard/toast.js";
 import { renderExecutionBody, renderExecutionLogRow } from "./dashboard/views/execution.js";
-import { renderMemoryTab } from "./dashboard/views/memory.js";
+import { renderBranchesList, renderMemoryTab } from "./dashboard/views/memory.js";
 import { renderModelsList, renderModelsToolbarRow, renderModelsTop } from "./dashboard/views/models.js";
 import { renderContextControlStrip, renderPolicyDrawer } from "./dashboard/views/policy.js";
 import {
@@ -36,6 +37,7 @@ const state = createDashboardState(__PI_PARTNER_VERSION__);
 const toast = createToastController(() => state.lang);
 const steerIme = createImeGuard();
 const searchIme = createImeGuard();
+const forkIme = createImeGuard();
 
 let shellMounted = false;
 let slotTopbar!: HTMLElement;
@@ -44,6 +46,15 @@ let slotChrome!: HTMLElement;
 let tablistEl!: HTMLElement;
 let panelLive!: HTMLElement;
 let panelContext!: HTMLElement;
+let slotMemoryBranches!: HTMLElement;
+let branchesTitleEl!: HTMLElement;
+let branchesCountEl!: HTMLElement;
+let branchesDescEl!: HTMLElement;
+let forkBranchForm!: HTMLFormElement;
+let forkLabelInput!: HTMLInputElement;
+let forkBranchSubmitBtn!: HTMLButtonElement;
+let slotMemoryBranchesList!: HTMLElement;
+let slotMemoryBody!: HTMLElement;
 let panelModels!: HTMLElement;
 let slotLiveBody!: HTMLElement;
 let slotLiveComposer!: HTMLElement;
@@ -67,10 +78,23 @@ let lastAbortBtnKey = "";
 let lastSteerSubmitKey = "";
 let lastLiveLogKey = "";
 let lastModelsTitleLang = "";
+let lastBranchesHeadLang = "";
+let lastForkSubmitKey = "";
+
+function hasRunningRun(): boolean {
+	return state.activeRun?.status === "running" || state.runs.some((r) => r.status === "running");
+}
 
 function captureDashboardFocus() {
 	return captureFocusSnapshot(root, (el) => {
 		if (el.dataset.sessionId) return `[data-session-id="${attrEsc(el.dataset.sessionId)}"]`;
+		if (el.dataset.selectRunId) return `[data-select-run-id="${attrEsc(el.dataset.selectRunId)}"]`;
+		if (el.dataset.diffRunId && el.dataset.diffPath) {
+			return `[data-diff-run-id="${attrEsc(el.dataset.diffRunId)}"][data-diff-path="${attrEsc(el.dataset.diffPath)}"]`;
+		}
+		if (el.dataset.worktreeMode) return `#worktree-mode-seg [data-worktree-mode="${attrEsc(el.dataset.worktreeMode)}"]`;
+		if (el.dataset.switchBranchId) return `[data-switch-branch-id="${attrEsc(el.dataset.switchBranchId)}"]`;
+		if (el.dataset.deleteBranchId) return `[data-delete-branch-id="${attrEsc(el.dataset.deleteBranchId)}"]`;
 		if (el.dataset.modelKey) return `.model-toggle-input[data-model-key="${attrEsc(el.dataset.modelKey)}"]`;
 		if (el.dataset.setDefaultProvider && el.dataset.setDefaultModel) {
 			return `.set-default-row-btn[data-set-default-provider="${attrEsc(el.dataset.setDefaultProvider)}"][data-set-default-model="${attrEsc(el.dataset.setDefaultModel)}"]`;
@@ -100,7 +124,7 @@ function renderTabsHtml(): string {
 	return `
 		<button type="button" role="tab" aria-selected="${state.tab === "live"}" tabindex="${state.tab === "live" ? "0" : "-1"}" aria-controls="panel-live" id="tab-live" class="tab-btn ${state.tab === "live" ? "active" : ""}">
 			<span>${esc(t(state.lang, "tabs.live"))}</span>
-			${state.activeRun?.status === "running" ? `<span class="tab-dot" aria-hidden="true"></span>` : ""}
+			${hasRunningRun() ? `<span class="tab-dot" aria-hidden="true"></span>` : ""}
 		</button>
 		<button type="button" role="tab" aria-selected="${state.tab === "context"}" tabindex="${state.tab === "context" ? "0" : "-1"}" aria-controls="panel-context" id="tab-context" class="tab-btn ${state.tab === "context" ? "active" : ""}">
 			<span>${esc(t(state.lang, "tabs.context"))}</span>
@@ -151,7 +175,21 @@ function mountShell(): void {
 								<div id="slot-live-log" class="log-row" hidden></div>
 							</section>
 						</div>
-						<div id="panel-context" role="tabpanel" aria-labelledby="tab-context" class="tab-panel" hidden></div>
+						<div id="panel-context" role="tabpanel" aria-labelledby="tab-context" class="tab-panel" hidden>
+							<section id="slot-memory-branches" class="surface-card" hidden>
+								<div class="section-head">
+									<h2 class="section-title" id="branches-title"></h2>
+									<span class="tab-count num" id="branches-count"></span>
+								</div>
+								<p class="inline-drawer-desc" id="branches-desc"></p>
+								<form id="fork-branch-form" class="fork-form-row">
+									<input id="fork-label-input" class="composer-input" type="text" />
+									<button type="submit" id="fork-branch-submit" class="btn btn-sm btn-primary"></button>
+								</form>
+								<div id="slot-memory-branches-list" class="branch-list"></div>
+							</section>
+							<div id="slot-memory-body" class="tab-panel"></div>
+						</div>
 						<div id="panel-models" role="tabpanel" aria-labelledby="tab-models" class="tab-panel" hidden>
 							<div id="slot-models-top" class="tab-panel"></div>
 							<section id="slot-models-search-card" class="surface-card" hidden>
@@ -181,6 +219,15 @@ function mountShell(): void {
 	tablistEl = document.getElementById("dashboard-tablist")!;
 	panelLive = document.getElementById("panel-live")!;
 	panelContext = document.getElementById("panel-context")!;
+	slotMemoryBranches = document.getElementById("slot-memory-branches")!;
+	branchesTitleEl = document.getElementById("branches-title")!;
+	branchesCountEl = document.getElementById("branches-count")!;
+	branchesDescEl = document.getElementById("branches-desc")!;
+	forkBranchForm = document.getElementById("fork-branch-form") as HTMLFormElement;
+	forkLabelInput = document.getElementById("fork-label-input") as HTMLInputElement;
+	forkBranchSubmitBtn = document.getElementById("fork-branch-submit") as HTMLButtonElement;
+	slotMemoryBranchesList = document.getElementById("slot-memory-branches-list")!;
+	slotMemoryBody = document.getElementById("slot-memory-body")!;
 	panelModels = document.getElementById("panel-models")!;
 	slotLiveBody = document.getElementById("slot-live-body")!;
 	slotLiveComposer = document.getElementById("slot-live-composer")!;
@@ -228,6 +275,24 @@ function mountShell(): void {
 		if (steerIme.shouldBlockFormSubmit() || state.busyAction === "steer") return;
 		state.steerDraft = dashSteerInput.value;
 		void actions.sendSteer();
+	});
+
+	forkBranchSubmitBtn.addEventListener("pointerdown", () => forkIme.onPointerSubmitIntent());
+	forkBranchSubmitBtn.addEventListener("mousedown", () => forkIme.onPointerSubmitIntent());
+
+	bindImeInput({
+		input: forkLabelInput,
+		guard: forkIme,
+		onValueChange: (val) => {
+			state.forkLabelDraft = val;
+		},
+	});
+
+	forkBranchForm.addEventListener("submit", (e) => {
+		e.preventDefault();
+		if (forkIme.shouldBlockFormSubmit() || state.busyAction === "fork") return;
+		state.forkLabelDraft = forkLabelInput.value;
+		void actions.createFork(state.forkLabelDraft);
 	});
 
 	bindImeInput({
@@ -325,6 +390,36 @@ function syncComposer(): void {
 	}
 }
 
+function syncMemoryBranchesCard(): void {
+	const showCard = Boolean(state.selectedCid && state.inspectData && state.branches.length > 0);
+	slotMemoryBranches.hidden = !showCard;
+	if (!showCard) return;
+
+	if (lastBranchesHeadLang !== state.lang) {
+		lastBranchesHeadLang = state.lang;
+		branchesTitleEl.innerHTML = `${icons.gitBranch()}<span>${esc(t(state.lang, "memory.branchesTitle"))}</span>`;
+		branchesDescEl.textContent = t(state.lang, "memory.branchesDesc");
+	}
+	const countStr = String(state.branches.length);
+	if (branchesCountEl.textContent !== countStr) branchesCountEl.textContent = countStr;
+
+	const placeholder = t(state.lang, "memory.forkPlaceholder");
+	if (forkLabelInput.placeholder !== placeholder) forkLabelInput.placeholder = placeholder;
+
+	const forkBusy = state.busyAction === "fork";
+	if (forkLabelInput.disabled !== forkBusy) forkLabelInput.disabled = forkBusy;
+	if (!forkIme.isComposing && forkLabelInput.value !== state.forkLabelDraft) {
+		forkLabelInput.value = state.forkLabelDraft;
+	}
+	if (forkBranchSubmitBtn.disabled !== forkBusy) forkBranchSubmitBtn.disabled = forkBusy;
+
+	const submitKey = `${state.lang}:${forkBusy}`;
+	if (lastForkSubmitKey !== submitKey) {
+		lastForkSubmitKey = submitKey;
+		forkBranchSubmitBtn.innerHTML = `${icons.gitBranch()}<span>${esc(t(state.lang, forkBusy ? "memory.forkCreating" : "memory.forkCreate"))}</span>`;
+	}
+}
+
 function syncModelsSearchCard(): void {
 	const showSearch = state.allModels.length > 0;
 	slotModelsSearchCard.hidden = !showSearch;
@@ -398,7 +493,10 @@ function render() {
 		syncComposer();
 		bindExecutionBodyEvents(bindDeps);
 	} else if (state.tab === "context") {
-		panelContext.innerHTML = renderMemoryTab(state);
+		syncMemoryBranchesCard();
+		slotMemoryBranchesList.innerHTML = renderBranchesList(state);
+		slotMemoryBody.innerHTML = renderMemoryTab(state);
+		bindMemoryBranchEvents(bindDeps);
 	} else {
 		slotModelsTop.innerHTML = renderModelsTop(state);
 		syncModelsSearchCard();
@@ -433,11 +531,33 @@ app.ontoolresult = (result) => {
 		if (!state.selectedCid && state.sessions[0]) state.selectedCid = state.sessions[0].conversationId;
 	}
 	if ("models" in sc) hydrateModelsState(state, sc);
+	if ("runs" in sc && Array.isArray(sc.runs)) {
+		state.runs = sc.runs as RunState[];
+	}
+	if ("branches" in sc && Array.isArray(sc.branches)) {
+		state.branches = sc.branches as SessionBranchMeta[];
+	}
+	if (typeof sc.activeBranchId === "string") {
+		state.activeBranchId = sc.activeBranchId;
+	}
+	if (typeof sc.worktreeMode === "string") {
+		state.worktreeMode = sc.worktreeMode as WorktreeMode;
+	}
+	if ("worktrees" in sc && Array.isArray(sc.worktrees)) {
+		state.worktrees = sc.worktrees as WorktreeRecord[];
+	}
+	if ("contextUsage" in sc && sc.contextUsage) {
+		state.contextUsage = sc.contextUsage as ContextUsageSnapshot;
+	}
 	if ("active" in sc && sc.active) {
 		const incomingRun = sc.active as RunState;
 		const isNewRunning = incomingRun.status === "running" && incomingRun.runId !== prevRunId;
 		state.activeRun = incomingRun;
+		state.selectedRunId = incomingRun.runId;
 		state.selectedCid = incomingRun.conversationId;
+		if (incomingRun.contextUsage && !sc.contextUsage) {
+			state.contextUsage = incomingRun.contextUsage;
+		}
 		if (isNewRunning || (!state.initialLoaded && incomingRun.status === "running")) {
 			state.tab = "live";
 			state.openToolIds.clear();
@@ -458,7 +578,13 @@ void (async () => {
 	toast.ensureHost();
 	document.addEventListener("keydown", (e) => {
 		if (e.key !== "Escape") return;
-		if (steerIme.shouldBlockEscape(e) || searchIme.shouldBlockEscape(e) || e.isComposing || e.keyCode === 229) {
+		if (
+			steerIme.shouldBlockEscape(e) ||
+			searchIme.shouldBlockEscape(e) ||
+			forkIme.shouldBlockEscape(e) ||
+			e.isComposing ||
+			e.keyCode === 229
+		) {
 			return;
 		}
 		let changed = false;
@@ -510,10 +636,10 @@ void (async () => {
 	}
 	void actions.checkUpdate(false, true);
 	window.setInterval(() => {
-		if (state.activeRun?.status === "running") void actions.refreshCurrent();
+		if (hasRunningRun()) void actions.refreshCurrent();
 	}, 2000);
 	window.setInterval(() => {
-		if (state.activeRun?.status === "running") {
+		if (hasRunningRun() && state.activeRun?.status === "running") {
 			const nextDuration = formatDuration(state.activeRun.startedAt, state.activeRun.endedAt, state.lang);
 			document.querySelectorAll(".live-duration").forEach((el) => {
 				el.textContent = nextDuration;

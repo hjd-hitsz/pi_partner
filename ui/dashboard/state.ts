@@ -1,12 +1,17 @@
 import type {
+	ContextUsageSnapshot,
 	DefaultModelSource,
+	FileDiffItem,
 	InspectInfo,
 	ModelInfo,
 	RunState,
+	SessionBranchMeta,
 	SessionSummary,
 	ThinkingLevelValue,
 	UpdateCheckResult,
 	UpdateInstallResult,
+	WorktreeMode,
+	WorktreeRecord,
 } from "../../src/types.js";
 import { getInitialLang, type Lang } from "../i18n.js";
 import { clampThinkingToSupported, resolveThinkingCapabilities } from "../shared/thinking.js";
@@ -22,6 +27,13 @@ export type BusyAction =
 	| "useDefault"
 	| "toggleModels"
 	| "compact"
+	| "cancelCompact"
+	| "fork"
+	| "switchBranch"
+	| "deleteBranch"
+	| "setWorktreeMode"
+	| "applyWorktree"
+	| "cleanupWorktree"
 	| "reset"
 	| "steer"
 	| "abort"
@@ -38,8 +50,15 @@ export interface DashboardState {
 	totalCount: number;
 
 	selectedCid: string | undefined;
+	selectedRunId: string | undefined;
 	activeRun: RunState | undefined;
+	runs: RunState[];
 	inspectData: InspectInfo | undefined;
+	branches: SessionBranchMeta[];
+	activeBranchId: string | undefined;
+	worktreeMode: WorktreeMode;
+	worktrees: WorktreeRecord[];
+	contextUsage: ContextUsageSnapshot | undefined;
 	tab: DashboardTab;
 	polling: boolean;
 	initialLoaded: boolean;
@@ -72,7 +91,13 @@ export interface DashboardState {
 
 	steerDraft: string;
 	deliveryDraft: "steer" | "followUp";
+	forkLabelDraft: string;
 	openToolIds: Set<string>;
+	openDiffFiles: Set<string>;
+	diffCache: Record<string, Record<string, FileDiffItem>>;
+	loadingDiffFiles: Set<string>;
+	fullOutputByRun: Record<string, string>;
+	loadingFullOutputRunId: string | null;
 	confirmReset: boolean;
 	busyAction: BusyAction;
 	copiedKey: string | null;
@@ -92,8 +117,15 @@ export function createDashboardState(version: string): DashboardState {
 		totalCount: 0,
 
 		selectedCid: undefined,
+		selectedRunId: undefined,
 		activeRun: undefined,
+		runs: [],
 		inspectData: undefined,
+		branches: [],
+		activeBranchId: undefined,
+		worktreeMode: "smart",
+		worktrees: [],
+		contextUsage: undefined,
 		tab: "live",
 		polling: false,
 		initialLoaded: false,
@@ -126,7 +158,13 @@ export function createDashboardState(version: string): DashboardState {
 
 		steerDraft: "",
 		deliveryDraft: "steer",
+		forkLabelDraft: "",
 		openToolIds: new Set<string>(),
+		openDiffFiles: new Set<string>(),
+		diffCache: {},
+		loadingDiffFiles: new Set<string>(),
+		fullOutputByRun: {},
+		loadingFullOutputRunId: null,
 		confirmReset: false,
 		busyAction: null,
 		copiedKey: null,

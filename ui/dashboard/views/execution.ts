@@ -1,4 +1,5 @@
-import { formatDuration, t, type Lang } from "../../i18n.js";
+import type { WorktreeRecord } from "../../../src/types.js";
+import { formatDuration, type MessageKey, t, type Lang } from "../../i18n.js";
 import { icons } from "../../icons.js";
 import {
 	renderErrorPanel,
@@ -11,8 +12,55 @@ import {
 import { esc } from "../../shared/dom.js";
 import type { DashboardState } from "../state.js";
 
+function renderWorktreeBanner(
+	runId: string,
+	wt: WorktreeRecord,
+	branchId: string | undefined,
+	s: DashboardState,
+): string {
+	const { lang, busyAction } = s;
+	const statusKey = `run.worktreeStatus.${wt.status}` as MessageKey;
+	const showActions = wt.status === "ready" || wt.status === "conflict";
+	const applying = busyAction === "applyWorktree";
+	const cleaning = busyAction === "cleanupWorktree";
+
+	return `
+		<div class="worktree-banner is-${esc(wt.status)}">
+			<div class="worktree-banner-top">
+				<div class="worktree-banner-meta">
+					${icons.gitMerge()}
+					<span class="worktree-status-badge is-${esc(wt.status)}">${esc(t(lang, statusKey))}</span>
+					<span class="meta-chip mono">${esc(wt.worktreeRoot.split("/").slice(-1)[0] || wt.runId)}</span>
+				</div>
+				${
+					showActions
+						? `<div class="btn-group">
+							<button type="button" id="apply-worktree-btn" data-worktree-run-id="${esc(runId)}" class="btn btn-xs btn-primary" ${applying || cleaning ? "disabled" : ""}>
+								${icons.gitMerge()}
+								<span>${esc(t(lang, applying ? "run.applyingWorktree" : "run.applyWorktree"))}</span>
+							</button>
+							<button type="button" id="cleanup-worktree-btn" data-worktree-run-id="${esc(runId)}" class="btn btn-xs btn-ghost" ${applying || cleaning ? "disabled" : ""}>
+								${icons.trash()}
+								<span>${esc(t(lang, cleaning ? "run.cleaningWorktree" : "run.cleanupWorktree"))}</span>
+							</button>
+						</div>`
+						: ""
+				}
+			</div>
+			<div class="worktree-banner-note">${esc(t(lang, "run.worktreeReviewNote", { branch: branchId || wt.branchId || "main" }))}</div>
+			${
+				wt.conflictFiles && wt.conflictFiles.length > 0
+					? `<div class="worktree-conflicts">
+						${wt.conflictFiles.map((f) => `<span class="tag-badge is-err mono">${esc(f)}</span>`).join("")}
+					</div>`
+					: ""
+			}
+		</div>
+	`;
+}
+
 export function renderExecutionBody(s: DashboardState): string {
-	const { lang, activeRun, initialLoaded, busyAction, filesListOpen, openToolIds, copiedKey } = s;
+	const { lang, activeRun, runs, initialLoaded, busyAction, filesListOpen, openToolIds, copiedKey } = s;
 
 	if (!activeRun) {
 		if (!initialLoaded) {
@@ -43,24 +91,64 @@ export function renderExecutionBody(s: DashboardState): string {
 	}
 
 	const r = activeRun;
+	const fullLoaded = s.fullOutputByRun[r.runId];
+	const displayedOutput = fullLoaded ?? r.outputText;
 
 	return `
+		${
+			runs.length > 1
+				? `<div class="run-switcher" role="tablist" aria-label="${esc(t(lang, "run.activeSwitcherAria"))}">
+					${runs
+						.map((item) => {
+							const active = item.runId === r.runId;
+							const shortLabel = item.label || item.task.trim().slice(0, 26) || t(lang, "run.unnamedTask");
+							return `<button type="button" role="tab" aria-selected="${active}" data-select-run-id="${esc(item.runId)}" class="run-pill ${active ? "active" : ""}" title="${esc(item.task)}">
+								<span class="run-pill-dot is-${esc(item.status)}" aria-hidden="true"></span>
+								<span class="run-pill-label truncate">${esc(shortLabel)}</span>
+								<span class="tag-badge mono">#${esc(item.runId)}</span>
+								${item.executionMode === "worktree" ? `<span class="tag-badge is-wt">${icons.gitBranch()}</span>` : ""}
+							</button>`;
+						})
+						.join("")}
+				</div>`
+				: ""
+		}
+
 		<section class="hero-card">
 			<div class="hero-meta-row">
 				<div class="hero-meta-left">
 					${renderStatusPill(r.status, lang)}
 					<span class="meta-chip mono">#${esc(r.runId)}</span>
+					${
+						r.executionMode === "worktree"
+							? `<span class="meta-chip is-wt">${icons.gitBranch()}<span>${esc(t(lang, "run.execWorktree"))}</span></span>`
+							: r.executionMode === "in_place"
+								? `<span class="meta-chip">${esc(t(lang, "run.execInPlace"))}</span>`
+								: ""
+					}
+					${
+						r.branchId && r.branchId !== "main"
+							? `<span class="meta-chip mono">${icons.gitBranch()}<span>${esc(r.branchId)}</span></span>`
+							: ""
+					}
 				</div>
 				<div class="hero-meta-right">
 					<span class="meta-chip num">${icons.clock()}<span class="live-duration">${esc(formatDuration(r.startedAt, r.endedAt, lang))}</span></span>
 				</div>
 			</div>
+			${r.worktree ? renderWorktreeBanner(r.runId, r.worktree, r.branchId, s) : ""}
 			${renderTelemetryBlock({
 				usage: r.usage,
 				modifiedFiles: r.modifiedFiles,
 				filesListOpen,
 				disclosureId: "files-disclosure",
 				lang,
+				runId: r.runId,
+				diffSummary: r.diffSummary,
+				openDiffFiles: s.openDiffFiles,
+				diffCache: s.diffCache[r.runId],
+				loadingDiffFiles: s.loadingDiffFiles,
+				interactiveDiff: true,
 			})}
 		</section>
 
@@ -89,13 +177,18 @@ export function renderExecutionBody(s: DashboardState): string {
 		${r.error ? renderErrorPanel(r.error, lang) : ""}
 
 		${renderOutputPanel({
-			outputText: r.outputText,
+			outputText: displayedOutput,
 			status: r.status,
 			copied: copiedKey === "output",
 			copyBtnId: "copy-output-btn",
 			preId: "run-output-pre",
 			mdId: "run-output-md",
 			lang,
+			outputTruncated: r.outputTruncated,
+			outputTotalChars: r.outputTotalChars,
+			loadedFullOutput: fullLoaded !== undefined,
+			loadingFullOutput: s.loadingFullOutputRunId === r.runId,
+			loadFullBtnId: "load-full-output-btn",
 		})}
 	`;
 }

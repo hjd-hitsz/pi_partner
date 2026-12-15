@@ -24,7 +24,7 @@ export class ModelService {
 		private deps: {
 			getModelRuntime: () => Promise<ModelRuntime>;
 			modelConfig: ModelConfigStore;
-			managed: Map<string, ManagedSession>;
+			listManagedSessions: () => ManagedSession[];
 			resolveConversationId: (conversationId?: string) => string;
 		},
 	) {}
@@ -105,8 +105,8 @@ export class ModelService {
 		const effectiveDefault = resolveEffectiveDefault(avail, config);
 
 		if (effectiveDefault.model) {
-			for (const [cid, entry] of this.deps.managed.entries()) {
-				if (entry.session.isStreaming || config.sessionOverrides[cid]) continue;
+			for (const entry of this.deps.listManagedSessions()) {
+				if (entry.session.isStreaming || config.sessionOverrides[entry.conversationId]) continue;
 				await applyModelToSession(entry.session, effectiveDefault.model, effectiveDefault.thinkingLevel);
 			}
 		}
@@ -152,9 +152,10 @@ export class ModelService {
 			...(thinkingLevel !== undefined ? { thinkingLevel: effectiveThinking } : {}),
 		});
 
-		const entry = this.deps.managed.get(cid);
-		if (entry && !entry.session.isStreaming) {
-			await applyModelToSession(entry.session, target, effectiveThinking);
+		for (const entry of this.deps.listManagedSessions()) {
+			if (entry.conversationId === cid && !entry.session.isStreaming) {
+				await applyModelToSession(entry.session, target, effectiveThinking);
+			}
 		}
 
 		return {
@@ -172,9 +173,10 @@ export class ModelService {
 		const avail = await mr.getAvailable();
 		const effectiveDefault = resolveEffectiveDefault(avail, config);
 
-		const entry = this.deps.managed.get(cid);
-		if (entry && !entry.session.isStreaming && effectiveDefault.model) {
-			await applyModelToSession(entry.session, effectiveDefault.model, effectiveDefault.thinkingLevel);
+		for (const entry of this.deps.listManagedSessions()) {
+			if (entry.conversationId === cid && !entry.session.isStreaming && effectiveDefault.model) {
+				await applyModelToSession(entry.session, effectiveDefault.model, effectiveDefault.thinkingLevel);
+			}
 		}
 
 		return {
@@ -284,8 +286,9 @@ export class ModelService {
 		const effectiveDefault = resolveEffectiveDefault(avail, config);
 		if (effectiveDefault.model) {
 			const clearedSet = new Set(clearedOverrides);
-			for (const [cid, entry] of this.deps.managed.entries()) {
+			for (const entry of this.deps.listManagedSessions()) {
 				if (entry.session.isStreaming) continue;
+				const cid = entry.conversationId;
 				const affectedByDefault = defaultChangedTo !== undefined && !config.sessionOverrides[cid];
 				const affectedByClear = clearedSet.has(cid);
 				if (!affectedByDefault && !affectedByClear) continue;

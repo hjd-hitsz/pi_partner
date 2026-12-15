@@ -2,8 +2,20 @@ import { registerAppTool } from "@modelcontextprotocol/ext-apps/server";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import type { SessionHub } from "../session-hub.js";
+import type { RunState } from "../types.js";
 import { getRunningVersion } from "../updater.js";
-import { formatRunText, THINKING_LEVEL_ENUM } from "./formatters.js";
+import { formatOutputPageText, formatRunText, THINKING_LEVEL_ENUM } from "./formatters.js";
+
+function stripHeavyPatches(run: RunState): RunState {
+	if (!run.diffSummary?.files.length) return run;
+	return {
+		...run,
+		diffSummary: {
+			...run.diffSummary,
+			files: run.diffSummary.files.map((f) => ({ ...f, patch: "" })),
+		},
+	};
+}
 
 export function registerExecutionTools(server: McpServer, hub: SessionHub): void {
 	registerAppTool(
@@ -12,7 +24,7 @@ export function registerExecutionTools(server: McpServer, hub: SessionHub): void
 		{
 			title: "Execute in Pi Partner",
 			description:
-				"Sync active Antigravity context into Pi SessionManager and execute a substantial coding, refactoring, or build/test verification task with the user's configured Pi model (avoid delegating trivial single-file writes whose exact content is already known). Runs automatically as a native background task until completion—call `monitor` once in the same turn to open the right-hand live dashboard, do NOT set timers or poll status, and yield the turn to wait for automatic wakeup.",
+				"Sync active Antigravity context into Pi SessionManager and execute a substantial coding, refactoring, or build/test verification task with the user's configured Pi model (avoid delegating trivial single-file writes whose exact content is already known). Supports warm context forking (`fork`, `branchId`) and isolated Git Worktree concurrency (`worktree`). Runs automatically as a native background task until completion—call `monitor` once in the same turn to open the right-hand live dashboard, do NOT set timers or poll status, and yield the turn to wait for automatic wakeup.",
 			inputSchema: {
 				task: z
 					.string()
@@ -39,6 +51,24 @@ export function registerExecutionTools(server: McpServer, hub: SessionHub): void
 				model: z.string().optional().describe("Optional Pi model ID override"),
 				thinkingLevel: THINKING_LEVEL_ENUM.optional().describe("Optional thinking level override"),
 				tools: z.array(z.string()).optional().describe("Optional Pi built-in tool allowlist override"),
+				label: z.string().optional().describe("Optional short label shown in the multi-run dashboard switcher"),
+				branchId: z.string().optional().describe("Optional target branch ID (defaults to active conversation branch)"),
+				fork: z
+					.boolean()
+					.optional()
+					.describe("Fork a warm child branch from the current synced leaf before executing (preserves prompt cache)"),
+				forkLabel: z.string().optional().describe("Optional label for the newly forked branch"),
+				worktree: z
+					.union([z.boolean(), z.literal("auto")])
+					.optional()
+					.describe("Isolation override: true forces Git worktree, false forces in-place, omit/'auto' follows global policy (default 'smart')"),
+				maxOutputChars: z
+					.number()
+					.int()
+					.min(500)
+					.max(50000)
+					.optional()
+					.describe("Optional block-safe output truncation budget in chars (default 6000); read remainder via status(offset, limit)"),
 			},
 			_meta: {
 				ui: { resourceUri: "ui://pi-partner/run-card.html" },
@@ -67,9 +97,10 @@ export function registerExecutionTools(server: McpServer, hub: SessionHub): void
 				signal: extra.signal,
 				onProgress,
 			});
+			const compactRun = stripHeavyPatches(run);
 			return {
-				content: [{ type: "text", text: formatRunText(run) }],
-				structuredContent: run as unknown as Record<string, unknown>,
+				content: [{ type: "text", text: formatRunText(run, { maxOutputChars: args.maxOutputChars }) }],
+				structuredContent: compactRun as unknown as Record<string, unknown>,
 			};
 		},
 	);
@@ -79,23 +110,36 @@ export function registerExecutionTools(server: McpServer, hub: SessionHub): void
 		{
 			title: "Pi Partner Run Status",
 			description:
-				"Check live or latest Pi Partner run status, tool trace, streamed output, modified files, and token usage. Use for on-demand inspection only—never poll in a timer loop while execute runs in the background.",
+				"Check live or latest Pi Partner run status, tool trace, net-delta diff, context usage, or paginated full output (`offset`, `limit`). Use for on-demand inspection only—never poll in a timer loop while execute runs in the background.",
 			inputSchema: {
 				conversationId: z.string().optional(),
 				runId: z.string().optional(),
+				offset: z.number().int().min(0).optional().describe("Character offset for paginated full output"),
+				limit: z.number().int().min(200).max(50000).optional().describe("Page size in chars (default 6000)"),
+				includeDiff: z.boolean().optional().describe("Include live net-delta patch content"),
+				diffFile: z.string().optional().describe("Fetch detailed patch for a single relative file path"),
+				includeRuns: z.boolean().optional().describe("Include recent runs list for the conversation"),
 			},
 		},
-		async ({ conversationId, runId }) => {
-			const run = hub.getStatus(conversationId, runId);
+		async ({ conversationId, runId, offset, limit, includeDiff, diffFile, includeRuns }) => {
+			const run = hub.getStatus(conversationId, runId, {
+				offset,
+				limit,
+				includeDiff,
+				diffFile,
+				includeRuns,
+			});
 			if (!run) {
 				return {
 					content: [{ type: "text", text: "No Pi Partner runs recorded for this conversation." }],
 					structuredContent: { found: false },
 				};
 			}
+			const payload = includeDiff || diffFile ? run : stripHeavyPatches(run);
+			const text = run.outputPage ? formatOutputPageText(run, run.outputPage) : formatRunText(run);
 			return {
-				content: [{ type: "text", text: formatRunText(run) }],
-				structuredContent: run as unknown as Record<string, unknown>,
+				content: [{ type: "text", text }],
+				structuredContent: payload as unknown as Record<string, unknown>,
 			};
 		},
 	);
@@ -104,17 +148,23 @@ export function registerExecutionTools(server: McpServer, hub: SessionHub): void
 		"steer",
 		{
 			title: "Steer Pi Partner",
-			description: "Send mid-run steering guidance or a follow-up prompt to the active Pi session.",
+			description: "Send mid-run steering guidance or a follow-up prompt to an active Pi session.",
 			inputSchema: {
 				message: z.string().min(1),
 				delivery: z.enum(["steer", "followUp"]).optional().describe("steer interrupts after current tool; followUp queues after run"),
 				conversationId: z.string().optional(),
+				runId: z.string().optional().describe("Target run ID when multiple concurrent runs are active"),
 			},
 		},
-		async ({ conversationId, message, delivery }) => {
-			const res = await hub.steer(conversationId, message, delivery ?? "steer");
+		async ({ conversationId, message, delivery, runId }) => {
+			const res = await hub.steer(conversationId, message, delivery ?? "steer", runId);
 			return {
-				content: [{ type: "text", text: `Sent ${res.delivery} message to conversation ${res.conversationId}.` }],
+				content: [
+					{
+						type: "text",
+						text: `Sent ${res.delivery} message to conversation ${res.conversationId}${res.runId ? ` (run ${res.runId})` : ""}.`,
+					},
+				],
 				structuredContent: res,
 			};
 		},
@@ -124,18 +174,21 @@ export function registerExecutionTools(server: McpServer, hub: SessionHub): void
 		"abort",
 		{
 			title: "Abort Pi Partner Run",
-			description: "Abort the currently running Pi Partner execution cleanly.",
+			description: "Abort a currently running Pi Partner execution cleanly.",
 			inputSchema: {
 				conversationId: z.string().optional(),
+				runId: z.string().optional().describe("Target run ID when multiple concurrent runs are active"),
 			},
 		},
-		async ({ conversationId }) => {
-			const res = await hub.abort(conversationId);
+		async ({ conversationId, runId }) => {
+			const res = await hub.abort(conversationId, runId);
 			return {
 				content: [
 					{
 						type: "text",
-						text: res.aborted ? `Aborted run for ${res.conversationId}.` : `No active run for ${res.conversationId}.`,
+						text: res.aborted
+							? `Aborted run ${res.runId ?? ""} for ${res.conversationId}.`.replace("  ", " ")
+							: `No active run for ${res.conversationId}.`,
 					},
 				],
 				structuredContent: res,
@@ -169,19 +222,31 @@ export function registerExecutionTools(server: McpServer, hub: SessionHub): void
 				hub.getModelsSnapshot({ includeDisabled: true }),
 			]);
 			const skillsSnapshot = hub.getSkillsSnapshot({ conversationId });
-			const active = hub.getStatus(conversationId);
+			const activeRaw = hub.getStatus(conversationId, undefined, { includeRuns: true });
+			const active = activeRaw ? stripHeavyPatches(activeRaw) : undefined;
+			const runs = hub.getConversationRuns(conversationId).map(stripHeavyPatches);
+			const branchesSnapshot = hub.listBranches(conversationId);
+			const worktreeMode = hub.getWorktreeMode();
+			const worktrees = hub.listWorktrees(conversationId);
+			const inspect = hub.inspectSync(conversationId);
 			const version = getRunningVersion();
 			return {
 				content: [
 					{
 						type: "text",
-						text: `Pi Partner Dashboard v${version} (${sessions.length} session(s), default=${modelsSnapshot.defaultModel ?? "none"}, enabled=${modelsSnapshot.enabledCount}/${modelsSnapshot.totalCount}, skills=${skillsSnapshot.loadedCount}/${skillsSnapshot.totalCount}).${active ? `\n${formatRunText(active)}` : ""}`,
+						text: `Pi Partner Dashboard v${version} (${sessions.length} session(s), branch=${branchesSnapshot.activeBranchId}, worktreeMode=${worktreeMode}, default=${modelsSnapshot.defaultModel ?? "none"}, enabled=${modelsSnapshot.enabledCount}/${modelsSnapshot.totalCount}, skills=${skillsSnapshot.loadedCount}/${skillsSnapshot.totalCount}).${active ? `\n${formatRunText(active)}` : ""}`,
 					},
 				],
 				structuredContent: {
 					version,
 					sessions,
 					active,
+					runs,
+					branches: branchesSnapshot.branches,
+					activeBranchId: branchesSnapshot.activeBranchId,
+					worktreeMode,
+					worktrees,
+					contextUsage: inspect.contextUsage,
 					skills: skillsSnapshot,
 					models: modelsSnapshot.models,
 					defaultModel: modelsSnapshot.defaultModel,

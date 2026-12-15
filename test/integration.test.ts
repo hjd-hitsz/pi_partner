@@ -11,6 +11,7 @@ import { SessionHub } from "../src/session-hub.js";
 
 interface RecordedRequest {
 	model?: string;
+	tools?: unknown[];
 	messages: Array<{ role: string; content?: unknown; tool_calls?: Array<{ function: { name: string } }> }>;
 }
 
@@ -46,7 +47,12 @@ function startMockOpenAIServer() {
 			const lastUser = [...parsed.messages].reverse().find((m) => m.role === "user");
 			const userText = typeof lastUser?.content === "string" ? lastUser.content : JSON.stringify(lastUser?.content ?? "");
 			const isSlow = userText.includes("[SLOW_RUN]");
+			const delayMatch = userText.match(/\[DELAY_(\d+)\]/);
+			const delayMs = delayMatch ? Number(delayMatch[1]) : isSlow ? 120 : 0;
 			const holdUntilAbort = userText.includes("[HOLD_UNTIL_ABORT]");
+			const isLongOutput = userText.includes("[LONG_OUTPUT]");
+			const isWtWorker = userText.includes("[WT_WORKER]");
+			const isCompactionCall = !Array.isArray(parsed.tools) || parsed.tools.length === 0;
 
 			res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
 			const sendChunk = (payload: unknown) => {
@@ -72,7 +78,29 @@ function startMockOpenAIServer() {
 
 			const finishResponse = () => {
 				if (res.writableEnded) return;
-				if (lastRole === "user") {
+				if (isCompactionCall && lastRole === "user") {
+					sendChunk({
+						id: "chatcmpl-compact",
+						object: "chat.completion.chunk",
+						model: reqModel,
+						choices: [
+							{
+								index: 0,
+								delta: { role: "assistant", content: "## Goal\nMock compacted summary.\n## Progress\nDone." },
+								finish_reason: null,
+							},
+						],
+					});
+					sendChunk({
+						id: "chatcmpl-compact",
+						object: "chat.completion.chunk",
+						model: reqModel,
+						choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+						usage: { prompt_tokens: 15, completion_tokens: 10, total_tokens: 25 },
+					});
+				} else if (lastRole === "user") {
+					const targetFile = isWtWorker ? "worker-isolated.txt" : "created-by-pi.txt";
+					const targetContent = isWtWorker ? "hello from isolated worktree" : "hello from pi";
 					sendChunk({
 						id: "chatcmpl-1",
 						object: "chat.completion.chunk",
@@ -100,7 +128,7 @@ function startMockOpenAIServer() {
 									tool_calls: [
 										{
 											index: 0,
-											function: { arguments: JSON.stringify({ path: "created-by-pi.txt", content: "hello from pi" }) },
+											function: { arguments: JSON.stringify({ path: targetFile, content: targetContent }) },
 										},
 									],
 								},
@@ -116,11 +144,24 @@ function startMockOpenAIServer() {
 						usage: { prompt_tokens: 20, completion_tokens: 8, total_tokens: 28 },
 					});
 				} else {
+					const finalText = isLongOutput
+						? [
+								"## Long Report",
+								"",
+								"```ts",
+								...Array.from({ length: 180 }, (_, i) => `export const longLine_${i} = "value_${i}_${"x".repeat(16)}";`),
+								"```",
+								"",
+								"END_OF_LONG_REPORT",
+							].join("\n")
+						: isWtWorker
+							? "Done writing worker-isolated.txt."
+							: "Done writing created-by-pi.txt.";
 					sendChunk({
 						id: "chatcmpl-2",
 						object: "chat.completion.chunk",
 						model: reqModel,
-						choices: [{ index: 0, delta: { role: "assistant", content: "Done writing created-by-pi.txt." }, finish_reason: null }],
+						choices: [{ index: 0, delta: { role: "assistant", content: finalText }, finish_reason: null }],
 					});
 					sendChunk({
 						id: "chatcmpl-2",
@@ -136,8 +177,8 @@ function startMockOpenAIServer() {
 				}
 			};
 
-			if (isSlow) {
-				const delayTimer = setTimeout(finishResponse, 120);
+			if (delayMs > 0) {
+				const delayTimer = setTimeout(finishResponse, delayMs);
 				res.on("close", () => {
 					if (!res.writableEnded) clearTimeout(delayTimer);
 				});
@@ -996,4 +1037,215 @@ describe("Pi Partner real Pi SDK & MCP stdio integration", () => {
 			else process.env.PI_PARTNER_DATA_DIR = prevData;
 		}
 	});
+
+	it("supports P0-3 pagination/net-diff, P1-2 warm branches, and P1-1 smart worktree concurrency + queued compact", async () => {
+		const featureRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pi-partner-v030-e2e-"));
+		const gitRepo = path.join(featureRoot, "repo");
+		const featDataDir = path.join(featureRoot, "data");
+		const featBridgeDir = path.join(featureRoot, "bridge");
+		fs.mkdirSync(gitRepo, { recursive: true });
+		fs.mkdirSync(featDataDir, { recursive: true });
+		fs.mkdirSync(path.join(featBridgeDir, "conversations"), { recursive: true });
+
+		const gitEnv = {
+			...process.env,
+			GIT_AUTHOR_NAME: "Test",
+			GIT_AUTHOR_EMAIL: "test@local",
+			GIT_COMMITTER_NAME: "Test",
+			GIT_COMMITTER_EMAIL: "test@local",
+		};
+		execFileSync("git", ["init"], { cwd: gitRepo, env: gitEnv });
+		fs.writeFileSync(path.join(gitRepo, "seed.txt"), "seed line\n");
+		execFileSync("git", ["add", "."], { cwd: gitRepo, env: gitEnv });
+		execFileSync("git", ["commit", "-m", "initial"], { cwd: gitRepo, env: gitEnv });
+		fs.writeFileSync(path.join(gitRepo, "seed.txt"), "seed line\npre-existing dirty\n");
+
+		const longTranscriptPath = path.join(featureRoot, "long-transcript.jsonl");
+		const longSteps: string[] = [];
+		for (let i = 0; i < 12; i++) {
+			const pad = `turn_${i}_` + "x".repeat(4500);
+			longSteps.push(
+				JSON.stringify({
+					step_index: i * 2,
+					type: "USER_INPUT",
+					content: `<USER_REQUEST>Analyze module ${i} details: ${pad}</USER_REQUEST>`,
+				}),
+			);
+			longSteps.push(
+				JSON.stringify({
+					step_index: i * 2 + 1,
+					type: "PLANNER_RESPONSE",
+					content: `Reviewed module ${i}: ${pad}`,
+				}),
+			);
+		}
+		fs.writeFileSync(longTranscriptPath, longSteps.join("\n") + "\n");
+
+		const cid = "conv-v030-e2e";
+		const bridgeRecord = {
+			conversationId: cid,
+			transcriptPath: longTranscriptPath,
+			workspacePaths: [gitRepo],
+			cwd: gitRepo,
+			modelName: "gemini-4-neon",
+			updatedAt: new Date().toISOString(),
+		};
+		fs.writeFileSync(path.join(featBridgeDir, "conversations", `${cid}.json`), JSON.stringify(bridgeRecord));
+
+		const prevData = process.env.PI_PARTNER_DATA_DIR;
+		const prevBridge = process.env.PI_PARTNER_BRIDGE_DIR;
+		process.env.PI_PARTNER_DATA_DIR = featDataDir;
+		process.env.PI_PARTNER_BRIDGE_DIR = featBridgeDir;
+
+		const hub = new SessionHub();
+		let client: Client | undefined;
+		try {
+			// 1. Concurrent smart worktree isolation + queued post-run compaction
+			const p1 = hub.execute({
+				conversationId: cid,
+				cwd: gitRepo,
+				task: "[DELAY_450] Primary in-place task",
+				label: "primary",
+			});
+			await new Promise((r) => setTimeout(r, 120));
+			const p2 = hub.execute({
+				conversationId: cid,
+				cwd: gitRepo,
+				task: "[WT_WORKER] [DELAY_450] Isolated worker",
+				fork: true,
+				forkLabel: "worker-e2e",
+			});
+			await new Promise((r) => setTimeout(r, 120));
+
+			await expect(hub.abort(cid)).rejects.toThrow(/Specify runId/);
+			const queued = await hub.compact(cid, { queueIfRunning: true });
+			expect(queued.queued).toBe(true);
+
+			const [r1, r2] = await Promise.all([p1, p2]);
+			expect(r1.status).toBe("completed");
+			expect(r1.executionMode).toBe("in_place");
+			expect(r1.compactedAfterRun).toBe(true);
+			expect(r1.contextUsage?.contextWindow).toBe(32768);
+
+			expect(r2.status).toBe("completed");
+			expect(r2.executionMode).toBe("worktree");
+			expect(r2.worktree?.status).toBe("ready");
+			expect(r2.diffSummary?.files.some((f) => f.path === "worker-isolated.txt")).toBe(true);
+			expect(fs.existsSync(path.join(gitRepo, "worker-isolated.txt"))).toBe(false);
+
+			const applied = hub.applyWorktree(r2.runId);
+			expect(applied.applied).toBe(true);
+			expect(applied.filesApplied).toContain("worker-isolated.txt");
+			expect(fs.readFileSync(path.join(gitRepo, "worker-isolated.txt"), "utf8")).toBe("hello from isolated worktree");
+			expect(fs.readFileSync(path.join(gitRepo, "seed.txt"), "utf8")).toContain("pre-existing dirty");
+			expect(execFileSync("git", ["rev-list", "--count", "HEAD"], { cwd: gitRepo, encoding: "utf8" }).trim()).toBe("1");
+
+			const cleaned = hub.cleanupWorktree(r2.runId);
+			expect(cleaned.cleaned).toBe(true);
+
+			// 2. Long output fence-safe truncation + lossless paging + diffFile
+			const rLong = await hub.execute({
+				conversationId: cid,
+				cwd: gitRepo,
+				task: "[LONG_OUTPUT] Produce large fenced output",
+			});
+			expect(rLong.status).toBe("completed");
+			expect(rLong.outputTruncated).toBe(true);
+			expect(rLong.outputTotalChars).toBeGreaterThan(6000);
+			expect(rLong.outputText).not.toContain("END_OF_LONG_REPORT");
+
+			let offset = 0;
+			let fullAssembled = "";
+			while (true) {
+				const st = hub.getStatus(cid, rLong.runId, { offset, limit: 2500 });
+				expect(st?.outputPage).toBeDefined();
+				fullAssembled += st!.outputPage!.chunk;
+				if (!st!.outputPage!.hasMore) break;
+				offset = st!.outputPage!.nextOffset;
+			}
+			expect(fullAssembled).toContain("END_OF_LONG_REPORT");
+
+			const diffSt = hub.getStatus(cid, rLong.runId, { diffFile: "created-by-pi.txt" });
+			expect(diffSt?.diffSummary?.files.find((f) => f.path === "created-by-pi.txt")?.patch).toContain("hello from pi");
+
+			// 3. Verify over MCP stdio: exact 8 tools, pagination tool output, and sessions branch/worktree actions
+			const distServer = path.resolve(import.meta.dirname, "..", "dist", "mcp-server.mjs");
+			const transport = new StdioClientTransport({
+				command: "node",
+				args: [distServer],
+				env: {
+					...process.env,
+					PI_PARTNER_HOST_PI_DIR: hostPiDir,
+					PI_PARTNER_BRIDGE_DIR: featBridgeDir,
+					PI_PARTNER_DATA_DIR: featDataDir,
+					PI_PARTNER_UPDATE_API_BASE: mockServer.origin,
+				},
+			});
+			client = new Client({ name: "v030-e2e-client", version: "0.1.0" });
+			await client.connect(transport);
+
+			const toolsList = await client.listTools();
+			expect(toolsList.tools.map((t) => t.name).sort()).toEqual([
+				"abort",
+				"execute",
+				"models",
+				"monitor",
+				"sessions",
+				"status",
+				"steer",
+				"update",
+			]);
+
+			const execMcp = await client.callTool({
+				name: "execute",
+				arguments: { conversationId: cid, cwd: gitRepo, task: "[LONG_OUTPUT] MCP long output" },
+			});
+			const execSc = execMcp.structuredContent as { runId: string; outputTruncated?: boolean };
+			expect(execSc.outputTruncated).toBe(true);
+			expect((execMcp.content as Array<{ text: string }>)[0].text).toContain("status(");
+
+			const pageRes = await client.callTool({
+				name: "status",
+				arguments: { conversationId: cid, runId: execSc.runId, offset: 6000, limit: 4000 },
+			});
+			expect((pageRes.structuredContent as { outputPage?: { offset: number; chunk: string } }).outputPage?.offset).toBe(6000);
+
+			const forkRes = await client.callTool({
+				name: "sessions",
+				arguments: { action: "fork", conversationId: cid, label: "mcp-fork" },
+			});
+			const forkId = (forkRes.structuredContent as { branchId: string }).branchId;
+			expect(forkId).toBeTruthy();
+
+			const swRes = await client.callTool({
+				name: "sessions",
+				arguments: { action: "switch_branch", conversationId: cid, branchId: forkId },
+			});
+			expect((swRes.structuredContent as { branchId: string }).branchId).toBe(forkId);
+
+			const wtModeRes = await client.callTool({
+				name: "sessions",
+				arguments: { action: "set_worktree_mode", worktreeMode: "always" },
+			});
+			expect((wtModeRes.structuredContent as { worktreeMode: string }).worktreeMode).toBe("always");
+
+			await client.callTool({
+				name: "sessions",
+				arguments: { action: "set_worktree_mode", worktreeMode: "smart" },
+			});
+
+			const delRes = await client.callTool({
+				name: "sessions",
+				arguments: { action: "delete_branch", conversationId: cid, branchId: forkId },
+			});
+			expect((delRes.structuredContent as { deleted: boolean }).deleted).toBe(true);
+		} finally {
+			if (client) await client.close();
+			hub.disposeAll();
+			if (prevBridge === undefined) delete process.env.PI_PARTNER_BRIDGE_DIR;
+			else process.env.PI_PARTNER_BRIDGE_DIR = prevBridge;
+			if (prevData === undefined) delete process.env.PI_PARTNER_DATA_DIR;
+			else process.env.PI_PARTNER_DATA_DIR = prevData;
+		}
+	}, 20_000);
 });

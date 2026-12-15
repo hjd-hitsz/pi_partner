@@ -17,6 +17,8 @@ export interface SyncCursor {
 }
 
 export interface ManagedSession {
+	conversationId: string;
+	branchId: string;
 	session: AgentSession;
 	cwd: string;
 	toolsKey: string;

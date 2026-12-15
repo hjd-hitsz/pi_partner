@@ -7,9 +7,12 @@
 ## 核心特性
 
 - **逐轮结构化等价上下文同步**：增量解析 Antigravity 的 `transcript.jsonl` / `transcript_full.jsonl` 与 Markdown Artifacts，将 Antigravity 的文件/命令/检索工具（`read_file`、`write_file`、`edit_file`、`multi_replace_file_content`、`run_command`、`grep_search`、`find_by_name`、`list_dir`）等价映射为 Pi 原生工具（`read`、`write`、`edit`、`bash`、`grep`、`find`、`ls`），自动跳过 `pi-partner` 自身回声调用，并按对话 ID 1:1 追加写入持久化 Pi `SessionManager`。
-- **零配置复用本机模型 + 数据完全隔离**：**严格只读**宿主机 `~/.pi/agent/models.json` 与 `auth.json`（不加锁、不回写），所有插件运行态数据、凭据覆盖、Session JSONL 与运行日志均保存在 `${PLUGIN_DATA}`（默认回退 `~/.pi-partner/data`）。
+- **零配置复用本机模型 + 数据完全隔离**：**严格只读**宿主机 `~/.pi/agent/models.json` 与 `auth.json`（不加锁、不回写），所有插件运行态数据、凭据覆盖、隔离策略配置、热分叉记录、Worktree、Session JSONL 与运行日志均保存在 `${PLUGIN_DATA}`（默认回退 `~/.pi-partner/data`）。
+- **防上下文爆炸剪枝与按需分页**：对 `execute` / `status` 输出自动执行 Markdown 代码块围栏安全截断（默认 `6000` 字符，完整原文落盘日志目录）并剔除默认结构化载荷中的重型 Patch，需要全文时通过 `status(runId, offset, limit)` 无损分页续读。
+- **零污染净增量 Diff 与上下文水位条**：运行前通过 `git stash create` 建立只读零提交基线（不改变 `HEAD`、暂存区或用户的 `stash` 列表），面板实时渲染本轮净 `+N -M` 文件胶囊与红绿 Diff 查看器，并配有顶栏上下文窗口水位条（`70%` 提示 / `85%` 高危），支持空闲立即压缩或运行中排队跑完压缩。
+- **热分叉与智能 Git Worktree 并发隔离**：支持在不打断现有运行的前提下从当前分支创建 `__fork_` JSONL 热记忆分叉，并在 `in_place` / `smart`（默认：单任务就地运行，同仓库并发自动建 Worktree）/ `always` 三档隔离策略下并行执行多任务；隔离改动经主控审查后调用 `apply_worktree`（干跑冲突预检，不自动提交）合入主目录。
 - **原生后台任务托管 + 右侧边栏自动驻留**：`execute` 默认配置 `"background": "always"` 与 `"timeoutSeconds": -1`，阻塞执行至终态并上报 MCP `notifications/progress` 与宿主取消信号联动（`AbortSignal` -> `hub.abort()`）；发起委托后主模型顺手调用一次预加载前台工具 `monitor`（`"eager": true`, `"background": "off"`）即可自动在右侧弹开并复用 **Pi Partner** 控制面板，主对话保持清爽不阻塞，任务完成后自动唤醒并可在右侧直接通过 `steer` / `followUp` / `abort` 干预。
-- **MCP Apps 实时工作台面板**：在 Antigravity App 中提供 Execution-First 侧边栏（`aux_pane`）/ 全屏（`global`）控制中心及内联卡片（支持 Step Card 时间轴、动态模型思考档位与 Markdown 报告渲染）；在 Antigravity CLI 与 IDE 中自动降级为清晰纯文本。
+- **MCP Apps 实时工作台面板**：在 Antigravity App 中提供 Execution-First 侧边栏（`aux_pane`）/ 全屏（`global`）控制中心及内联卡片（支持多运行切换、可点击红绿 Diff、上下文水位条、热分叉管理、Step Card 时间轴、动态模型思考档位与 Markdown 报告渲染）；在 Antigravity CLI 与 IDE 中自动降级为清晰纯文本。
 
 ## 安装使用
 
@@ -52,12 +55,12 @@ agy plugin install .tmp/release/pi-partner
 
 | 工具 | 预加载 (Eager) | 说明 |
 |---|---|---|
-| `execute` | 是 | 增量同步 Antigravity 上下文并在 Pi 中执行编码任务；默认作为 Antigravity 原生后台任务运行至终态（`"background": "always"`，`"timeoutSeconds": -1`） |
-| `monitor` | 是 | 在 Antigravity App 右侧边栏（`aux_pane`，`"background": "off"`）或左侧 Plugins 全屏（`global`）自动弹开并复用 **Pi Partner** 实时工作台，与后台任务无缝联动 |
-| `status` | 是 | 按需查询运行状态、已同步步数、工具轨迹、改动文件、Token 用量与日志路径 |
-| `steer` | 是 | 运行中向 Pi 会话发送即时纠偏（`steer`）或排队追加指令（`followUp`） |
-| `abort` | 是 | 优雅中止当前运行（同时自动响应宿主 `AbortSignal` / Overview Cancel Task） |
-| `sessions` | 否 | 列出映射会话（`list`）、预览翻译上下文（`inspect`）、压缩历史（`compact`）或重置（`reset`） |
+| `execute` | 是 | 增量同步 Antigravity 上下文并在 Pi 中执行编码任务（`"background": "always"`，`"timeoutSeconds": -1`），支持 `fork`/`branchId`、`worktree`（`true\|"auto"\|false`）、`label` 与 `maxOutputChars` |
+| `monitor` | 是 | 在 Antigravity App 右侧边栏（`aux_pane`，`"background": "off"`）或左侧 Plugins 全屏（`global`）自动弹开并复用 **Pi Partner** 实时工作台，展示多运行切换、红绿 Diff、上下文水位与分支状态 |
+| `status` | 是 | 按需查询运行状态（`runId`）、已同步步数、工具轨迹、净增量 Diff（`includeDiff`/`diffFile`）、`includeRuns`、上下文水位或无损分页输出（`offset`/`limit`） |
+| `steer` | 是 | 运行中向 Pi 会话发送即时纠偏（`steer`）或排队追加指令（`followUp`），多任务并发时支持指定 `runId` |
+| `abort` | 是 | 优雅中止当前运行（多任务并发时支持指定 `runId`，并自动响应宿主 `AbortSignal` / Overview Cancel Task） |
+| `sessions` | 否 | 列出映射会话（`list`）、预览上下文/水位/分支/Worktree（`inspect`）、压缩或排队压缩（`compact` / `cancel_compact`）、热分叉管理（`branches` / `fork` / `switch_branch` / `delete_branch`）、工作树策略与合入清理（`set_worktree_mode` / `worktrees` / `apply_worktree` / `cleanup_worktree`）或重置（`reset`） |
 | `models` | 否 | 列出模型（`list`，支持 `includeDisabled` 与各模型实际思考档位）、设置全局默认模型与思考深度（`set_default`）、设置或清除单对话覆盖（`set` / `use_default`），或启用/停用模型（`set_enabled`） |
 | `update` | 否 | 面向控制面板（`visibility: ["app"]`）：检查 GitHub Release（`check`）或下载校验 SHA-256 并原子升级插件（`install`） |
 
@@ -84,7 +87,10 @@ Antigravity 宿主的 **Customizations > Installed** 界面仅对官方 Marketpl
 | `auth.json` | 仅只读（不加锁） | 仅写入 `${PLUGIN_DATA}/agent/auth-overlay.json` |
 | `settings.json` | 首次运行时只读导入 | `${PLUGIN_DATA}/agent/settings.json` |
 | `model-config.json` | 不触碰 | `${PLUGIN_DATA}/model-config.json`（全局默认模型、启用模型列表、单对话覆盖） |
-| `sessions/` | 不触碰 | `${PLUGIN_DATA}/sessions/<conversationId>.jsonl` |
+| `runtime-config.json` | 不触碰 | `${PLUGIN_DATA}/runtime-config.json`（全局 Worktree 隔离策略：`in_place` \| `smart` \| `always`） |
+| `branches/` | 不触碰 | `${PLUGIN_DATA}/branches/<conversationId>.json`（热分叉注册表与活跃分支指针） |
+| `worktrees/` | 不触碰 | `${PLUGIN_DATA}/worktrees/`（隔离 Git Worktree 工作区与状态注册表） |
+| `sessions/` | 不触碰 | `${PLUGIN_DATA}/sessions/<conversationId>.jsonl`（含 `__fork_<branchId>.jsonl`） |
 
 ## 安全说明
 

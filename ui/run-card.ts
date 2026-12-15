@@ -1,5 +1,5 @@
 import { App } from "@modelcontextprotocol/ext-apps";
-import type { RunState } from "../src/types.js";
+import type { FileDiffItem, OutputPage, RunState } from "../src/types.js";
 import { applyDocumentLang, formatDuration, formatThinkingLevel, getInitialLang, saveLang, t, type Lang } from "./i18n.js";
 import { icons } from "./icons.js";
 import {
@@ -32,6 +32,11 @@ let steerDraft = "";
 let traceListOpen: boolean | undefined;
 let filesListOpen = false;
 const openToolIds = new Set<string>();
+const openDiffFiles = new Set<string>();
+const diffCache: Record<string, Record<string, FileDiffItem>> = {};
+const loadingDiffFiles = new Set<string>();
+const fullOutputByRun: Record<string, string> = {};
+let loadingFullOutputRunId: string | null = null;
 let busyAction: "steer" | "abort" | null = null;
 let cardError: string | null = null;
 let copiedKey: "task" | "output" | null = null;
@@ -64,6 +69,74 @@ function setLanguage(next: Lang) {
 	render();
 }
 
+async function toggleCardFileDiff(runId: string, filePath: string) {
+	if (!runId || !filePath) return;
+	if (openDiffFiles.has(filePath)) {
+		openDiffFiles.delete(filePath);
+		render();
+		return;
+	}
+	openDiffFiles.add(filePath);
+	const existing = diffCache[runId]?.[filePath] ?? currentRun?.diffSummary?.files.find((f) => f.path === filePath);
+	if (existing && (existing.patch || existing.binary || existing.status === "D")) {
+		render();
+		return;
+	}
+	const key = `${runId}:${filePath}`;
+	loadingDiffFiles.add(key);
+	render();
+	try {
+		const res = await app.callServerTool({
+			name: "status",
+			arguments: { conversationId: currentRun?.conversationId, runId, diffFile: filePath },
+		});
+		const sc = res.structuredContent as RunState | undefined;
+		const fetched = sc?.diffSummary?.files.find((f) => f.path === filePath);
+		if (fetched) {
+			diffCache[runId] ??= {};
+			diffCache[runId][filePath] = fetched;
+		}
+	} catch (err) {
+		cardError = t(lang, "toast.error", { message: err instanceof Error ? err.message : String(err) });
+	} finally {
+		loadingDiffFiles.delete(key);
+		render();
+	}
+}
+
+async function loadCardFullOutput(runId: string) {
+	if (!runId || loadingFullOutputRunId === runId) return;
+	loadingFullOutputRunId = runId;
+	render();
+	try {
+		let offset = 0;
+		let assembled = "";
+		for (let i = 0; i < 200; i++) {
+			const res = await app.callServerTool({
+				name: "status",
+				arguments: { conversationId: currentRun?.conversationId, runId, offset, limit: 12000 },
+			});
+			const errMsg = extractToolError(res);
+			if (errMsg) throw new Error(errMsg);
+			const sc = res.structuredContent as (RunState & { outputPage?: OutputPage }) | undefined;
+			const page = sc?.outputPage;
+			if (!page) {
+				if (sc?.outputText && assembled.length === 0) assembled = sc.outputText;
+				break;
+			}
+			assembled += page.chunk;
+			if (!page.hasMore || page.nextOffset <= offset) break;
+			offset = page.nextOffset;
+		}
+		fullOutputByRun[runId] = assembled;
+	} catch (err) {
+		cardError = t(lang, "toast.error", { message: err instanceof Error ? err.message : String(err) });
+	} finally {
+		loadingFullOutputRunId = null;
+		render();
+	}
+}
+
 async function submitSteer() {
 	const msg = steerDraft.trim();
 	if (!msg || !currentRun) return;
@@ -73,7 +146,12 @@ async function submitSteer() {
 	try {
 		const res = await app.callServerTool({
 			name: "steer",
-			arguments: { conversationId: currentRun.conversationId, message: msg, delivery: "steer" },
+			arguments: {
+				conversationId: currentRun.conversationId,
+				runId: currentRun.runId,
+				message: msg,
+				delivery: "steer",
+			},
 		});
 		const errMsg = extractToolError(res);
 		if (errMsg) throw new Error(errMsg);
@@ -94,7 +172,7 @@ async function triggerAbort() {
 	try {
 		const res = await app.callServerTool({
 			name: "abort",
-			arguments: { conversationId: currentRun.conversationId },
+			arguments: { conversationId: currentRun.conversationId, runId: currentRun.runId },
 		});
 		const errMsg = extractToolError(res);
 		if (errMsg) throw new Error(errMsg);
@@ -165,6 +243,19 @@ function bindCardBodyEvents(r?: RunState) {
 		};
 	}
 
+	document.querySelectorAll<HTMLButtonElement>("[data-diff-run-id][data-diff-path]").forEach((btn) => {
+		btn.onclick = () => {
+			const rid = btn.dataset.diffRunId;
+			const filePath = btn.dataset.diffPath;
+			if (rid && filePath) void toggleCardFileDiff(rid, filePath);
+		};
+	});
+
+	const loadFullBtn = document.getElementById("card-load-full-btn");
+	if (loadFullBtn) {
+		loadFullBtn.onclick = () => void loadCardFullOutput(r.runId);
+	}
+
 	const traceDetails = document.getElementById("card-trace-details") as HTMLDetailsElement | null;
 	if (traceDetails) {
 		traceDetails.ontoggle = () => {
@@ -187,8 +278,9 @@ function bindCardBodyEvents(r?: RunState) {
 	}
 
 	const copyBtn = document.getElementById("card-copy-btn");
-	if (copyBtn && r.outputText) {
-		copyBtn.onclick = () => void handleCopy(r.outputText, "output");
+	const outText = fullOutputByRun[r.runId] ?? r.outputText;
+	if (copyBtn && outText) {
+		copyBtn.onclick = () => void handleCopy(outText, "output");
 	}
 }
 
@@ -237,11 +329,13 @@ function render() {
 	mountShell();
 	applyDocumentLang(lang, "page.cardTitle");
 
-	const focusSnap = captureFocusSnapshot(root, (el) =>
-		el.tagName === "SUMMARY" && el.parentElement?.id === "card-trace-details"
-			? "#card-trace-details > summary"
-			: undefined,
-	);
+	const focusSnap = captureFocusSnapshot(root, (el) => {
+		if (el.tagName === "SUMMARY" && el.parentElement?.id === "card-trace-details") {
+			return "#card-trace-details > summary";
+		}
+		if (el.dataset.diffPath) return `[data-diff-path="${el.dataset.diffPath}"]`;
+		return undefined;
+	});
 	const prevOutputScroll = document.getElementById("card-output-pre")?.scrollTop ?? null;
 
 	if (!currentRun) {
@@ -260,12 +354,16 @@ function render() {
 	const r = currentRun;
 	const thinkingText = formatThinkingLevel(r.thinkingLevel ?? "off", lang);
 	const isTraceOpen = traceListOpen ?? r.status === "running";
+	const fullLoaded = fullOutputByRun[r.runId];
+	const displayedOutput = fullLoaded ?? r.outputText;
 
 	cardBodyEl.innerHTML = `
 		<div class="card-topbar">
 			<div class="card-meta-row">
 				${renderStatusPill(r.status, lang)}
 				<span class="meta-chip mono">#${esc(r.runId)}</span>
+				${r.executionMode === "worktree" ? `<span class="meta-chip is-wt">${icons.gitBranch()}<span>${esc(t(lang, "run.execWorktree"))}</span></span>` : ""}
+				${r.branchId && r.branchId !== "main" ? `<span class="meta-chip mono">${icons.gitBranch()}<span>${esc(r.branchId)}</span></span>` : ""}
 				<span class="meta-chip mono">${esc(splitModelLabel(r.model).name)}</span>
 				<span class="meta-chip">${esc(thinkingText)}</span>
 			</div>
@@ -281,6 +379,12 @@ function render() {
 			filesListOpen,
 			disclosureId: "card-files-disclosure",
 			lang,
+			runId: r.runId,
+			diffSummary: r.diffSummary,
+			openDiffFiles,
+			diffCache: diffCache[r.runId],
+			loadingDiffFiles,
+			interactiveDiff: true,
 		})}
 
 		${renderTaskPanel({
@@ -312,13 +416,18 @@ function render() {
 		${r.error ? renderErrorPanel(r.error, lang) : ""}
 
 		${renderOutputPanel({
-			outputText: r.outputText,
+			outputText: displayedOutput,
 			status: r.status,
 			copied: copiedKey === "output",
 			copyBtnId: "card-copy-btn",
 			preId: "card-output-pre",
 			mdId: "card-output-md",
 			lang,
+			outputTruncated: r.outputTruncated,
+			outputTotalChars: r.outputTotalChars,
+			loadedFullOutput: fullLoaded !== undefined,
+			loadingFullOutput: loadingFullOutputRunId === r.runId,
+			loadFullBtnId: "card-load-full-btn",
 		})}
 
 		${

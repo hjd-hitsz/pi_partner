@@ -2,20 +2,61 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import type { SessionHub } from "../session-hub.js";
 import { checkForUpdate, installUpdate } from "../updater.js";
-import { formatModelsListText, formatUpdateCheckText, THINKING_LEVEL_ENUM } from "./formatters.js";
+import {
+	formatBranchesText,
+	formatModelsListText,
+	formatUpdateCheckText,
+	formatWorktreesText,
+	THINKING_LEVEL_ENUM,
+	WORKTREE_MODE_ENUM,
+} from "./formatters.js";
 
 export function registerManagementTools(server: McpServer, hub: SessionHub): void {
 	server.registerTool(
 		"sessions",
 		{
 			title: "Manage Pi Partner Sessions",
-			description: "List mapped sessions, inspect synced Antigravity-to-Pi context, compact history, or reset a session.",
+			description:
+				"List mapped sessions, inspect synced context/branches/worktrees, compact or queue compaction, reset, fork/switch/delete warm branches, and manage or apply Git worktrees.",
 			inputSchema: {
-				action: z.enum(["list", "inspect", "compact", "reset"]),
+				action: z.enum([
+					"list",
+					"inspect",
+					"compact",
+					"cancel_compact",
+					"reset",
+					"branches",
+					"fork",
+					"switch_branch",
+					"delete_branch",
+					"set_worktree_mode",
+					"worktrees",
+					"apply_worktree",
+					"cleanup_worktree",
+				]),
 				conversationId: z.string().optional(),
+				branchId: z.string().optional().describe("Target branch ID for compact, reset, switch_branch, delete_branch"),
+				fromBranchId: z.string().optional().describe("Source branch ID to fork from (defaults to active branch)"),
+				label: z.string().optional().describe("Human-readable label for a newly forked branch"),
+				queueIfRunning: z.boolean().optional().describe("For action='compact': queue compaction after active run finishes"),
+				worktreeMode: WORKTREE_MODE_ENUM.optional().describe("Global worktree policy for action='set_worktree_mode'"),
+				runId: z.string().optional().describe("Worktree run ID for action='apply_worktree' or 'cleanup_worktree'"),
+				cleanupAfter: z.boolean().optional().describe("For action='apply_worktree': remove worktree immediately after clean apply"),
+				force: z.boolean().optional().describe("For action='cleanup_worktree': force cleanup"),
 			},
 		},
-		async ({ action, conversationId }) => {
+		async ({
+			action,
+			conversationId,
+			branchId,
+			fromBranchId,
+			label,
+			queueIfRunning,
+			worktreeMode,
+			runId,
+			cleanupAfter,
+			force,
+		}) => {
 			if (action === "list") {
 				const sessions = await hub.listSessions();
 				return {
@@ -31,16 +72,110 @@ export function registerManagementTools(server: McpServer, hub: SessionHub): voi
 				};
 			}
 			if (action === "compact") {
-				const res = await hub.compact(conversationId);
+				const res = await hub.compact(conversationId, { branchId, queueIfRunning });
+				const text = res.queued
+					? `Queued compaction for ${res.conversationId} (${res.branchId}) after current run completes.`
+					: `Compacted ${res.conversationId} (${res.branchId}, ${res.tokensBefore} tokens).`;
 				return {
-					content: [{ type: "text", text: `Compacted ${res.conversationId} (${res.tokensBefore} tokens).` }],
-					structuredContent: res,
+					content: [{ type: "text", text }],
+					structuredContent: res as unknown as Record<string, unknown>,
 				};
 			}
-			const res = hub.reset(conversationId);
+			if (action === "cancel_compact") {
+				const res = hub.cancelQueuedCompact(conversationId, branchId);
+				return {
+					content: [
+						{
+							type: "text",
+							text: res.cancelled
+								? `Cancelled queued compaction for ${res.conversationId} (${res.branchId}).`
+								: `No queued compaction for ${res.conversationId} (${res.branchId}).`,
+						},
+					],
+					structuredContent: res as unknown as Record<string, unknown>,
+				};
+			}
+			if (action === "branches") {
+				const res = hub.listBranches(conversationId);
+				return {
+					content: [{ type: "text", text: formatBranchesText(res.conversationId, res.activeBranchId, res.branches) }],
+					structuredContent: res as unknown as Record<string, unknown>,
+				};
+			}
+			if (action === "fork") {
+				const created = hub.forkBranch(conversationId, { fromBranchId, label });
+				return {
+					content: [
+						{
+							type: "text",
+							text: `Forked branch ${created.branchId} ("${created.label}") from ${created.parentBranchId ?? "main"} in ${created.conversationId}.`,
+						},
+					],
+					structuredContent: created as unknown as Record<string, unknown>,
+				};
+			}
+			if (action === "switch_branch") {
+				if (!branchId) throw new Error("branchId is required for sessions action='switch_branch'.");
+				const switched = hub.switchBranch(conversationId, branchId);
+				return {
+					content: [
+						{
+							type: "text",
+							text: `Switched active branch of ${switched.conversationId} to ${switched.branchId} ("${switched.label}").`,
+						},
+					],
+					structuredContent: switched as unknown as Record<string, unknown>,
+				};
+			}
+			if (action === "delete_branch") {
+				if (!branchId) throw new Error("branchId is required for sessions action='delete_branch'.");
+				const deleted = hub.deleteBranch(conversationId, branchId);
+				return {
+					content: [
+						{
+							type: "text",
+							text: `Deleted branch ${branchId} from ${deleted.conversationId} (active=${deleted.activeBranchId}).`,
+						},
+					],
+					structuredContent: deleted as unknown as Record<string, unknown>,
+				};
+			}
+			if (action === "set_worktree_mode") {
+				if (!worktreeMode) throw new Error("worktreeMode is required for sessions action='set_worktree_mode'.");
+				const res = hub.setWorktreeMode(worktreeMode);
+				return {
+					content: [{ type: "text", text: `Global worktree mode set to ${res.worktreeMode}.` }],
+					structuredContent: res as unknown as Record<string, unknown>,
+				};
+			}
+			if (action === "worktrees") {
+				const worktrees = hub.listWorktrees(conversationId);
+				return {
+					content: [{ type: "text", text: formatWorktreesText(worktrees) }],
+					structuredContent: { worktrees },
+				};
+			}
+			if (action === "apply_worktree") {
+				if (!runId) throw new Error("runId is required for sessions action='apply_worktree'.");
+				const res = hub.applyWorktree(runId, { cleanupAfter });
+				return {
+					content: [{ type: "text", text: res.message }],
+					structuredContent: res as unknown as Record<string, unknown>,
+				};
+			}
+			if (action === "cleanup_worktree") {
+				if (!runId) throw new Error("runId is required for sessions action='cleanup_worktree'.");
+				const res = hub.cleanupWorktree(runId, { force });
+				return {
+					content: [{ type: "text", text: `Cleaned up worktree for run ${runId}.` }],
+					structuredContent: res as unknown as Record<string, unknown>,
+				};
+			}
+
+			const res = hub.reset(conversationId, branchId);
 			return {
 				content: [{ type: "text", text: `Reset Pi Partner session for ${res.conversationId}.` }],
-				structuredContent: res,
+				structuredContent: res as unknown as Record<string, unknown>,
 			};
 		},
 	);

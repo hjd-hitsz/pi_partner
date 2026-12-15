@@ -1,4 +1,4 @@
-import type { ThinkingLevelValue } from "../../../src/types.js";
+import type { ThinkingLevelValue, WorktreeMode } from "../../../src/types.js";
 import { formatCompactNumber, formatThinkingLevel, t, type Lang } from "../../i18n.js";
 import { icons } from "../../icons.js";
 import { esc } from "../../shared/dom.js";
@@ -52,8 +52,55 @@ export function renderThinkingControls(params: {
 	`;
 }
 
+function renderContextWatermark(s: DashboardState): string {
+	const { lang, busyAction } = s;
+	const ctx = s.contextUsage ?? s.activeRun?.contextUsage;
+	if (!ctx || !ctx.contextWindow || ctx.tokens === null) return "";
+	const rawPct = ctx.percent ?? Math.round((ctx.tokens / ctx.contextWindow) * 1000) / 10;
+	const barPct = Math.min(100, Math.max(0, rawPct));
+	const level =
+		ctx.level === "unknown"
+			? rawPct >= 85
+				? "critical"
+				: rawPct >= 70
+					? "warn"
+					: "ok"
+			: ctx.level;
+	const tip = `${t(lang, "ctx.usageLabel")}: ${t(lang, "ctx.tokensPct", {
+		tokens: formatCompactNumber(ctx.tokens),
+		window: formatCompactNumber(ctx.contextWindow),
+		pct: rawPct.toFixed(1),
+	})}`;
+	const activeBranch = s.activeBranchId ?? "main";
+	const branchRunning =
+		s.runs.some((r) => r.status === "running" && (r.branchId ?? "main") === activeBranch) ||
+		(s.activeRun?.status === "running" && (s.activeRun.branchId ?? "main") === activeBranch);
+
+	let compactBtnHtml = "";
+	if (ctx.pendingCompact) {
+		compactBtnHtml = `<button type="button" id="cancel-compact-btn" class="btn btn-xs is-warn-btn" ${busyAction === "cancelCompact" ? "disabled" : ""}><span>${esc(t(lang, "ctx.compactQueued"))} ×</span></button>`;
+	} else if (level === "warn" || level === "critical" || rawPct >= 70) {
+		const isBusy = busyAction === "compact";
+		compactBtnHtml = `<button type="button" id="quick-compact-btn" class="btn btn-xs ${level === "critical" ? "btn-danger" : "is-warn-btn"}" ${isBusy ? "disabled" : ""}>
+			${icons.compact()}
+			<span>${esc(t(lang, isBusy ? "controls.compacting" : branchRunning ? "ctx.compactAfterRun" : "ctx.compactNow"))}</span>
+		</button>`;
+	}
+
+	return `
+		<div class="ctx-meter-wrap">
+			<div class="ctx-meter is-${esc(level)}" title="${esc(tip)}" role="meter" aria-label="${esc(t(lang, "ctx.usageAria"))}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(barPct)}">
+				${icons.gauge()}
+				<span class="ctx-meter-bar" aria-hidden="true"><span class="ctx-meter-fill is-${esc(level)}" style="width:${barPct.toFixed(1)}%"></span></span>
+				<span class="ctx-meter-pct num">${Math.round(rawPct)}%</span>
+			</div>
+			${compactBtnHtml}
+		</div>
+	`;
+}
+
 export function renderContextControlStrip(s: DashboardState): string {
-	const { lang, inspectData, policyDrawerOpen } = s;
+	const { lang, inspectData, policyDrawerOpen, activeBranchId } = s;
 	const { currentSession, isOverride, effectiveModel, effectiveThinking } = getEffectiveModelAndThinking(s);
 	const modelShort = splitModelLabel(effectiveModel).name;
 	const caps = resolveThinkingCapabilities(s.allModels, effectiveModel);
@@ -76,8 +123,14 @@ export function renderContextControlStrip(s: DashboardState): string {
 					${icons.chevronDown()}
 				</button>
 				${cwd ? `<span class="meta-chip ctx-ws-chip" title="${esc(cwd)}">${icons.folder()}<span class="truncate">${esc(workspaceName(cwd))}</span></span>` : ""}
+				${
+					activeBranchId && activeBranchId !== "main"
+						? `<span class="meta-chip mono" title="${esc(t(lang, "ctx.branchTag", { branch: activeBranchId }))}">${icons.gitBranch()}<span>${esc(activeBranchId)}</span></span>`
+						: ""
+				}
 			</div>
 			<div class="ctx-strip-right">
+				${renderContextWatermark(s)}
 				<button type="button" id="jump-memory-btn" class="step-jump-btn">
 					${icons.layers()}
 					<span class="num">${esc(stepLabel)}</span>
@@ -89,7 +142,17 @@ export function renderContextControlStrip(s: DashboardState): string {
 
 export function renderPolicyDrawer(s: DashboardState): string {
 	if (!s.policyDrawerOpen) return "";
-	const { lang, selectedCid, sessions, defaultModel, defaultThinkingLevel, draftSessionModel, draftSessionThinking, busyAction } = s;
+	const {
+		lang,
+		selectedCid,
+		sessions,
+		defaultModel,
+		defaultThinkingLevel,
+		draftSessionModel,
+		draftSessionThinking,
+		worktreeMode,
+		busyAction,
+	} = s;
 	const enabledModels = getEnabledModels(s);
 	const { committedSessionModel, committedSessionThinking } = getEffectiveModelAndThinking(s);
 	const isCustomMode = draftSessionModel !== FOLLOW_DEFAULT_VALUE;
@@ -112,12 +175,19 @@ export function renderPolicyDrawer(s: DashboardState): string {
 		Boolean(selectedCid && sessions.length) &&
 		(draftSessionModel !== committedSessionModel || (isCustomMode && draftSessionThinking !== committedSessionThinking));
 	const busy = busyAction === "applyModel" || busyAction === "useDefault";
+	const wtBusy = busyAction === "setWorktreeMode";
 	const canApply = Boolean(selectedCid && sessions.length) && !busy && (!isCustomMode || sessionModelOptions.length > 0);
 	const defaultCaps = defaultModel ? resolveThinkingCapabilities(s.allModels, defaultModel) : null;
 	const defaultThinkingText =
 		defaultCaps && (!defaultCaps.reasoning || (defaultCaps.levels.length === 1 && defaultCaps.levels[0] === "off"))
 			? t(lang, "models.noThinking")
 			: formatThinkingLevel(defaultThinkingLevel, lang);
+
+	const wtModes: Array<{ mode: WorktreeMode; label: string }> = [
+		{ mode: "in_place", label: t(lang, "policy.worktreeInPlace") },
+		{ mode: "smart", label: t(lang, "policy.worktreeSmart") },
+		{ mode: "always", label: t(lang, "policy.worktreeAlways") },
+	];
 
 	return `
 		<section class="policy-drawer" aria-label="${esc(t(lang, "models.sessionPolicy"))}">
@@ -160,6 +230,18 @@ export function renderPolicyDrawer(s: DashboardState): string {
 						disabled: busy,
 					})}`
 			}
+			<div class="field-stack policy-section-divider">
+				<span class="field-label">${esc(t(lang, "policy.worktreePolicy"))}</span>
+				<div id="worktree-mode-seg" class="segmented" role="group" aria-label="${esc(t(lang, "policy.worktreePolicy"))}">
+					${wtModes
+						.map((item) => {
+							const active = item.mode === worktreeMode;
+							return `<button type="button" class="seg-btn ${active ? "active" : ""}" data-worktree-mode="${esc(item.mode)}" aria-pressed="${active}" ${wtBusy ? "disabled" : ""}>${esc(item.label)}</button>`;
+						})
+						.join("")}
+				</div>
+				<div class="inline-drawer-desc">${esc(t(lang, "policy.worktreeHint"))}</div>
+			</div>
 			<div class="policy-footer">
 				<button type="button" id="policy-edit-global-btn" class="btn btn-xs btn-ghost">${esc(t(lang, "models.editGlobal"))}</button>
 				<button type="button" id="apply-model-btn" class="btn btn-sm ${isSessionDirty ? "btn-primary" : ""}" ${!canApply ? "disabled" : ""}>

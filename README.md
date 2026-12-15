@@ -7,7 +7,10 @@
 ## Key Capabilities
 
 - **Turn-by-Turn Structural Context Sync**: Incrementally parses Antigravity's `transcript.jsonl` / `transcript_full.jsonl` and Markdown artifacts, maps Antigravity file/shell/search tools (`read_file`, `write_file`, `edit_file`, `multi_replace_file_content`, `run_command`, `grep_search`, `find_by_name`, `list_dir`) to Pi's equivalent native tools (`read`, `write`, `edit`, `bash`, `grep`, `find`, `ls`), skips `pi-partner` echo calls, and appends new turns to a persistent Pi `SessionManager` per conversation.
-- **Zero-Config Native Model Reuse + Full Data Isolation**: Reads `~/.pi/agent/models.json` and `auth.json` **strictly read-only** (never locking or modifying host Pi files), while storing all plugin state, auth overlays, sessions, and logs under `${PLUGIN_DATA}` (`~/.pi-partner/data` fallback).
+- **Zero-Config Native Model Reuse + Full Data Isolation**: Reads `~/.pi/agent/models.json` and `auth.json` **strictly read-only** (never locking or modifying host Pi files), while storing all plugin state, auth overlays, runtime policy, session branches, worktrees, and logs under `${PLUGIN_DATA}` (`~/.pi-partner/data` fallback).
+- **Context Bloat Protection & Output Paging**: Automatically applies Markdown code-fence-safe truncation (`6000` chars default) on `execute`/`status` text while saving full outputs on disk, strips heavy patches from default `structuredContent`, and supports lossless `status(runId, offset, limit)` pagination on demand.
+- **Non-Mutating Net-Delta Diffs & Context Watermark**: Captures a zero-commit `git stash create` baseline per turn to surface clean net `+add/-del` file chips and expandable red/green diffs without mutating `HEAD` or the stash list, paired with a live context-window usage bar (`70%` warn / `85%` critical) supporting immediate or queued post-run compaction.
+- **Warm Session Branching & Smart Git Worktree Isolation**: Supports lightweight JSONL conversation forking (`main` preserved + `__fork_` branches) and concurrent multi-run execution under configurable `in_place` / `smart` (default) / `always` worktree policies, with conflict pre-checked `apply_worktree` (no auto-commit) and `cleanup_worktree`.
 - **Native Background Execution & Right-Hand Side Panel Docking**: `execute` runs with Antigravity's `"background": "always"` and `"timeoutSeconds": -1` until completion while forwarding MCP `notifications/progress` and `AbortSignal` cancellations (`hub.abort()`), and `monitor` (`"eager": true`, `"background": "off"`) opens or refreshes the **Pi Partner** Side Panel (`aux_pane`) on the right so the main chat stays unobstructed and wakes automatically when Pi finishes; control live runs via `steer`, `abort`, or `status`.
 - **MCP Apps Live Dashboard**: Ships an Execution-First Side Panel (`aux_pane`) / Full-Page (`global`) **Pi Partner** control center and inline execution card in Antigravity App (gracefully degrades to clean plain text on Antigravity CLI and IDEs).
 
@@ -65,12 +68,12 @@ The plugin installs enabled immediately with zero configuration prompts.
 
 | Tool | Eager | Purpose |
 |---|---|---|
-| `execute` | Yes | Sync Antigravity context into Pi and execute a scoped coding task to completion inside Antigravity's native background task (`"background": "always"`, `"timeoutSeconds": -1`). |
-| `monitor` | Yes | Open or refresh the **Pi Partner** dashboard in Side Panel (`aux_pane`, `"background": "off"`) or Left Sidebar (`global`) to track live background runs without blocking chat. |
-| `status` | Yes | Query live/latest run status, synced steps, tool trace, modified files, usage, and log path on demand. |
-| `steer` | Yes | Send mid-run `steer` or queued `followUp` instructions to an active Pi session. |
-| `abort` | Yes | Gracefully abort the active Pi run (also wired automatically to MCP `AbortSignal` / Overview Cancel Task). |
-| `sessions` | No | `list` sessions, `inspect` translated context, `compact` history, or `reset` a conversation mapping. |
+| `execute` | Yes | Sync Antigravity context into Pi and execute a scoped coding task inside Antigravity's native background task (`"background": "always"`, `"timeoutSeconds": -1`), supporting `fork`/`branchId`, `worktree` (`true\|"auto"\|false`), `label`, and `maxOutputChars`. |
+| `monitor` | Yes | Open or refresh the **Pi Partner** dashboard in Side Panel (`aux_pane`, `"background": "off"`) or Left Sidebar (`global`) to track live multi-run progress, net-delta diffs, context watermark, branches, and worktrees. |
+| `status` | Yes | Query live/latest run status (`runId`), synced steps, tool trace, net-delta changes (`includeDiff`/`diffFile`), `includeRuns`, context usage, or lossless paginated output (`offset`/`limit`) on demand. |
+| `steer` | Yes | Send mid-run `steer` or queued `followUp` instructions to an active Pi session (`runId` supported for concurrent runs). |
+| `abort` | Yes | Gracefully abort an active Pi run (`runId` supported for concurrent runs; also wired automatically to MCP `AbortSignal` / Cancel Task). |
+| `sessions` | No | `list` sessions, `inspect` translated context/watermark/branches/worktrees, `compact` (`queueIfRunning`) / `cancel_compact`, manage warm forks (`branches`, `fork`, `switch_branch`, `delete_branch`), configure worktrees (`set_worktree_mode`, `worktrees`, `apply_worktree`, `cleanup_worktree`), or `reset`. |
 | `models` | No | `list` models (with optional `includeDisabled`), `set_default` global model/thinking level, `set` or `use_default` per-conversation override, or `set_enabled` to toggle which models are enabled. |
 | `update` | No | Dashboard helper (`visibility: ["app"]`): `check` GitHub Releases or `install` a SHA-256 verified release archive. |
 
@@ -97,7 +100,10 @@ Antigravity's built-in **Customizations > Installed** menu only auto-updates Mar
 | `auth.json` | Read-only (no lockfile) | Writes go only to `${PLUGIN_DATA}/agent/auth-overlay.json` |
 | `settings.json` | Seeded read-only on first run | `${PLUGIN_DATA}/agent/settings.json` |
 | `model-config.json` | Untouched | `${PLUGIN_DATA}/model-config.json` (global default, enabled models, per-conversation overrides) |
-| `sessions/` | Untouched | `${PLUGIN_DATA}/sessions/<conversationId>.jsonl` |
+| `runtime-config.json` | Untouched | `${PLUGIN_DATA}/runtime-config.json` (global worktree isolation policy: `in_place` \| `smart` \| `always`) |
+| `branches/` | Untouched | `${PLUGIN_DATA}/branches/<conversationId>.json` (warm branch registry & active branch pointer) |
+| `worktrees/` | Untouched | `${PLUGIN_DATA}/worktrees/` (isolated Git worktree checkouts & status registry) |
+| `sessions/` | Untouched | `${PLUGIN_DATA}/sessions/<conversationId>.jsonl` (plus `__fork_<branchId>.jsonl`) |
 
 ## Security Note
 

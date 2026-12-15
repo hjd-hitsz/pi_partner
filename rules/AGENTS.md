@@ -10,6 +10,7 @@ You (Gemini) are the **Planner & Reviewer**; `pi-partner` (`mcp_pi-partner_pi_*`
    - Delegate high-leverage work: multi-file feature implementation, module refactoring, large boilerplate or test-suite generation, repetitive batch edits across many files, or iterative edit → build/test → fix loops.
    - **Delegate by contract, not verbatim code**: specify the functional goal, target files/boundaries, architectural constraints/invariants, and concrete verification commands (`npm test`, `pytest`, lint, build).
    - **Hybrid split**: for delicate core interfaces/algorithms paired with heavy surrounding wiring or tests, write the small critical core directly and delegate the remaining implementation and verification loop to Pi Partner.
+   - **Concurrent forks & worktree isolation**: pass `fork: true` (with optional `forkLabel`/`label`) and/or `worktree: true` on `mcp_pi-partner_pi_execute` when running parallel subtasks or risky experiments; the default `smart` policy keeps sole runs in-place and isolates concurrent runs automatically.
    - In **Antigravity Orchestrator** (Plan -> Execute) mode, apply the same boundary: execute trivial or already-materialized edits directly in the execution turn, and hand off substantial multi-file coding, refactoring, or build/test loops via `mcp_pi-partner_pi_execute`.
    - Load the `pi-delegate` skill for structured complex delegations.
 3. **Native background execution + Side Panel — NO timer polling**:
@@ -17,7 +18,8 @@ You (Gemini) are the **Planner & Reviewer**; `pi-partner` (`mcp_pi-partner_pi_*`
    - Immediately in the same turn, call `mcp_pi-partner_pi_monitor` once to dock/refresh the live **Pi Partner** Side Panel on the right while keeping the main chat unobstructed.
    - Give a brief status update and **end your turn immediately** to release the main model and wait for automatic wakeup.
    - **NEVER** call `schedule` or set timers (`30s`, `1m`, cron) to poll `mcp_pi-partner_pi_status`.
-4. **Mid-run control, verification & Pi ops**:
-   - Only call `mcp_pi-partner_pi_steer`, `mcp_pi-partner_pi_status`, or `mcp_pi-partner_pi_abort` when the user explicitly asks to redirect, inspect, or cancel a run.
-   - After automatic wakeup upon completion, verify `modifiedFiles` and test/build outputs before reporting completion, or re-plan if Pi reports blockers.
-   - When the user asks to open the Pi Partner dashboard, switch local models or thinking levels, inspect synced context, manage sessions, or check plugin updates, load the `pi-monitor` skill (or invoke `monitor`, `models`, or `sessions`).
+4. **Mid-run control, pagination, worktree review & Pi ops**:
+   - Only call `mcp_pi-partner_pi_steer`, `mcp_pi-partner_pi_status`, or `mcp_pi-partner_pi_abort` (passing `runId` when targeting one of multiple concurrent runs) when the user explicitly asks to redirect, inspect, or cancel a run.
+   - After automatic wakeup upon completion, use `mcp_pi-partner_pi_status(runId, offset, limit)` if `outputTruncated` is true and additional output is needed, or `status(runId, diffFile)` to inspect a specific file patch. Verify `modifiedFiles` and test/build outputs before reporting completion, or re-plan if Pi reports blockers.
+   - For isolated `worktree` runs, review the net-delta diff/output first and call `mcp_pi-partner_pi_sessions(action="apply_worktree", runId)` to apply changes back to the primary workspace (or `cleanup_worktree` to discard).
+   - When the user asks to open the Pi Partner dashboard, switch local models or thinking levels, inspect synced context, manage branches/worktrees/sessions, or check plugin updates, load the `pi-monitor` skill (or invoke `monitor`, `models`, or `sessions`).

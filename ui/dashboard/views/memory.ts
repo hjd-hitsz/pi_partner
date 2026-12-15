@@ -114,6 +114,53 @@ function renderSyncedSkillsSection(skills: SkillsSnapshot, lang: Lang): string {
 	`;
 }
 
+export function renderBranchesList(s: DashboardState): string {
+	const { lang, branches, activeBranchId, busyAction } = s;
+	if (!branches.length) return "";
+	const busy = busyAction === "switchBranch" || busyAction === "deleteBranch" || busyAction === "fork";
+
+	return branches
+		.map((b) => {
+			const isActive = Boolean(b.isActive ?? b.branchId === activeBranchId);
+			const isMain = b.branchId === "main";
+			const displayLabel = isMain ? t(lang, "memory.branchMain") : b.label;
+			return `
+				<div class="branch-row ${isActive ? "is-active" : ""}">
+					<div class="branch-row-main">
+						<div class="branch-row-title">
+							${icons.gitBranch()}
+							<span class="branch-name truncate">${esc(displayLabel)}</span>
+							${!isMain ? `<span class="tag-badge mono">${esc(b.branchId)}</span>` : ""}
+							${isActive ? `<span class="tag-badge is-ok">${esc(t(lang, "memory.branchActive"))}</span>` : ""}
+							${b.isRunning ? `<span class="tab-dot" aria-hidden="true"></span>` : ""}
+						</div>
+						<div class="branch-row-meta num">
+							${b.parentBranchId ? `<span>${esc(t(lang, "memory.branchParent", { parent: b.parentBranchId }))}</span>` : ""}
+							${typeof b.messageCount === "number" ? `<span>${b.messageCount} msgs</span>` : ""}
+						</div>
+					</div>
+					<div class="btn-group">
+						${
+							!isActive
+								? `<button type="button" class="btn btn-xs" data-switch-branch-id="${esc(b.branchId)}" ${busy ? "disabled" : ""}>
+									<span>${esc(t(lang, "memory.branchSwitch"))}</span>
+								</button>`
+								: ""
+						}
+						${
+							!isMain
+								? `<button type="button" class="btn btn-xs btn-ghost" data-delete-branch-id="${esc(b.branchId)}" ${busy || b.isRunning ? "disabled" : ""} aria-label="${esc(t(lang, "memory.branchDelete"))}">
+									${icons.trash()}
+								</button>`
+								: ""
+						}
+					</div>
+				</div>
+			`;
+		})
+		.join("");
+}
+
 export function renderMemoryTab(s: DashboardState): string {
 	const { lang, inspectData } = s;
 

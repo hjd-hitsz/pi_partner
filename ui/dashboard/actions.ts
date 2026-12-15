@@ -1,11 +1,13 @@
 import type { App } from "@modelcontextprotocol/ext-apps";
 import type {
 	InspectInfo,
+	OutputPage,
 	RunState,
 	SessionSummary,
 	ThinkingLevelValue,
 	UpdateCheckResult,
 	UpdateInstallResult,
+	WorktreeMode,
 } from "../../src/types.js";
 import { formatCompactNumber, formatThinkingLevel, t } from "../i18n.js";
 import { copyToClipboard, extractToolError } from "../shared/dom.js";
@@ -30,11 +32,21 @@ export interface DashboardActions {
 	refreshWithToast: () => Promise<void>;
 	activateTab: (nextTab: DashboardTab, moveFocus?: boolean) => Promise<void>;
 	selectSession: (cid: string) => Promise<void>;
+	selectRun: (runId: string) => Promise<void>;
+	toggleFileDiff: (runId: string, filePath: string) => Promise<void>;
+	loadFullOutput: (runId: string) => Promise<void>;
 	saveDefaultModel: (provider: string, model: string, thinkingLevel: ThinkingLevelValue) => Promise<void>;
 	applySessionModel: () => Promise<void>;
 	useSessionDefault: () => Promise<void>;
 	updateEnabledModels: (args: Record<string, unknown>, toastBuilder: (res: Record<string, unknown>) => string) => Promise<void>;
 	compactSession: () => Promise<void>;
+	cancelQueuedCompact: () => Promise<void>;
+	createFork: (label?: string) => Promise<void>;
+	switchBranch: (branchId: string) => Promise<void>;
+	deleteBranch: (branchId: string) => Promise<void>;
+	setWorktreeMode: (mode: WorktreeMode) => Promise<void>;
+	applyWorktree: (runId: string) => Promise<void>;
+	cleanupWorktree: (runId: string) => Promise<void>;
 	resetSession: () => Promise<void>;
 	sendSteer: () => Promise<void>;
 	abortRun: () => Promise<void>;
@@ -73,7 +85,15 @@ export function createDashboardActions(deps: {
 		});
 		const errMsg = extractToolError(res);
 		if (errMsg) throw new Error(errMsg);
-		if (res.structuredContent) state.inspectData = res.structuredContent as unknown as InspectInfo;
+		if (res.structuredContent) {
+			const info = res.structuredContent as unknown as InspectInfo;
+			state.inspectData = info;
+			if (info.branches) state.branches = info.branches;
+			if (info.activeBranchId) state.activeBranchId = info.activeBranchId;
+			if (info.contextUsage) state.contextUsage = info.contextUsage;
+			if (info.worktreeMode) state.worktreeMode = info.worktreeMode;
+			if (info.worktrees) state.worktrees = info.worktrees;
+		}
 	}
 
 	async function refreshCurrent() {
@@ -81,13 +101,35 @@ export function createDashboardActions(deps: {
 		state.polling = true;
 		try {
 			const [statusRes] = await Promise.all([
-				app.callServerTool({ name: "status", arguments: { conversationId: state.selectedCid } }),
+				app.callServerTool({
+					name: "status",
+					arguments: {
+						conversationId: state.selectedCid,
+						runId: state.selectedRunId,
+						includeRuns: true,
+					},
+				}),
 				loadInspect().catch(() => {}),
 			]);
-			state.activeRun =
-				statusRes.structuredContent && "runId" in statusRes.structuredContent
-					? (statusRes.structuredContent as unknown as RunState)
-					: undefined;
+			const sc = statusRes.structuredContent as (RunState & { runs?: RunState[] }) | undefined;
+			const incomingRun = sc && "runId" in sc ? (sc as RunState) : undefined;
+			if (sc && Array.isArray(sc.runs)) {
+				state.runs = sc.runs;
+			} else if (!incomingRun) {
+				state.runs = [];
+			}
+			state.activeRun = incomingRun;
+			if (incomingRun) {
+				state.selectedRunId = incomingRun.runId;
+				if (
+					incomingRun.contextUsage &&
+					(!state.contextUsage || incomingRun.contextUsage.updatedAt >= state.contextUsage.updatedAt)
+				) {
+					state.contextUsage = incomingRun.contextUsage;
+				}
+			} else {
+				state.selectedRunId = undefined;
+			}
 			render();
 		} finally {
 			state.polling = false;
@@ -143,11 +185,98 @@ export function createDashboardActions(deps: {
 			return;
 		}
 		state.selectedCid = cid;
+		state.selectedRunId = undefined;
+		state.runs = [];
 		state.sessionModelDirty = false;
 		state.confirmReset = false;
 		state.inspectData = undefined;
+		state.branches = [];
+		state.activeBranchId = undefined;
+		state.worktrees = [];
+		state.contextUsage = undefined;
 		state.openToolIds.clear();
+		state.openDiffFiles.clear();
 		await refreshCurrent();
+	}
+
+	async function selectRun(runId: string) {
+		if (!runId || runId === state.selectedRunId) return;
+		state.selectedRunId = runId;
+		const matched = state.runs.find((r) => r.runId === runId);
+		if (matched) state.activeRun = matched;
+		state.openToolIds.clear();
+		render();
+		await refreshCurrent();
+	}
+
+	async function toggleFileDiff(runId: string, filePath: string) {
+		if (!runId || !filePath) return;
+		if (state.openDiffFiles.has(filePath)) {
+			state.openDiffFiles.delete(filePath);
+			render();
+			return;
+		}
+		state.openDiffFiles.add(filePath);
+		const existing =
+			state.diffCache[runId]?.[filePath] ??
+			state.activeRun?.diffSummary?.files.find((f) => f.path === filePath);
+		if (existing && (existing.patch || existing.binary || existing.status === "D")) {
+			render();
+			return;
+		}
+		const loadingKey = `${runId}:${filePath}`;
+		state.loadingDiffFiles.add(loadingKey);
+		render();
+		try {
+			const res = await app.callServerTool({
+				name: "status",
+				arguments: { conversationId: state.selectedCid, runId, diffFile: filePath },
+			});
+			const sc = res.structuredContent as RunState | undefined;
+			const fetched = sc?.diffSummary?.files.find((f) => f.path === filePath);
+			if (fetched) {
+				state.diffCache[runId] ??= {};
+				state.diffCache[runId][filePath] = fetched;
+			}
+		} catch (err) {
+			toast.show("err", t(state.lang, "toast.error", { message: err instanceof Error ? err.message : String(err) }));
+		} finally {
+			state.loadingDiffFiles.delete(loadingKey);
+			render();
+		}
+	}
+
+	async function loadFullOutput(runId: string) {
+		if (!runId || state.loadingFullOutputRunId === runId) return;
+		state.loadingFullOutputRunId = runId;
+		render();
+		try {
+			let offset = 0;
+			let assembled = "";
+			for (let pageCount = 0; pageCount < 200; pageCount++) {
+				const res = await app.callServerTool({
+					name: "status",
+					arguments: { conversationId: state.selectedCid, runId, offset, limit: 12000 },
+				});
+				const errMsg = extractToolError(res);
+				if (errMsg) throw new Error(errMsg);
+				const sc = res.structuredContent as (RunState & { outputPage?: OutputPage }) | undefined;
+				const page = sc?.outputPage;
+				if (!page) {
+					if (sc?.outputText && assembled.length === 0) assembled = sc.outputText;
+					break;
+				}
+				assembled += page.chunk;
+				if (!page.hasMore || page.nextOffset <= offset) break;
+				offset = page.nextOffset;
+			}
+			state.fullOutputByRun[runId] = assembled;
+		} catch (err) {
+			toast.show("err", t(state.lang, "toast.error", { message: err instanceof Error ? err.message : String(err) }));
+		} finally {
+			state.loadingFullOutputRunId = null;
+			render();
+		}
 	}
 
 	async function saveDefaultModel(provider: string, model: string, thinkingLevel: ThinkingLevelValue) {
@@ -250,16 +379,167 @@ export function createDashboardActions(deps: {
 	async function compactSession() {
 		state.moreMenuOpen = false;
 		if (!state.selectedCid) return;
+		const activeBranch = state.activeBranchId ?? "main";
 		await runBusy("compact", async () => {
 			const res = await app.callServerTool({
 				name: "sessions",
-				arguments: { action: "compact", conversationId: state.selectedCid },
+				arguments: {
+					action: "compact",
+					conversationId: state.selectedCid,
+					branchId: activeBranch,
+					queueIfRunning: true,
+				},
 			});
 			const errMsg = extractToolError(res);
 			if (errMsg) throw new Error(errMsg);
-			const tokens = (res.structuredContent as { tokensBefore?: number } | undefined)?.tokensBefore ?? 0;
+			const sc = (res.structuredContent ?? {}) as { queued?: boolean; tokensBefore?: number };
 			await refreshAll();
-			toast.show("ok", t(state.lang, "toast.compacted", { tokens: formatCompactNumber(tokens) }));
+			if (sc.queued) {
+				toast.show("ok", t(state.lang, "toast.compactQueued"));
+			} else {
+				toast.show("ok", t(state.lang, "toast.compacted", { tokens: formatCompactNumber(sc.tokensBefore ?? 0) }));
+			}
+		});
+	}
+
+	async function cancelQueuedCompact() {
+		if (!state.selectedCid) return;
+		await runBusy("cancelCompact", async () => {
+			const res = await app.callServerTool({
+				name: "sessions",
+				arguments: {
+					action: "cancel_compact",
+					conversationId: state.selectedCid,
+					branchId: state.activeBranchId ?? "main",
+				},
+			});
+			const errMsg = extractToolError(res);
+			if (errMsg) throw new Error(errMsg);
+			await refreshAll();
+			toast.show("ok", t(state.lang, "toast.compactCancelled"));
+		});
+	}
+
+	async function createFork(label?: string) {
+		if (!state.selectedCid) return;
+		const cleanLabel = (label ?? state.forkLabelDraft).trim() || undefined;
+		await runBusy("fork", async () => {
+			const res = await app.callServerTool({
+				name: "sessions",
+				arguments: {
+					action: "fork",
+					conversationId: state.selectedCid,
+					fromBranchId: state.activeBranchId,
+					label: cleanLabel,
+				},
+			});
+			const errMsg = extractToolError(res);
+			if (errMsg) throw new Error(errMsg);
+			state.forkLabelDraft = "";
+			const sc = (res.structuredContent ?? {}) as { branchId?: string; label?: string };
+			await refreshAll();
+			toast.show("ok", t(state.lang, "toast.forkCreated", { branch: sc.label ?? sc.branchId ?? "fork" }));
+		});
+	}
+
+	async function switchBranch(branchId: string) {
+		if (!state.selectedCid || !branchId) return;
+		await runBusy("switchBranch", async () => {
+			const res = await app.callServerTool({
+				name: "sessions",
+				arguments: {
+					action: "switch_branch",
+					conversationId: state.selectedCid,
+					branchId,
+				},
+			});
+			const errMsg = extractToolError(res);
+			if (errMsg) throw new Error(errMsg);
+			state.openDiffFiles.clear();
+			const sc = (res.structuredContent ?? {}) as { branchId?: string; label?: string };
+			await refreshAll();
+			toast.show("ok", t(state.lang, "toast.branchSwitched", { branch: sc.label ?? sc.branchId ?? branchId }));
+		});
+	}
+
+	async function deleteBranch(branchId: string) {
+		if (!state.selectedCid || !branchId) return;
+		await runBusy("deleteBranch", async () => {
+			const res = await app.callServerTool({
+				name: "sessions",
+				arguments: {
+					action: "delete_branch",
+					conversationId: state.selectedCid,
+					branchId,
+				},
+			});
+			const errMsg = extractToolError(res);
+			if (errMsg) throw new Error(errMsg);
+			await refreshAll();
+			toast.show("ok", t(state.lang, "toast.branchDeleted", { branch: branchId }));
+		});
+	}
+
+	async function setWorktreeMode(mode: WorktreeMode) {
+		await runBusy("setWorktreeMode", async () => {
+			const res = await app.callServerTool({
+				name: "sessions",
+				arguments: {
+					action: "set_worktree_mode",
+					worktreeMode: mode,
+				},
+			});
+			const errMsg = extractToolError(res);
+			if (errMsg) throw new Error(errMsg);
+			state.worktreeMode = mode;
+			await refreshAll();
+			const modeKey =
+				mode === "in_place" ? "policy.worktreeInPlace" : mode === "always" ? "policy.worktreeAlways" : "policy.worktreeSmart";
+			toast.show("ok", t(state.lang, "toast.worktreeModeSaved", { mode: t(state.lang, modeKey) }));
+		});
+	}
+
+	async function applyWorktree(runId: string) {
+		if (!runId) return;
+		await runBusy("applyWorktree", async () => {
+			const res = await app.callServerTool({
+				name: "sessions",
+				arguments: {
+					action: "apply_worktree",
+					runId,
+				},
+			});
+			const errMsg = extractToolError(res);
+			if (errMsg) throw new Error(errMsg);
+			const sc = (res.structuredContent ?? {}) as {
+				applied?: boolean;
+				filesApplied?: string[];
+				message?: string;
+			};
+			await refreshAll();
+			if (sc.applied === false) {
+				toast.show("err", t(state.lang, "toast.error", { message: sc.message ?? "Worktree apply conflict" }));
+			} else {
+				toast.show("ok", t(state.lang, "toast.worktreeApplied", { count: sc.filesApplied?.length ?? 0 }));
+			}
+		});
+	}
+
+	async function cleanupWorktree(runId: string) {
+		if (!runId) return;
+		await runBusy("cleanupWorktree", async () => {
+			const res = await app.callServerTool({
+				name: "sessions",
+				arguments: {
+					action: "cleanup_worktree",
+					runId,
+					force: true,
+				},
+			});
+			const errMsg = extractToolError(res);
+			if (errMsg) throw new Error(errMsg);
+			await refreshAll();
+			toast.show("ok", t(state.lang, "toast.worktreeCleaned"));
 		});
 	}
 
@@ -272,8 +552,13 @@ export function createDashboardActions(deps: {
 			});
 			const errMsg = extractToolError(res);
 			if (errMsg) throw new Error(errMsg);
+			state.selectedRunId = undefined;
 			state.activeRun = undefined;
+			state.runs = [];
 			state.inspectData = undefined;
+			state.openDiffFiles.clear();
+			state.diffCache = {};
+			state.fullOutputByRun = {};
 			state.confirmReset = false;
 			state.sessionModelDirty = false;
 			await refreshAll();
@@ -287,7 +572,12 @@ export function createDashboardActions(deps: {
 		await runBusy("steer", async () => {
 			const res = await app.callServerTool({
 				name: "steer",
-				arguments: { conversationId: state.selectedCid, message: msg, delivery: state.deliveryDraft },
+				arguments: {
+					conversationId: state.selectedCid,
+					runId: state.activeRun?.runId,
+					message: msg,
+					delivery: state.deliveryDraft,
+				},
 			});
 			const errMsg = extractToolError(res);
 			if (errMsg) throw new Error(errMsg);
@@ -305,7 +595,13 @@ export function createDashboardActions(deps: {
 	async function abortRun() {
 		if (!state.selectedCid) return;
 		await runBusy("abort", async () => {
-			const res = await app.callServerTool({ name: "abort", arguments: { conversationId: state.selectedCid } });
+			const res = await app.callServerTool({
+				name: "abort",
+				arguments: {
+					conversationId: state.selectedCid,
+					runId: state.activeRun?.runId,
+				},
+			});
 			const errMsg = extractToolError(res);
 			if (errMsg) throw new Error(errMsg);
 			const aborted = Boolean((res.structuredContent as { aborted?: boolean } | undefined)?.aborted);
@@ -440,11 +736,21 @@ export function createDashboardActions(deps: {
 		refreshWithToast,
 		activateTab,
 		selectSession,
+		selectRun,
+		toggleFileDiff,
+		loadFullOutput,
 		saveDefaultModel,
 		applySessionModel,
 		useSessionDefault,
 		updateEnabledModels,
 		compactSession,
+		cancelQueuedCompact,
+		createFork,
+		switchBranch,
+		deleteBranch,
+		setWorktreeMode,
+		applyWorktree,
+		cleanupWorktree,
 		resetSession,
 		sendSteer,
 		abortRun,
