@@ -1,6 +1,6 @@
 import { App } from "@modelcontextprotocol/ext-apps";
 import type { FileDiffItem, OutputPage, RunState } from "../src/types.js";
-import { applyDocumentLang, formatDuration, formatThinkingLevel, getInitialLang, saveLang, t, type Lang } from "./i18n.js";
+import { applyDocumentLang, formatDuration, formatThinkingLevel, getInitialLang, t, type Lang } from "./i18n.js";
 import { icons } from "./icons.js";
 import {
 	renderErrorPanel,
@@ -14,6 +14,7 @@ import {
 import { applyHostTheme, captureFocusSnapshot, copyToClipboard, esc, extractToolError, restoreFocusSnapshot } from "./shared/dom.js";
 import { splitModelLabel } from "./shared/format.js";
 import { bindImeInput, createImeGuard } from "./shared/ime.js";
+import { createLanguageSyncController } from "./shared/lang-sync.js";
 
 declare const __PI_PARTNER_VERSION__: string;
 
@@ -51,6 +52,15 @@ let abortBtnEl!: HTMLButtonElement;
 let lastSteerSubmitKey = "";
 let lastAbortKey = "";
 
+const langSync = createLanguageSyncController({
+	client: app,
+	getLang: () => lang,
+	setLocalLang: (next) => {
+		lang = next;
+		render();
+	},
+});
+
 async function handleCopy(text: string, key: "task" | "output") {
 	if (!(await copyToClipboard(text))) return;
 	copiedKey = key;
@@ -63,10 +73,7 @@ async function handleCopy(text: string, key: "task" | "output") {
 }
 
 function setLanguage(next: Lang) {
-	if (lang === next) return;
-	lang = next;
-	saveLang(lang);
-	render();
+	langSync.selectLanguage(next);
 }
 
 async function toggleCardFileDiff(runId: string, filePath: string) {
@@ -511,10 +518,16 @@ app.ontoolresult = (result) => {
 };
 
 void (async () => {
+	document.addEventListener("visibilitychange", () => {
+		if (document.visibilityState === "visible") {
+			void langSync.syncFromServer();
+		}
+	});
 	mountShell();
 	render();
 	await app.connect();
 	applyHostTheme(app.getHostContext());
+	void langSync.onConnected();
 	window.setInterval(() => {
 		if (currentRun?.status === "running") {
 			const nextDuration = formatDuration(currentRun.startedAt, currentRun.endedAt, lang);

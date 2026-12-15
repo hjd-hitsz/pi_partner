@@ -5,6 +5,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { registerExecutionTools } from "./mcp/execution-tools.js";
 import { registerManagementTools } from "./mcp/management-tools.js";
+import { injectUiLanguageIntoHtml } from "./runtime-config.js";
 import { SessionHub } from "./session-hub.js";
 import { getRunningVersion } from "./updater.js";
 
@@ -36,7 +37,7 @@ function registerHtmlUi(name: string, uri: string, file: string) {
 			{
 				uri,
 				mimeType: RESOURCE_MIME_TYPE,
-				text: fs.readFileSync(path.join(uiDir, file), "utf8"),
+				text: injectUiLanguageIntoHtml(fs.readFileSync(path.join(uiDir, file), "utf8"), hub.getUiLanguage()),
 			},
 		],
 	}));

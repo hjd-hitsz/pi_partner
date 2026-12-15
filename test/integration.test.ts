@@ -1229,9 +1229,72 @@ describe("Pi Partner real Pi SDK & MCP stdio integration", () => {
 			});
 			expect((wtModeRes.structuredContent as { worktreeMode: string }).worktreeMode).toBe("always");
 
+			const langDefaultRes = await client.callTool({
+				name: "sessions",
+				arguments: { action: "get_ui_language" },
+			});
+			expect((langDefaultRes.structuredContent as { uiLanguage: string }).uiLanguage).toBe("en");
+
+			const langSetRes = await client.callTool({
+				name: "sessions",
+				arguments: { action: "set_ui_language", uiLanguage: "zh" },
+			});
+			expect((langSetRes.structuredContent as { uiLanguage: string }).uiLanguage).toBe("zh");
+
+			const langGetRes = await client.callTool({
+				name: "sessions",
+				arguments: { action: "get_ui_language" },
+			});
+			expect((langGetRes.structuredContent as { uiLanguage: string }).uiLanguage).toBe("zh");
+
+			const listWithLangRes = await client.callTool({
+				name: "sessions",
+				arguments: { action: "list" },
+			});
+			expect((listWithLangRes.structuredContent as { uiLanguage: string }).uiLanguage).toBe("zh");
+
+			const inspectWithLangRes = await client.callTool({
+				name: "sessions",
+				arguments: { action: "inspect", conversationId: cid },
+			});
+			expect((inspectWithLangRes.structuredContent as { uiLanguage: string }).uiLanguage).toBe("zh");
+
+			const monitorWithLangRes = await client.callTool({
+				name: "monitor",
+				arguments: { conversationId: cid },
+			});
+			expect((monitorWithLangRes.structuredContent as { uiLanguage: string }).uiLanguage).toBe("zh");
+
+			const dashHtmlRes = await client.readResource({ uri: "ui://pi-partner/dashboard.html" });
+			expect("text" in dashHtmlRes.contents[0] ? dashHtmlRes.contents[0].text : "").toContain(
+				'<html lang="zh-CN" data-ui-lang="zh">',
+			);
+			const cardHtmlRes = await client.readResource({ uri: "ui://pi-partner/run-card.html" });
+			expect("text" in cardHtmlRes.contents[0] ? cardHtmlRes.contents[0].text : "").toContain(
+				'<html lang="zh-CN" data-ui-lang="zh">',
+			);
+
+			// Changing worktreeMode must preserve persisted uiLanguage
 			await client.callTool({
 				name: "sessions",
 				arguments: { action: "set_worktree_mode", worktreeMode: "smart" },
+			});
+			const langAfterWtRes = await client.callTool({
+				name: "sessions",
+				arguments: { action: "get_ui_language" },
+			});
+			expect((langAfterWtRes.structuredContent as { uiLanguage: string }).uiLanguage).toBe("zh");
+
+			const freshHub = new SessionHub();
+			try {
+				expect(freshHub.getUiLanguage()).toBe("zh");
+			} finally {
+				freshHub.disposeAll();
+			}
+
+			await client.callTool({
+				name: "sessions",
+				arguments: { action: "set_ui_language", uiLanguage: "en" },
 			});
 
 			const delRes = await client.callTool({

@@ -30,6 +30,8 @@ export interface UsageSummary {
 
 export type WorktreeMode = "smart" | "in_place" | "always";
 
+export type UiLanguage = "en" | "zh";
+
 export type WorktreeStatus = "active" | "ready" | "applied" | "cleaned" | "conflict";
 
 export interface WorktreeRecord {
@@ -285,6 +287,7 @@ export interface InspectInfo {
 	branches?: SessionBranchMeta[];
 	contextUsage?: ContextUsageSnapshot;
 	worktreeMode?: WorktreeMode;
+	uiLanguage?: UiLanguage;
 	worktrees?: WorktreeRecord[];
 }
 

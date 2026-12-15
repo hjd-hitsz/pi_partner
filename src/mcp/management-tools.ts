@@ -8,6 +8,7 @@ import {
 	formatUpdateCheckText,
 	formatWorktreesText,
 	THINKING_LEVEL_ENUM,
+	UI_LANGUAGE_ENUM,
 	WORKTREE_MODE_ENUM,
 } from "./formatters.js";
 
@@ -30,6 +31,8 @@ export function registerManagementTools(server: McpServer, hub: SessionHub): voi
 					"switch_branch",
 					"delete_branch",
 					"set_worktree_mode",
+					"get_ui_language",
+					"set_ui_language",
 					"worktrees",
 					"apply_worktree",
 					"cleanup_worktree",
@@ -40,6 +43,7 @@ export function registerManagementTools(server: McpServer, hub: SessionHub): voi
 				label: z.string().optional().describe("Human-readable label for a newly forked branch"),
 				queueIfRunning: z.boolean().optional().describe("For action='compact': queue compaction after active run finishes"),
 				worktreeMode: WORKTREE_MODE_ENUM.optional().describe("Global worktree policy for action='set_worktree_mode'"),
+				uiLanguage: UI_LANGUAGE_ENUM.optional().describe("Global UI language ('en' or 'zh') for action='set_ui_language'"),
 				runId: z.string().optional().describe("Worktree run ID for action='apply_worktree' or 'cleanup_worktree'"),
 				cleanupAfter: z.boolean().optional().describe("For action='apply_worktree': remove worktree immediately after clean apply"),
 				force: z.boolean().optional().describe("For action='cleanup_worktree': force cleanup"),
@@ -53,6 +57,7 @@ export function registerManagementTools(server: McpServer, hub: SessionHub): voi
 			label,
 			queueIfRunning,
 			worktreeMode,
+			uiLanguage,
 			runId,
 			cleanupAfter,
 			force,
@@ -61,7 +66,7 @@ export function registerManagementTools(server: McpServer, hub: SessionHub): voi
 				const sessions = await hub.listSessions();
 				return {
 					content: [{ type: "text", text: JSON.stringify(sessions, null, 2) }],
-					structuredContent: { sessions },
+					structuredContent: { sessions, uiLanguage: hub.getUiLanguage() },
 				};
 			}
 			if (action === "inspect") {
@@ -145,6 +150,21 @@ export function registerManagementTools(server: McpServer, hub: SessionHub): voi
 				const res = hub.setWorktreeMode(worktreeMode);
 				return {
 					content: [{ type: "text", text: `Global worktree mode set to ${res.worktreeMode}.` }],
+					structuredContent: res as unknown as Record<string, unknown>,
+				};
+			}
+			if (action === "get_ui_language") {
+				const current = hub.getUiLanguage();
+				return {
+					content: [{ type: "text", text: `UI language is ${current}.` }],
+					structuredContent: { uiLanguage: current },
+				};
+			}
+			if (action === "set_ui_language") {
+				if (!uiLanguage) throw new Error("uiLanguage is required for sessions action='set_ui_language'.");
+				const res = hub.setUiLanguage(uiLanguage);
+				return {
+					content: [{ type: "text", text: `Global UI language set to ${res.uiLanguage}.` }],
 					structuredContent: res as unknown as Record<string, unknown>,
 				};
 			}

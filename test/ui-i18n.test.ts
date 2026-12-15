@@ -1,6 +1,9 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
+import { injectUiLanguageIntoHtml, RuntimeConfigStore } from "../src/runtime-config.js";
+import type { IsolatedPaths } from "../src/runtime.js";
 import {
 	formatCompactNumber,
 	formatDuration,
@@ -15,20 +18,37 @@ import {
 } from "../ui/i18n.js";
 import { renderMarkdown } from "../ui/markdown.js";
 import { renderOutputPanel, renderTaskPanel } from "../ui/shared/components.js";
+import { createLanguageSyncController, type LanguageToolResult } from "../ui/shared/lang-sync.js";
 
 describe("UI i18n module", () => {
-	it("defaults strictly to English when storage is absent, invalid, or throws", () => {
-		expect(getInitialLang(null)).toBe("en");
-		expect(getInitialLang({ getItem: () => null })).toBe("en");
-		expect(getInitialLang({ getItem: () => "fr" })).toBe("en");
-		expect(getInitialLang({ getItem: () => "zh-CN" })).toBe("en");
+	it("defaults strictly to English when storage and document fallback are absent, invalid, or throw", () => {
+		expect(getInitialLang(null, null)).toBe("en");
+		expect(getInitialLang({ getItem: () => null }, null)).toBe("en");
+		expect(getInitialLang({ getItem: () => "fr" }, null)).toBe("en");
+		expect(getInitialLang({ getItem: () => "zh-CN" }, null)).toBe("en");
 		expect(
-			getInitialLang({
-				getItem: () => {
-					throw new Error("SecurityError: storage disabled");
+			getInitialLang(
+				{
+					getItem: () => {
+						throw new Error("SecurityError: storage disabled");
+					},
 				},
-			}),
+				{ documentElement: { dataset: { uiLang: "fr" } } },
+			),
 		).toBe("en");
+	});
+
+	it("falls back to document data-ui-lang when storage is blocked or empty", () => {
+		const throwingStorage = {
+			getItem: () => {
+				throw new Error("SecurityError: storage disabled");
+			},
+		};
+		expect(getInitialLang(throwingStorage, { documentElement: { dataset: { uiLang: "zh" } } })).toBe("zh");
+		expect(getInitialLang(null, { documentElement: { getAttribute: (name) => (name === "data-ui-lang" ? "zh" : null) } })).toBe(
+			"zh",
+		);
+		expect(getInitialLang({ getItem: () => "en" }, { documentElement: { dataset: { uiLang: "zh" } } })).toBe("en");
 	});
 
 	it("restores stored language and persists safely without throwing", () => {
@@ -40,13 +60,13 @@ describe("UI i18n module", () => {
 			},
 		};
 
-		expect(getInitialLang(store)).toBe("en");
+		expect(getInitialLang(store, null)).toBe("en");
 		saveLang("zh", store);
 		expect(map.get(LANG_STORAGE_KEY)).toBe("zh");
-		expect(getInitialLang(store)).toBe("zh");
+		expect(getInitialLang(store, null)).toBe("zh");
 
 		saveLang("en", store);
-		expect(getInitialLang(store)).toBe("en");
+		expect(getInitialLang(store, null)).toBe("en");
 
 		expect(() =>
 			saveLang("zh", {
@@ -282,5 +302,223 @@ describe("Built MCP Apps UI bundles", () => {
 			expect(html).not.toMatch(/<link[^>]+href=["']https?:\/\//i);
 			expect(html).not.toMatch(/<script[^>]+src=["']https?:\/\//i);
 		}
+	});
+});
+
+describe("RuntimeConfigStore UI language persistence", () => {
+	function makePaths(dataDir: string): IsolatedPaths {
+		return { dataDir } as unknown as IsolatedPaths;
+	}
+
+	it("defaults cleanly, handles legacy config files, and preserves worktreeMode across updates", () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-partner-rtcfg-"));
+		const store = new RuntimeConfigStore(makePaths(root));
+
+		expect(store.read()).toEqual({
+			version: 1,
+			worktreeMode: "smart",
+			uiLanguage: "en",
+		});
+
+		// Legacy runtime-config.json lacking uiLanguage
+		fs.writeFileSync(path.join(root, "runtime-config.json"), JSON.stringify({ version: 1, worktreeMode: "always" }));
+		expect(store.read()).toEqual({
+			version: 1,
+			worktreeMode: "always",
+			uiLanguage: "en",
+		});
+
+		expect(store.setUiLanguage("zh")).toEqual({
+			version: 1,
+			worktreeMode: "always",
+			uiLanguage: "zh",
+		});
+
+		// Fresh instance reads persisted uiLanguage
+		const store2 = new RuntimeConfigStore(makePaths(root));
+		expect(store2.read()).toEqual({
+			version: 1,
+			worktreeMode: "always",
+			uiLanguage: "zh",
+		});
+
+		// Updating worktreeMode preserves uiLanguage
+		expect(store2.setWorktreeMode("in_place")).toEqual({
+			version: 1,
+			worktreeMode: "in_place",
+			uiLanguage: "zh",
+		});
+		expect(() => store2.setUiLanguage("fr" as "en")).toThrow(/Invalid uiLanguage/);
+	});
+
+	it("injects saved UI language into HTML opening tag", () => {
+		const sample = '<!doctype html>\n<html lang="en">\n<head></head></html>';
+		expect(injectUiLanguageIntoHtml(sample, "zh")).toContain('<html lang="zh-CN" data-ui-lang="zh">');
+		expect(injectUiLanguageIntoHtml(sample, "en")).toContain('<html lang="en" data-ui-lang="en">');
+	});
+});
+
+describe("UI language sync controller (createLanguageSyncController)", () => {
+	it("loads persisted language on connect and saves subsequent toggles", async () => {
+		let currentLang: "en" | "zh" = "en";
+		const calls: Array<{ name: string; arguments?: Record<string, unknown> }> = [];
+		const persistedLocal: string[] = [];
+
+		const ctrl = createLanguageSyncController({
+			client: {
+				callServerTool: async (params) => {
+					calls.push(params);
+					if (params.arguments?.action === "get_ui_language") {
+						return { structuredContent: { uiLanguage: "zh" } };
+					}
+					return { structuredContent: { uiLanguage: params.arguments?.uiLanguage } };
+				},
+			},
+			getLang: () => currentLang,
+			setLocalLang: (next) => {
+				currentLang = next;
+			},
+			persistLocal: (lang) => {
+				persistedLocal.push(lang);
+			},
+		});
+
+		await ctrl.onConnected();
+		expect(currentLang).toBe("zh");
+		expect(persistedLocal).toEqual(["zh"]);
+		expect(calls).toEqual([{ name: "sessions", arguments: { action: "get_ui_language" } }]);
+
+		ctrl.selectLanguage("en");
+		expect(currentLang).toBe("en");
+		await new Promise((r) => setTimeout(r, 0));
+		expect(calls).toEqual([
+			{ name: "sessions", arguments: { action: "get_ui_language" } },
+			{ name: "sessions", arguments: { action: "set_ui_language", uiLanguage: "en" } },
+		]);
+	});
+
+	it("queues pre-connect click and flushes on connect without overwriting from get_ui_language", async () => {
+		let currentLang: "en" | "zh" = "en";
+		const calls: Array<{ name: string; arguments?: Record<string, unknown> }> = [];
+
+		const ctrl = createLanguageSyncController({
+			client: {
+				callServerTool: async (params) => {
+					calls.push(params);
+					return { structuredContent: { uiLanguage: "en" } };
+				},
+			},
+			getLang: () => currentLang,
+			setLocalLang: (next) => {
+				currentLang = next;
+			},
+			persistLocal: () => {},
+		});
+
+		ctrl.selectLanguage("zh");
+		expect(currentLang).toBe("zh");
+		expect(calls).toHaveLength(0);
+
+		await ctrl.onConnected();
+		expect(currentLang).toBe("zh");
+		expect(calls).toEqual([{ name: "sessions", arguments: { action: "set_ui_language", uiLanguage: "zh" } }]);
+	});
+
+	it("serializes rapid clicks while save is in-flight and ignores stale server snapshots", async () => {
+		let currentLang: "en" | "zh" = "en";
+		const savedOrder: string[] = [];
+		let releaseFirstSave!: () => void;
+		let firstSave = true;
+
+		const ctrl = createLanguageSyncController({
+			client: {
+				callServerTool: async (params) => {
+					if (params.arguments?.action === "get_ui_language") {
+						return { structuredContent: { uiLanguage: "en" } };
+					}
+					savedOrder.push(String(params.arguments?.uiLanguage));
+					if (firstSave) {
+						firstSave = false;
+						await new Promise<void>((resolve) => {
+							releaseFirstSave = resolve;
+						});
+					}
+					return { structuredContent: { uiLanguage: params.arguments?.uiLanguage } };
+				},
+			},
+			getLang: () => currentLang,
+			setLocalLang: (next) => {
+				currentLang = next;
+			},
+			persistLocal: () => {},
+		});
+
+		await ctrl.onConnected();
+		const staleSeq = ctrl.captureSeq();
+
+		ctrl.selectLanguage("zh");
+		ctrl.selectLanguage("en");
+		ctrl.selectLanguage("zh");
+		expect(currentLang).toBe("zh");
+
+		// Stale response captured before clicks must not overwrite user's choice.
+		expect(ctrl.applyServerLanguage("en", staleSeq)).toBe(false);
+		expect(currentLang).toBe("zh");
+
+		releaseFirstSave();
+		await new Promise((r) => setTimeout(r, 10));
+
+		// Coalesced: first call saved "zh", intermediate "en" coalesced to latest "zh"
+		expect(savedOrder).toEqual(["zh", "zh"]);
+		expect(currentLang).toBe("zh");
+
+		// A response captured before the clicks still cannot apply after flush because seq changed
+		expect(ctrl.applyServerLanguage("en", staleSeq)).toBe(false);
+		expect(currentLang).toBe("zh");
+	});
+
+	it("preserves local choice when save fails and retries cleanly on next click", async () => {
+		let currentLang: "en" | "zh" = "en";
+		let shouldFail = true;
+		let attempts = 0;
+
+		const ctrl = createLanguageSyncController({
+			client: {
+				callServerTool: async (params): Promise<LanguageToolResult> => {
+					if (params.arguments?.action === "get_ui_language") {
+						return { structuredContent: { uiLanguage: "en" } };
+					}
+					attempts += 1;
+					if (shouldFail) {
+						return { isError: true, content: [{ type: "text", text: "save failed" }] };
+					}
+					return { structuredContent: { uiLanguage: params.arguments?.uiLanguage } };
+				},
+			},
+			getLang: () => currentLang,
+			setLocalLang: (next) => {
+				currentLang = next;
+			},
+			persistLocal: () => {},
+		});
+
+		await ctrl.onConnected();
+		ctrl.selectLanguage("zh");
+		await new Promise((r) => setTimeout(r, 0));
+
+		expect(attempts).toBe(1);
+		expect(currentLang).toBe("zh");
+		// Server still says "en", but unsavedLocalOverride blocks reverting the user's UI
+		expect(ctrl.applyServerLanguage("en")).toBe(false);
+		expect(currentLang).toBe("zh");
+
+		shouldFail = false;
+		ctrl.selectLanguage("zh");
+		await new Promise((r) => setTimeout(r, 0));
+		expect(attempts).toBe(2);
+		expect(currentLang).toBe("zh");
+		// Once saved, external server snapshot can sync again
+		expect(ctrl.applyServerLanguage("en")).toBe(true);
+		expect(currentLang).toBe("en");
 	});
 });

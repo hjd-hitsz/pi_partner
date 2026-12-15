@@ -12,13 +12,35 @@ export const MESSAGES = {
 	zh: zhMessages,
 } as const satisfies Record<Lang, Record<MessageKey, string>>;
 
-export function getInitialLang(storage?: Pick<Storage, "getItem"> | null): Lang {
+export function parseLang(value: unknown): Lang | undefined {
+	return value === "zh" || value === "en" ? value : undefined;
+}
+
+export interface InitialLangDocument {
+	documentElement?: {
+		dataset?: { uiLang?: string };
+		getAttribute?: (name: string) => string | null;
+	} | null;
+}
+
+export function getInitialLang(
+	storage?: Pick<Storage, "getItem"> | null,
+	doc?: InitialLangDocument | null,
+): Lang {
 	try {
 		const store = storage === undefined ? (typeof window !== "undefined" ? window.localStorage : null) : storage;
-		const saved = store?.getItem(LANG_STORAGE_KEY);
-		if (saved === "zh" || saved === "en") return saved;
+		const saved = parseLang(store?.getItem(LANG_STORAGE_KEY));
+		if (saved) return saved;
 	} catch {
 		// Sandboxed iframes may block localStorage access.
+	}
+	try {
+		const d = doc === undefined ? (typeof document !== "undefined" ? document : null) : doc;
+		const attr = d?.documentElement?.dataset?.uiLang ?? d?.documentElement?.getAttribute?.("data-ui-lang");
+		const fromDoc = parseLang(attr);
+		if (fromDoc) return fromDoc;
+	} catch {
+		// Ignore restricted document access.
 	}
 	return "en";
 }

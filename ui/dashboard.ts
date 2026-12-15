@@ -1,6 +1,6 @@
 import { App } from "@modelcontextprotocol/ext-apps";
 import type { ContextUsageSnapshot, RunState, SessionBranchMeta, SessionSummary, WorktreeMode, WorktreeRecord } from "../src/types.js";
-import { applyDocumentLang, formatDuration, saveLang, t, type Lang } from "./i18n.js";
+import { applyDocumentLang, formatDuration, t, type Lang } from "./i18n.js";
 import { icons } from "./icons.js";
 import { createDashboardActions } from "./dashboard/actions.js";
 import {
@@ -28,6 +28,7 @@ import {
 } from "./dashboard/views/topbar.js";
 import { applyHostTheme, attrEsc, captureFocusSnapshot, esc, restoreFocusSnapshot } from "./shared/dom.js";
 import { bindImeInput, createImeGuard } from "./shared/ime.js";
+import { createLanguageSyncController } from "./shared/lang-sync.js";
 
 declare const __PI_PARTNER_VERSION__: string;
 
@@ -109,15 +110,21 @@ function captureDashboardFocus() {
 	});
 }
 
+const langSync = createLanguageSyncController({
+	client: app,
+	getLang: () => state.lang,
+	setLocalLang: (next) => {
+		state.lang = next;
+		render();
+		if (toast.hasError()) toast.render();
+	},
+});
+
 function setLanguage(next: Lang) {
-	if (state.lang === next) return;
-	state.lang = next;
-	saveLang(next);
-	render();
-	if (toast.hasError()) toast.render();
+	langSync.selectLanguage(next);
 }
 
-const actions = createDashboardActions({ app, state, render, toast });
+const actions = createDashboardActions({ app, state, render, toast, langSync });
 
 function renderTabsHtml(): string {
 	const pendingCount = state.inspectData?.pendingPreview.length ?? 0;
@@ -620,6 +627,7 @@ void (async () => {
 	});
 	document.addEventListener("visibilitychange", () => {
 		if (document.visibilityState === "visible" && state.initialLoaded) {
+			void langSync.syncFromServer();
 			void actions.refreshCurrent();
 		}
 	});
@@ -628,6 +636,7 @@ void (async () => {
 	render();
 	await app.connect();
 	applyHostTheme(app.getHostContext());
+	await langSync.onConnected();
 	try {
 		await actions.refreshAll();
 	} catch (err) {

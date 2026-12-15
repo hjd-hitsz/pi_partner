@@ -11,6 +11,7 @@ import type {
 
 export const THINKING_LEVEL_ENUM = z.enum(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
 export const WORKTREE_MODE_ENUM = z.enum(["smart", "in_place", "always"]);
+export const UI_LANGUAGE_ENUM = z.enum(["en", "zh"]);
 
 export function formatRunText(run: RunState, opts?: { maxOutputChars?: number }): string {
 	const labelPart = run.label ? ` "${run.label}"` : "";

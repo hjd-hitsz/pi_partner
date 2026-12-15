@@ -60,7 +60,7 @@ agy plugin install .tmp/release/pi-partner
 | `status` | 是 | 按需查询运行状态（`runId`）、已同步步数、工具轨迹、净增量 Diff（`includeDiff`/`diffFile`）、`includeRuns`、上下文水位或无损分页输出（`offset`/`limit`） |
 | `steer` | 是 | 运行中向 Pi 会话发送即时纠偏（`steer`）或排队追加指令（`followUp`），多任务并发时支持指定 `runId` |
 | `abort` | 是 | 优雅中止当前运行（多任务并发时支持指定 `runId`，并自动响应宿主 `AbortSignal` / Overview Cancel Task） |
-| `sessions` | 否 | 列出映射会话（`list`）、预览上下文/水位/分支/Worktree（`inspect`）、压缩或排队压缩（`compact` / `cancel_compact`）、热分叉管理（`branches` / `fork` / `switch_branch` / `delete_branch`）、工作树策略与合入清理（`set_worktree_mode` / `worktrees` / `apply_worktree` / `cleanup_worktree`）或重置（`reset`） |
+| `sessions` | 否 | 列出映射会话（`list`）、预览上下文/水位/分支/Worktree（`inspect`）、压缩或排队压缩（`compact` / `cancel_compact`）、热分叉管理（`branches` / `fork` / `switch_branch` / `delete_branch`）、工作树策略与合入清理（`set_worktree_mode` / `worktrees` / `apply_worktree` / `cleanup_worktree`）、界面语言持久化（`get_ui_language` / `set_ui_language`）或重置（`reset`） |
 | `models` | 否 | 列出模型（`list`，支持 `includeDisabled` 与各模型实际思考档位）、设置全局默认模型与思考深度（`set_default`）、设置或清除单对话覆盖（`set` / `use_default`），或启用/停用模型（`set_enabled`） |
 | `update` | 否 | 面向控制面板（`visibility: ["app"]`）：检查 GitHub Release（`check`）或下载校验 SHA-256 并原子升级插件（`install`） |
 
@@ -87,7 +87,7 @@ Antigravity 宿主的 **Customizations > Installed** 界面仅对官方 Marketpl
 | `auth.json` | 仅只读（不加锁） | 仅写入 `${PLUGIN_DATA}/agent/auth-overlay.json` |
 | `settings.json` | 首次运行时只读导入 | `${PLUGIN_DATA}/agent/settings.json` |
 | `model-config.json` | 不触碰 | `${PLUGIN_DATA}/model-config.json`（全局默认模型、启用模型列表、单对话覆盖） |
-| `runtime-config.json` | 不触碰 | `${PLUGIN_DATA}/runtime-config.json`（全局 Worktree 隔离策略：`in_place` \| `smart` \| `always`） |
+| `runtime-config.json` | 不触碰 | `${PLUGIN_DATA}/runtime-config.json`（全局 Worktree 隔离策略：`in_place` \| `smart` \| `always`，及界面语言：`en` \| `zh`） |
 | `branches/` | 不触碰 | `${PLUGIN_DATA}/branches/<conversationId>.json`（热分叉注册表与活跃分支指针） |
 | `worktrees/` | 不触碰 | `${PLUGIN_DATA}/worktrees/`（隔离 Git Worktree 工作区与状态注册表） |
 | `sessions/` | 不触碰 | `${PLUGIN_DATA}/sessions/<conversationId>.jsonl`（含 `__fork_<branchId>.jsonl`） |

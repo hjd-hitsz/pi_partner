@@ -60,6 +60,7 @@ import type {
 	SessionSummary,
 	SkillsSnapshot,
 	ThinkingLevelValue,
+	UiLanguage,
 	WorktreeMode,
 	WorktreeRecord,
 } from "./types.js";
@@ -1004,12 +1005,14 @@ export class SessionHub {
 			active?.session.model?.contextWindow,
 		);
 
+		const runtimeCfg = this.runtimeConfig.read();
 		return {
 			...snapshot,
 			activeBranchId,
 			branches,
 			contextUsage,
-			worktreeMode: this.runtimeConfig.read().worktreeMode,
+			worktreeMode: runtimeCfg.worktreeMode,
+			uiLanguage: runtimeCfg.uiLanguage,
 			worktrees: this.worktreeManager.listWorktrees(cid),
 		};
 	}
@@ -1144,6 +1147,15 @@ export class SessionHub {
 	setWorktreeMode(mode: WorktreeMode): { worktreeMode: WorktreeMode } {
 		const cfg = this.runtimeConfig.setWorktreeMode(mode);
 		return { worktreeMode: cfg.worktreeMode };
+	}
+
+	getUiLanguage(): UiLanguage {
+		return this.runtimeConfig.read().uiLanguage;
+	}
+
+	setUiLanguage(lang: UiLanguage): { uiLanguage: UiLanguage } {
+		const cfg = this.runtimeConfig.setUiLanguage(lang);
+		return { uiLanguage: cfg.uiLanguage };
 	}
 
 	listWorktrees(conversationId?: string): WorktreeRecord[] {

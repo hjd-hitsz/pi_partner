@@ -73,7 +73,7 @@ The plugin installs enabled immediately with zero configuration prompts.
 | `status` | Yes | Query live/latest run status (`runId`), synced steps, tool trace, net-delta changes (`includeDiff`/`diffFile`), `includeRuns`, context usage, or lossless paginated output (`offset`/`limit`) on demand. |
 | `steer` | Yes | Send mid-run `steer` or queued `followUp` instructions to an active Pi session (`runId` supported for concurrent runs). |
 | `abort` | Yes | Gracefully abort an active Pi run (`runId` supported for concurrent runs; also wired automatically to MCP `AbortSignal` / Cancel Task). |
-| `sessions` | No | `list` sessions, `inspect` translated context/watermark/branches/worktrees, `compact` (`queueIfRunning`) / `cancel_compact`, manage warm forks (`branches`, `fork`, `switch_branch`, `delete_branch`), configure worktrees (`set_worktree_mode`, `worktrees`, `apply_worktree`, `cleanup_worktree`), or `reset`. |
+| `sessions` | No | `list` sessions, `inspect` translated context/watermark/branches/worktrees, `compact` (`queueIfRunning`) / `cancel_compact`, manage warm forks (`branches`, `fork`, `switch_branch`, `delete_branch`), configure worktrees (`set_worktree_mode`, `worktrees`, `apply_worktree`, `cleanup_worktree`), persist UI language (`get_ui_language`, `set_ui_language`), or `reset`. |
 | `models` | No | `list` models (with optional `includeDisabled`), `set_default` global model/thinking level, `set` or `use_default` per-conversation override, or `set_enabled` to toggle which models are enabled. |
 | `update` | No | Dashboard helper (`visibility: ["app"]`): `check` GitHub Releases or `install` a SHA-256 verified release archive. |
 
@@ -100,7 +100,7 @@ Antigravity's built-in **Customizations > Installed** menu only auto-updates Mar
 | `auth.json` | Read-only (no lockfile) | Writes go only to `${PLUGIN_DATA}/agent/auth-overlay.json` |
 | `settings.json` | Seeded read-only on first run | `${PLUGIN_DATA}/agent/settings.json` |
 | `model-config.json` | Untouched | `${PLUGIN_DATA}/model-config.json` (global default, enabled models, per-conversation overrides) |
-| `runtime-config.json` | Untouched | `${PLUGIN_DATA}/runtime-config.json` (global worktree isolation policy: `in_place` \| `smart` \| `always`) |
+| `runtime-config.json` | Untouched | `${PLUGIN_DATA}/runtime-config.json` (global worktree isolation policy: `in_place` \| `smart` \| `always`, and UI language: `en` \| `zh`) |
 | `branches/` | Untouched | `${PLUGIN_DATA}/branches/<conversationId>.json` (warm branch registry & active branch pointer) |
 | `worktrees/` | Untouched | `${PLUGIN_DATA}/worktrees/` (isolated Git worktree checkouts & status registry) |
 | `sessions/` | Untouched | `${PLUGIN_DATA}/sessions/<conversationId>.jsonl` (plus `__fork_<branchId>.jsonl`) |

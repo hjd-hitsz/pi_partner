@@ -227,6 +227,7 @@ export function registerExecutionTools(server: McpServer, hub: SessionHub): void
 			const runs = hub.getConversationRuns(conversationId).map(stripHeavyPatches);
 			const branchesSnapshot = hub.listBranches(conversationId);
 			const worktreeMode = hub.getWorktreeMode();
+			const uiLanguage = hub.getUiLanguage();
 			const worktrees = hub.listWorktrees(conversationId);
 			const inspect = hub.inspectSync(conversationId);
 			const version = getRunningVersion();
@@ -245,6 +246,7 @@ export function registerExecutionTools(server: McpServer, hub: SessionHub): void
 					branches: branchesSnapshot.branches,
 					activeBranchId: branchesSnapshot.activeBranchId,
 					worktreeMode,
+					uiLanguage,
 					worktrees,
 					contextUsage: inspect.contextUsage,
 					skills: skillsSnapshot,

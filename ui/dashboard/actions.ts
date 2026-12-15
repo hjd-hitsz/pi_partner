@@ -12,6 +12,7 @@ import type {
 import { formatCompactNumber, formatThinkingLevel, t } from "../i18n.js";
 import { copyToClipboard, extractToolError } from "../shared/dom.js";
 import { parseModelKey } from "../shared/format.js";
+import type { LanguageSyncController } from "../shared/lang-sync.js";
 import { clampThinkingToSupported, resolveThinkingCapabilities } from "../shared/thinking.js";
 import {
 	type BusyAction,
@@ -61,8 +62,9 @@ export function createDashboardActions(deps: {
 	state: DashboardState;
 	render: () => void;
 	toast: ToastController;
+	langSync?: LanguageSyncController;
 }): DashboardActions {
-	const { app, state, render, toast } = deps;
+	const { app, state, render, toast, langSync } = deps;
 
 	async function runBusy(action: Exclude<BusyAction, null>, work: () => Promise<void>) {
 		state.busyAction = action;
@@ -79,6 +81,7 @@ export function createDashboardActions(deps: {
 
 	async function loadInspect() {
 		if (!state.selectedCid && !state.sessions.length) return;
+		const langSeq = langSync?.captureSeq();
 		const res = await app.callServerTool({
 			name: "sessions",
 			arguments: { action: "inspect", conversationId: state.selectedCid },
@@ -93,6 +96,7 @@ export function createDashboardActions(deps: {
 			if (info.contextUsage) state.contextUsage = info.contextUsage;
 			if (info.worktreeMode) state.worktreeMode = info.worktreeMode;
 			if (info.worktrees) state.worktrees = info.worktrees;
+			if (info.uiLanguage) langSync?.applyServerLanguage(info.uiLanguage, langSeq);
 		}
 	}
 
@@ -137,10 +141,14 @@ export function createDashboardActions(deps: {
 	}
 
 	async function refreshAll() {
+		const langSeq = langSync?.captureSeq();
 		const [sessRes, modRes] = await Promise.all([
 			app.callServerTool({ name: "sessions", arguments: { action: "list" } }),
 			app.callServerTool({ name: "models", arguments: { action: "list", includeDisabled: true } }),
 		]);
+		if (sessRes.structuredContent && "uiLanguage" in sessRes.structuredContent) {
+			langSync?.applyServerLanguage(sessRes.structuredContent.uiLanguage, langSeq);
+		}
 		if (sessRes.structuredContent && "sessions" in sessRes.structuredContent) {
 			state.sessions = sessRes.structuredContent.sessions as SessionSummary[];
 			if ((!state.selectedCid || !state.sessions.some((s) => s.conversationId === state.selectedCid)) && state.sessions[0]) {
