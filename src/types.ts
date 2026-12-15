@@ -5,7 +5,9 @@ export interface BridgeContext {
 	workspacePaths: string[];
 	cwd: string;
 	modelName?: string;
+	firstUserInput?: string;
 	lastUserInput?: string;
+	title?: string;
 	stepIdx?: number;
 	updatedAt: string;
 }
@@ -166,6 +168,7 @@ export interface ModelsSnapshot {
 
 export interface SessionSummary {
 	conversationId: string;
+	title?: string;
 	cwd: string;
 	sessionFile: string;
 	model?: string;
@@ -270,6 +273,7 @@ export interface SkillsSnapshot {
 
 export interface InspectInfo {
 	conversationId: string;
+	title?: string;
 	bridge?: BridgeContext;
 	cursor: { lastSyncedStepIndex: number; artifactHashes?: Record<string, string> };
 	persistedMessageCount: number;

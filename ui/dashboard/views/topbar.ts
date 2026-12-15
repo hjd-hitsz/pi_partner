@@ -1,8 +1,8 @@
-import { formatRelativeTime, t } from "../../i18n.js";
+import { formatRelativeTime, formatStatus, t } from "../../i18n.js";
 import { icons } from "../../icons.js";
-import { renderLangSwitch, renderStatusPill } from "../../shared/components.js";
+import { renderLangSwitch } from "../../shared/components.js";
 import { esc } from "../../shared/dom.js";
-import { splitModelLabel, workspaceName } from "../../shared/format.js";
+import { sessionDisplayTitle, splitModelLabel, truncateInline, workspaceName } from "../../shared/format.js";
 import type { DashboardState } from "../state.js";
 
 function renderUpdateBadge(s: DashboardState): string {
@@ -25,7 +25,7 @@ function renderUpdateBadge(s: DashboardState): string {
 export function renderTopbarInner(s: DashboardState): string {
 	const { lang, activeRun, runningVersion, sessionsPopoverOpen, moreMenuOpen, checkingUpdate, installingUpdate, busyAction, selectedCid } = s;
 	const currentSession = s.sessions.find((item) => item.conversationId === selectedCid);
-	const sessionBtnLabel = currentSession ? workspaceName(currentSession.cwd) : t(lang, "topbar.sessionsTrigger");
+	const sessionBtnLabel = currentSession ? sessionDisplayTitle(currentSession) : t(lang, "topbar.sessionsTrigger");
 
 	return `
 		${activeRun?.status === "running" ? `<div class="topbar-running-line" aria-hidden="true"></div>` : ""}
@@ -37,7 +37,7 @@ export function renderTopbarInner(s: DashboardState): string {
 					<span class="version-pill mono">v${esc(runningVersion)}</span>
 				</div>
 				${renderUpdateBadge(s)}
-				<button type="button" id="sessions-trigger-btn" class="sessions-trigger" aria-expanded="${sessionsPopoverOpen}">
+				<button type="button" id="sessions-trigger-btn" class="sessions-trigger" title="${esc(sessionBtnLabel)}" aria-expanded="${sessionsPopoverOpen}">
 					${icons.layers()}
 					<span class="truncate">${esc(sessionBtnLabel)}</span>
 					${icons.chevronDown()}
@@ -90,15 +90,27 @@ function renderSessionListItems(s: DashboardState, buttonClassPrefix: string): s
 			const isCurrent = item.conversationId === s.selectedCid;
 			const modelShort = splitModelLabel(item.model ?? "").name;
 			const stepLabel = item.lastSyncedStepIndex >= 0 ? `#${item.lastSyncedStepIndex}` : "#0";
+			const hasTitle = Boolean(item.title?.trim());
+			const displayTitle = sessionDisplayTitle(item);
+			const wsLabel = workspaceName(item.cwd);
+			const subMetaHtml = hasTitle
+				? `<span class="session-nav-ws">${icons.folder()}<span class="truncate">${esc(wsLabel)}</span></span>`
+				: `<span class="session-nav-model mono truncate">${esc(modelShort)}</span><span class="session-nav-step mono">${esc(stepLabel)}</span>`;
+			const statusBadgeHtml = item.lastRunStatus
+				? `<span class="session-nav-status is-${esc(item.lastRunStatus)}"><span class="status-dot" aria-hidden="true"></span><span>${esc(formatStatus(item.lastRunStatus, s.lang))}</span></span>`
+				: "";
+			const tooltip = [displayTitle, item.cwd || wsLabel, `${modelShort} (${stepLabel})`].filter(Boolean).join("\n");
 			return `
-				<button type="button" class="session-nav-item ${buttonClassPrefix} ${isCurrent ? "is-active" : ""}" data-session-id="${esc(item.conversationId)}" ${isCurrent ? 'aria-current="true"' : ""}>
+				<button type="button" class="session-nav-item ${buttonClassPrefix} ${isCurrent ? "is-active" : ""}" data-session-id="${esc(item.conversationId)}" title="${esc(tooltip)}" ${isCurrent ? 'aria-current="true"' : ""}>
 					<div class="session-nav-top">
-						<span class="session-nav-ws truncate">${esc(workspaceName(item.cwd))}</span>
-						${renderStatusPill(item.lastRunStatus, s.lang)}
+						<span class="session-nav-title">${esc(displayTitle)}</span>
 					</div>
 					<div class="session-nav-meta">
-						<span class="mono truncate" title="${esc(item.model ?? "")}">${esc(modelShort)} · ${esc(stepLabel)}</span>
-						<span class="num">${esc(formatRelativeTime(item.updatedAt, s.lang))}</span>
+						<span class="session-nav-sub">
+							${subMetaHtml}
+							${statusBadgeHtml}
+						</span>
+						<span class="session-nav-time num">${esc(formatRelativeTime(item.updatedAt, s.lang))}</span>
 					</div>
 				</button>
 			`;
@@ -272,7 +284,9 @@ export function renderUpdateDrawer(s: DashboardState): string {
 export function renderResetConfirmBar(s: DashboardState): string {
 	if (!s.confirmReset) return "";
 	const currentSession = s.sessions.find((item) => item.conversationId === s.selectedCid);
-	const sessionLabel = currentSession ? workspaceName(currentSession.cwd) : s.selectedCid?.slice(0, 8) || "—";
+	const sessionLabel = currentSession
+		? truncateInline(sessionDisplayTitle(currentSession), 48)
+		: s.selectedCid?.slice(0, 8) || "—";
 	return `
 		<section id="reset-confirm-bar" class="inline-drawer is-error" role="alert">
 			<div class="inline-drawer-head">

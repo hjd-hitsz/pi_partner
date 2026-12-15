@@ -193,9 +193,9 @@ export function renderMemoryTab(s: DashboardState): string {
 					${esc(hasPending ? t(lang, "memory.statusPending", { count: d.pendingPreview.length }) : t(lang, "memory.statusSynced"))}
 				</span>
 			</div>
-			<div class="inline-drawer-desc num">
+			<div class="memory-summary-meta num">
 				<span>${esc(cursorText)}</span>
-				${d.bridge?.cwd ? ` · <span class="mono">${esc(workspaceName(d.bridge.cwd))}</span>` : ""}
+				${d.bridge?.cwd ? `<span class="meta-chip mono">${icons.folder()}<span>${esc(workspaceName(d.bridge.cwd))}</span></span>` : ""}
 			</div>
 			<details class="memory-details">
 				<summary>
@@ -203,6 +203,11 @@ export function renderMemoryTab(s: DashboardState): string {
 					<span>${esc(t(lang, "memory.detailsSummary"))}</span>
 				</summary>
 				<div class="memory-kv-grid">
+					${
+						d.title
+							? `<div class="memory-kv"><div class="memory-kv-label">${esc(t(lang, "memory.sessionTitle"))}</div><div class="memory-kv-val">${esc(d.title)}</div></div>`
+							: ""
+					}
 					${
 						d.bridge?.cwd
 							? `<div class="memory-kv"><div class="memory-kv-label">${esc(t(lang, "memory.workspace"))}</div><div class="memory-kv-val mono">${esc(d.bridge.cwd)}</div></div>`

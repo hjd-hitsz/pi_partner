@@ -23,6 +23,30 @@ export function getAntigravityConfigDir(): string {
 	return process.env.PI_PARTNER_AGY_CONFIG_DIR || path.join(os.homedir(), ".gemini", "config");
 }
 
+export function getAntigravityDataDirs(): string[] {
+	const raw = process.env.PI_PARTNER_AGY_DATA_DIR;
+	if (raw !== undefined) {
+		const seen = new Set<string>();
+		const dirs: string[] = [];
+		for (const part of raw.split(path.delimiter)) {
+			const trimmed = part.trim();
+			if (!trimmed) continue;
+			const resolved = path.resolve(trimmed);
+			if (!seen.has(resolved)) {
+				seen.add(resolved);
+				dirs.push(resolved);
+			}
+		}
+		return dirs;
+	}
+	const geminiDir = path.join(os.homedir(), ".gemini");
+	return [
+		path.join(geminiDir, "antigravity"),
+		path.join(geminiDir, "antigravity-cli"),
+		path.join(geminiDir, "antigravity-ide"),
+	];
+}
+
 export function getPluginRootDir(): string {
 	return path.resolve(
 		process.env.PI_PARTNER_PLUGIN_ROOT || process.env.PLUGIN_ROOT || path.resolve(import.meta.dirname, ".."),

@@ -3,6 +3,7 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -232,9 +233,11 @@ describe("Pi Partner real Pi SDK & MCP stdio integration", () => {
 	let workspace: string;
 	let hostPiDir: string;
 	let agyConfigDir: string;
+	let agyDataDir: string;
 	let bridgeDir: string;
 	let dataDir: string;
 	let transcriptPath: string;
+	let titledTranscriptPath: string;
 	let originalHostSettings: string;
 	const savedEnv = { ...process.env };
 
@@ -244,11 +247,13 @@ describe("Pi Partner real Pi SDK & MCP stdio integration", () => {
 		workspace = path.join(tempRoot, "workspace");
 		hostPiDir = path.join(tempRoot, "host-pi");
 		agyConfigDir = path.join(tempRoot, "agy-config");
+		agyDataDir = path.join(tempRoot, "agy-data");
 		bridgeDir = path.join(tempRoot, "bridge");
 		dataDir = path.join(tempRoot, "data");
 		fs.mkdirSync(workspace, { recursive: true });
 		fs.mkdirSync(hostPiDir, { recursive: true });
 		fs.mkdirSync(agyConfigDir, { recursive: true });
+		fs.mkdirSync(agyDataDir, { recursive: true });
 		fs.mkdirSync(path.join(bridgeDir, "conversations"), { recursive: true });
 		fs.mkdirSync(dataDir, { recursive: true });
 
@@ -313,6 +318,14 @@ describe("Pi Partner real Pi SDK & MCP stdio integration", () => {
 			}),
 		);
 
+		const summariesDb = new DatabaseSync(path.join(agyDataDir, "conversation_summaries.db"));
+		summariesDb.exec("PRAGMA journal_mode = WAL;");
+		summariesDb.exec("CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT);");
+		summariesDb
+			.prepare("INSERT INTO conversation_summaries (conversation_id, title) VALUES (?, ?)")
+			.run("conv-e2e-titled", "优化侧栏会话标题");
+		summariesDb.close();
+
 		transcriptPath = path.join(tempRoot, "transcript.jsonl");
 		fs.writeFileSync(
 			transcriptPath,
@@ -328,6 +341,18 @@ describe("Pi Partner real Pi SDK & MCP stdio integration", () => {
 			].join("\n") + "\n",
 		);
 
+		titledTranscriptPath = path.join(tempRoot, "transcript-titled.jsonl");
+		fs.writeFileSync(
+			titledTranscriptPath,
+			[
+				JSON.stringify({
+					step_index: 0,
+					type: "USER_INPUT",
+					content: "<USER_REQUEST>这里都是按文件夹显示的，看着实在太没有辨识度了，用标题显示不好吗</USER_REQUEST>",
+				}),
+			].join("\n") + "\n",
+		);
+
 		const bridgeRecord = {
 			conversationId: "conv-e2e-1",
 			transcriptPath,
@@ -336,11 +361,21 @@ describe("Pi Partner real Pi SDK & MCP stdio integration", () => {
 			modelName: "gemini-4-neon",
 			updatedAt: new Date().toISOString(),
 		};
+		const titledBridgeRecord = {
+			conversationId: "conv-e2e-titled",
+			transcriptPath: titledTranscriptPath,
+			workspacePaths: [workspace],
+			cwd: workspace,
+			modelName: "gemini-4-neon",
+			updatedAt: new Date().toISOString(),
+		};
 		fs.writeFileSync(path.join(bridgeDir, "conversations", "conv-e2e-1.json"), JSON.stringify(bridgeRecord));
+		fs.writeFileSync(path.join(bridgeDir, "conversations", "conv-e2e-titled.json"), JSON.stringify(titledBridgeRecord));
 		fs.writeFileSync(path.join(bridgeDir, "latest.json"), JSON.stringify(bridgeRecord));
 
 		process.env.PI_PARTNER_HOST_PI_DIR = hostPiDir;
 		process.env.PI_PARTNER_AGY_CONFIG_DIR = agyConfigDir;
+		process.env.PI_PARTNER_AGY_DATA_DIR = agyDataDir;
 		process.env.PI_PARTNER_BRIDGE_DIR = bridgeDir;
 		process.env.PI_PARTNER_DATA_DIR = dataDir;
 	});
@@ -374,6 +409,15 @@ describe("Pi Partner real Pi SDK & MCP stdio integration", () => {
 			const run2 = await hub.execute({ conversationId: "conv-e2e-1", task: "Follow up check" });
 			expect(run2.status).toBe("completed");
 			expect(run2.syncedSteps).toBe(0);
+
+			const sessions = await hub.listSessions();
+			const e2eSummary = sessions.find((s) => s.conversationId === "conv-e2e-1");
+			expect(e2eSummary?.title).toBe("Inspect README");
+			expect(hub.inspectSync("conv-e2e-1").title).toBe("Inspect README");
+
+			const titledSummary = sessions.find((s) => s.conversationId === "conv-e2e-titled");
+			expect(titledSummary?.title).toBe("优化侧栏会话标题");
+			expect(hub.inspectSync("conv-e2e-titled").title).toBe("优化侧栏会话标题");
 		} finally {
 			hub.disposeAll();
 		}
@@ -387,6 +431,7 @@ describe("Pi Partner real Pi SDK & MCP stdio integration", () => {
 			env: {
 				...process.env,
 				PI_PARTNER_HOST_PI_DIR: hostPiDir,
+				PI_PARTNER_AGY_DATA_DIR: agyDataDir,
 				PI_PARTNER_BRIDGE_DIR: bridgeDir,
 				PI_PARTNER_DATA_DIR: dataDir,
 				PI_PARTNER_UPDATE_API_BASE: mockServer.origin,
@@ -440,6 +485,11 @@ describe("Pi Partner real Pi SDK & MCP stdio integration", () => {
 
 			const inspectRes = await client.callTool({ name: "sessions", arguments: { action: "inspect", conversationId: "conv-e2e-mcp" } });
 			expect((inspectRes.structuredContent as { persistedMessageCount: number }).persistedMessageCount).toBeGreaterThan(0);
+
+			const listSessionsRes = await client.callTool({ name: "sessions", arguments: { action: "list" } });
+			const mcpSessions = (listSessionsRes.structuredContent as { sessions: Array<{ conversationId: string; title?: string }> }).sessions;
+			expect(mcpSessions.find((s) => s.conversationId === "conv-e2e-titled")?.title).toBe("优化侧栏会话标题");
+			expect(mcpSessions.find((s) => s.conversationId === "conv-e2e-1")?.title).toBe("Inspect README");
 
 			const expectedVersion = (
 				JSON.parse(fs.readFileSync(path.resolve(import.meta.dirname, "..", "plugin.json"), "utf8")) as { version: string }
@@ -533,6 +583,27 @@ describe("Pi Partner real Pi SDK & MCP stdio integration", () => {
 			expect(followSummary?.model).toBe("mock-local/mock-coder-pro");
 		} finally {
 			hub.disposeAll();
+			process.env.PI_PARTNER_DATA_DIR = prevDataDir;
+		}
+
+		// Verify Pi-only session (empty bridge dir) derives title from first task and preserves it across follow-up runs
+		const piOnlyBridgeDir = path.join(tempRoot, "bridge-pi-only");
+		const piOnlyDataDir = path.join(tempRoot, "data-pi-only");
+		fs.mkdirSync(path.join(piOnlyBridgeDir, "conversations"), { recursive: true });
+		fs.mkdirSync(piOnlyDataDir, { recursive: true });
+		const prevBridgeDir = process.env.PI_PARTNER_BRIDGE_DIR;
+		process.env.PI_PARTNER_BRIDGE_DIR = piOnlyBridgeDir;
+		process.env.PI_PARTNER_DATA_DIR = piOnlyDataDir;
+		const piOnlyHub = new SessionHub();
+		try {
+			await piOnlyHub.execute({ conversationId: "conv-pi-only", cwd: workspace, task: "Build Pi-only feature" });
+			await piOnlyHub.execute({ conversationId: "conv-pi-only", cwd: workspace, task: "Follow-up task" });
+			const piSessions = await piOnlyHub.listSessions();
+			expect(piSessions.find((s) => s.conversationId === "conv-pi-only")?.title).toBe("Build Pi-only feature");
+			expect(piOnlyHub.inspectSync("conv-pi-only").title).toBe("Build Pi-only feature");
+		} finally {
+			piOnlyHub.disposeAll();
+			process.env.PI_PARTNER_BRIDGE_DIR = prevBridgeDir;
 			process.env.PI_PARTNER_DATA_DIR = prevDataDir;
 		}
 

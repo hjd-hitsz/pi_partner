@@ -62,6 +62,74 @@ describe("hook-bridge.mjs", () => {
 		expect(preUpdate).toEqual({ decision: "allow" });
 	});
 
+	it("preserves firstUserInput, transcriptPath, and title across hook events while updating lastUserInput", () => {
+		const bridgeDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-partner-hook-meta-"));
+		const cid = "conv-meta";
+
+		runHook(bridgeDir, {
+			hookEventName: "SessionStart",
+			conversationId: cid,
+			transcriptPath: "/tmp/conv-meta/transcript.jsonl",
+			artifactDirectoryPath: "/tmp/brain/conv-meta",
+			workspacePaths: ["/tmp/repo"],
+			cwd: "/tmp/repo",
+			modelName: "gemini-4-neon",
+			lastUserInput: "Fix sidebar session titles",
+			conversationTitle: "Sidebar session titles",
+		});
+
+		// Subsequent PreToolUse omits transcriptPath, lastUserInput, and title -> preserved cleanly
+		runHook(bridgeDir, {
+			hookEventName: "PreToolUse",
+			conversationId: cid,
+			cwd: "/tmp/repo",
+			toolCall: { id: "t1", name: "read_file", args: { Path: "ui/topbar.ts" } },
+		});
+
+		const afterPreTool = JSON.parse(fs.readFileSync(path.join(bridgeDir, "conversations", `${cid}.json`), "utf8"));
+		expect(afterPreTool.transcriptPath).toBe("/tmp/conv-meta/transcript.jsonl");
+		expect(afterPreTool.firstUserInput).toBe("Fix sidebar session titles");
+		expect(afterPreTool.lastUserInput).toBe("Fix sidebar session titles");
+		expect(afterPreTool.title).toBe("Sidebar session titles");
+
+		// Later turn updates lastUserInput without overwriting firstUserInput
+		runHook(bridgeDir, {
+			hookEventName: "PreInvocation",
+			conversationId: cid,
+			invocationNum: 0,
+			cwd: "/tmp/repo",
+			lastUserInput: "Also update tests",
+		});
+
+		const afterSecondTurn = JSON.parse(fs.readFileSync(path.join(bridgeDir, "conversations", `${cid}.json`), "utf8"));
+		expect(afterSecondTurn.firstUserInput).toBe("Fix sidebar session titles");
+		expect(afterSecondTurn.lastUserInput).toBe("Also update tests");
+		expect(afterSecondTurn.transcriptPath).toBe("/tmp/conv-meta/transcript.jsonl");
+		expect(afterSecondTurn.title).toBe("Sidebar session titles");
+
+		// Legacy record without firstUserInput migrates existing lastUserInput before overwriting it
+		const legacyCid = "conv-legacy";
+		fs.writeFileSync(
+			path.join(bridgeDir, "conversations", `${legacyCid}.json`),
+			JSON.stringify({
+				conversationId: legacyCid,
+				cwd: "/tmp/repo",
+				lastUserInput: "Original legacy prompt",
+				updatedAt: "2026-12-01T00:00:00.000Z",
+			}),
+		);
+		runHook(bridgeDir, {
+			hookEventName: "PreInvocation",
+			conversationId: legacyCid,
+			invocationNum: 0,
+			cwd: "/tmp/repo",
+			lastUserInput: "Later prompt",
+		});
+		const migrated = JSON.parse(fs.readFileSync(path.join(bridgeDir, "conversations", `${legacyCid}.json`), "utf8"));
+		expect(migrated.firstUserInput).toBe("Original legacy prompt");
+		expect(migrated.lastUserInput).toBe("Later prompt");
+	});
+
 	it("nudges once via PreInvocation after 4+ workspace edits while ignoring artifacts and never altering PostToolUse", () => {
 		const bridgeDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-partner-nudge-edits-"));
 		const artifactDir = "/tmp/brain/conv-edits";

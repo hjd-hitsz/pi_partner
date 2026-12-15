@@ -17,6 +17,22 @@ export function workspaceName(cwd?: string): string {
 	return parts.at(-1) || cwd;
 }
 
+export function truncateInline(text: string, maxChars: number): string {
+	const chars = Array.from(text.trim());
+	if (chars.length <= maxChars) return chars.join("");
+	if (maxChars <= 1) return "…";
+	return `${chars.slice(0, maxChars - 1).join("").trimEnd()}…`;
+}
+
+export function sessionDisplayTitle(session: { title?: string; cwd?: string; conversationId?: string }): string {
+	return (
+		session.title?.trim() ||
+		(session.cwd ? workspaceName(session.cwd) : "") ||
+		session.conversationId?.slice(0, 8) ||
+		"workspace"
+	);
+}
+
 export function parseModifiedFile(raw: string): { badge?: string; badgeClass?: string; file: string } {
 	const m = /^(M|A|D|R|C|U|\?\?|[MADRCU]{2})\s+(.+)$/.exec(raw.trim());
 	if (!m) return { file: raw };

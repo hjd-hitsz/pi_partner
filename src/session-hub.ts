@@ -39,6 +39,7 @@ import {
 	summarize,
 	type SyncCursor,
 } from "./hub/session-helpers.js";
+import { SessionTitleResolver } from "./hub/session-title.js";
 import { WorktreeManager } from "./hub/worktree-manager.js";
 import { ModelConfigStore, modelKey } from "./model-config.js";
 import {
@@ -74,6 +75,7 @@ export class SessionHub {
 	private runtimeConfig = new RuntimeConfigStore(this.paths);
 	private branchStore = new BranchStore(this.paths);
 	private worktreeManager = new WorktreeManager(this.paths);
+	private titleResolver = new SessionTitleResolver();
 	private runtimePromise?: Promise<ModelRuntime>;
 	private managed = new Map<string, ManagedSession>();
 	private runs = new Map<string, RunState>();
@@ -901,14 +903,16 @@ export class SessionHub {
 			const branches = this.branchStore.listBranches(cid, runningBranches);
 			const active = this.findManagedForBranch(cid, activeBranchId);
 			const bridge = bridgeMap.get(cid);
-			let lastSyncedStepIndex = -1;
-
-			if (fs.existsSync(activeBranch.sessionFile)) {
-				const sm =
-					active?.session.sessionManager ??
-					SessionManager.open(activeBranch.sessionFile, this.paths.sessionsDir, bridge?.cwd || process.cwd());
-				lastSyncedStepIndex = readSyncCursor(sm).lastSyncedStepIndex;
+			const sessionCwd = active?.cwd || bridge?.cwd || process.cwd();
+			let sm: SessionManager | undefined = active?.session.sessionManager;
+			if (!sm && fs.existsSync(activeBranch.sessionFile)) {
+				try {
+					sm = SessionManager.open(activeBranch.sessionFile, this.paths.sessionsDir, sessionCwd);
+				} catch {
+					sm = undefined;
+				}
 			}
+			const lastSyncedStepIndex = sm ? readSyncCursor(sm).lastSyncedStepIndex : -1;
 
 			const ov = config.sessionOverrides[cid];
 			const ovKey = ov ? modelKey(ov.provider, ov.model) : undefined;
@@ -941,16 +945,35 @@ export class SessionHub {
 				thinkingLevel = effectiveDefault.thinkingLevel;
 			}
 
-			const contextUsage = this.resolveBranchContextUsage(
-				cid,
-				activeBranchId,
-				active?.cwd || bridge?.cwd || process.cwd(),
-				contextWindow,
-			);
+			const pendingCompact = this.pendingCompactKeys.has(this.compactKey(cid, activeBranchId));
+			const contextUsage = active
+				? buildContextUsageSnapshot({
+						session: active.session,
+						contextWindow: active.session.model?.contextWindow ?? contextWindow,
+						pendingCompact,
+					})
+				: buildContextUsageSnapshot({
+						sm,
+						contextWindow,
+						pendingCompact,
+					});
+
+			const runIds = this.runHistoryByConv.get(cid);
+			const latestRun = this.latestRunByConv.get(cid) ?? (runIds?.[0] ? this.runs.get(runIds[0]) : undefined);
+			const earliestRunId = runIds && runIds.length > 0 ? runIds[runIds.length - 1] : undefined;
+			const earliestRun = earliestRunId ? this.runs.get(earliestRunId) : undefined;
+			const title = this.titleResolver.resolve({
+				conversationId: cid,
+				bridge,
+				sessionManager: sm,
+				runLabel: latestRun?.label ?? earliestRun?.label,
+				runTask: earliestRun?.task ?? latestRun?.task,
+			});
 
 			out.push({
 				conversationId: cid,
-				cwd: active?.cwd || bridge?.cwd || process.cwd(),
+				...(title ? { title } : {}),
+				cwd: sessionCwd,
 				sessionFile: activeBranch.sessionFile,
 				model,
 				modelSource,
@@ -986,28 +1009,55 @@ export class SessionHub {
 		const bridge = readBridgeContext(cid === "default" ? undefined : cid) ?? readBridgeContext();
 		const cwd = active?.cwd || bridge?.cwd || process.cwd();
 		const skillsSnapshot = resolveSkillsSnapshot(cwd);
+		let sm: SessionManager | undefined = active?.session.sessionManager;
+		if (!sm && fs.existsSync(branchMeta.sessionFile)) {
+			try {
+				sm = SessionManager.open(branchMeta.sessionFile, this.paths.sessionsDir, cwd);
+			} catch {
+				sm = undefined;
+			}
+		}
 		const snapshot = buildInspectSnapshot({
 			cid,
 			bridge,
 			sessionFile: branchMeta.sessionFile,
 			sessionsDir: this.paths.sessionsDir,
 			active,
+			sessionManager: sm,
 			skillsSnapshot,
 			skillSyncContext: buildSkillSyncContext(skillsSnapshot),
 		});
 
 		const runningBranches = this.runningBranchIdsForConv(cid);
 		const branches = this.branchStore.listBranches(cid, runningBranches);
-		const contextUsage = this.resolveBranchContextUsage(
-			cid,
-			activeBranchId,
-			cwd,
-			active?.session.model?.contextWindow,
-		);
+		const contextUsage = active
+			? buildContextUsageSnapshot({
+					session: active.session,
+					contextWindow: active.session.model?.contextWindow,
+					pendingCompact: this.pendingCompactKeys.has(this.compactKey(cid, activeBranchId)),
+				})
+			: buildContextUsageSnapshot({
+					sm,
+					pendingCompact: this.pendingCompactKeys.has(this.compactKey(cid, activeBranchId)),
+				});
+
+		const runIds = this.runHistoryByConv.get(cid);
+		const latestRun = this.latestRunByConv.get(cid) ?? (runIds?.[0] ? this.runs.get(runIds[0]) : undefined);
+		const earliestRunId = runIds && runIds.length > 0 ? runIds[runIds.length - 1] : undefined;
+		const earliestRun = earliestRunId ? this.runs.get(earliestRunId) : undefined;
+		const cidBridge = bridge?.conversationId === cid ? bridge : undefined;
+		const title = this.titleResolver.resolve({
+			conversationId: cid,
+			bridge: cidBridge,
+			sessionManager: sm,
+			runLabel: latestRun?.label ?? earliestRun?.label,
+			runTask: earliestRun?.task ?? latestRun?.task,
+		});
 
 		const runtimeCfg = this.runtimeConfig.read();
 		return {
 			...snapshot,
+			...(title ? { title } : {}),
 			activeBranchId,
 			branches,
 			contextUsage,

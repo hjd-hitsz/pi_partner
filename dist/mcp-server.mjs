@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 
 // src/server.ts
-import fs15 from "node:fs";
-import path13 from "node:path";
+import fs17 from "node:fs";
+import path14 from "node:path";
 import { RESOURCE_MIME_TYPE, registerAppResource } from "@modelcontextprotocol/ext-apps/server";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -33,6 +33,29 @@ function getHostPiAgentDir() {
 }
 function getAntigravityConfigDir() {
   return process.env.PI_PARTNER_AGY_CONFIG_DIR || path.join(os.homedir(), ".gemini", "config");
+}
+function getAntigravityDataDirs() {
+  const raw = process.env.PI_PARTNER_AGY_DATA_DIR;
+  if (raw !== void 0) {
+    const seen = /* @__PURE__ */ new Set();
+    const dirs = [];
+    for (const part of raw.split(path.delimiter)) {
+      const trimmed = part.trim();
+      if (!trimmed) continue;
+      const resolved = path.resolve(trimmed);
+      if (!seen.has(resolved)) {
+        seen.add(resolved);
+        dirs.push(resolved);
+      }
+    }
+    return dirs;
+  }
+  const geminiDir = path.join(os.homedir(), ".gemini");
+  return [
+    path.join(geminiDir, "antigravity"),
+    path.join(geminiDir, "antigravity-cli"),
+    path.join(geminiDir, "antigravity-ide")
+  ];
 }
 function getPluginRootDir() {
   return path.resolve(
@@ -2057,8 +2080,8 @@ var RuntimeConfigStore = class {
 
 // src/session-hub.ts
 import { randomUUID as randomUUID2 } from "node:crypto";
-import fs14 from "node:fs";
-import path12 from "node:path";
+import fs16 from "node:fs";
+import path13 from "node:path";
 import {
   createAgentSession,
   SessionManager as SessionManager4
@@ -3337,7 +3360,7 @@ function readSyncCursor(sm) {
   return cursor;
 }
 function buildInspectSnapshot(params) {
-  const sm = params.active ? params.active.session.sessionManager : fs8.existsSync(params.sessionFile) ? SessionManager.open(params.sessionFile, params.sessionsDir, params.bridge?.cwd || process.cwd()) : void 0;
+  const sm = params.active ? params.active.session.sessionManager : "sessionManager" in params ? params.sessionManager : fs8.existsSync(params.sessionFile) ? SessionManager.open(params.sessionFile, params.sessionsDir, params.bridge?.cwd || process.cwd()) : void 0;
   const cursor = sm ? readSyncCursor(sm) : { lastSyncedStepIndex: -1, artifactHashes: {} };
   const pendingDelta = translateTranscriptDelta({
     transcriptPath: params.bridge?.transcriptPath,
@@ -4707,21 +4730,857 @@ var ModelService = class {
   }
 };
 
+// src/hub/session-title.ts
+import fs13 from "node:fs";
+import { StringDecoder } from "node:string_decoder";
+
+// src/hub/antigravity-titles.ts
+import fs12 from "node:fs";
+import { createRequire } from "node:module";
+import path10 from "node:path";
+var DEFAULT_MAX_EXPLICIT_TITLE_CHARS = 120;
+var MAX_ANNOTATION_CACHE_ENTRIES = 500;
+var MAX_DB_CACHE_ENTRIES = 32;
+var MAX_META_CACHE_ENTRIES = 32;
+var MAX_ANNOTATION_BYTES = 256 * 1024;
+var MAX_METADATA_JSON_BYTES = 32 * 1024 * 1024;
+var PLACEHOLDER_TITLES = /* @__PURE__ */ new Set([
+  "untitled",
+  "untitled conversation",
+  "(untitled)",
+  "new conversation",
+  "new chat",
+  "\u672A\u547D\u540D",
+  "\u672A\u547D\u540D\u5BF9\u8BDD",
+  "\u65B0\u5BF9\u8BDD"
+]);
+var PRIMARY_SUMMARY_TABLES = ["conversation_summaries", "summaries"];
+var FTS_SUMMARY_TABLES = ["conversations_fts"];
+var SUMMARY_ID_COLUMNS = ["conversation_id", "cascade_id", "id"];
+var SUMMARY_TITLE_COLUMNS = ["title", "summary", "name"];
+var require2 = createRequire(import.meta.url);
+var cachedSqliteModule;
+function getSqliteModule() {
+  if (cachedSqliteModule !== void 0) return cachedSqliteModule;
+  try {
+    const mod = require2("node:sqlite");
+    cachedSqliteModule = typeof mod?.DatabaseSync === "function" ? mod : null;
+  } catch {
+    cachedSqliteModule = null;
+  }
+  return cachedSqliteModule;
+}
+function truncateCodePoints(text, maxChars) {
+  const chars = Array.from(text);
+  if (chars.length <= maxChars) return text;
+  if (maxChars <= 1) return "\u2026";
+  return `${chars.slice(0, maxChars - 1).join("").trimEnd()}\u2026`;
+}
+function cleanExplicitTitle(raw, maxChars = DEFAULT_MAX_EXPLICIT_TITLE_CHARS) {
+  if (!raw) return void 0;
+  const collapsed = raw.replace(/[\x00-\x1f\x7f]+/g, " ").replace(/\s+/g, " ").trim();
+  if (!collapsed) return void 0;
+  if (PLACEHOLDER_TITLES.has(collapsed.toLowerCase())) return void 0;
+  return truncateCodePoints(collapsed, maxChars);
+}
+function deriveAntigravityDataDir(fileOrDirPath) {
+  if (!fileOrDirPath || !fileOrDirPath.trim()) return void 0;
+  let cur = path10.resolve(fileOrDirPath);
+  const isWin = process.platform === "win32";
+  while (true) {
+    const base = path10.basename(cur);
+    const isBrain = isWin ? base.toLowerCase() === "brain" : base === "brain";
+    if (isBrain) {
+      const parent2 = path10.dirname(cur);
+      return parent2 && parent2 !== cur ? parent2 : void 0;
+    }
+    const parent = path10.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return void 0;
+}
+function isSafeConversationIdSegment(conversationId) {
+  if (!conversationId || !conversationId.trim()) return false;
+  if (conversationId === "." || conversationId === "..") return false;
+  return !/[/\\\0]/.test(conversationId);
+}
+var SINGLE_CHAR_ESCAPES = {
+  a: 7,
+  b: 8,
+  f: 12,
+  n: 10,
+  r: 13,
+  t: 9,
+  v: 11,
+  "\\": 92,
+  '"': 34,
+  "'": 39,
+  "?": 63
+};
+function skipWhitespaceAndComments(input, index) {
+  let i = index;
+  while (i < input.length) {
+    const ch = input[i];
+    if (ch === " " || ch === "	" || ch === "\n" || ch === "\r") {
+      i++;
+      continue;
+    }
+    if (ch === "#") {
+      while (i < input.length && input[i] !== "\n") {
+        i++;
+      }
+      continue;
+    }
+    break;
+  }
+  return i;
+}
+function appendUtf8String(bytes, text) {
+  for (const b of Buffer.from(text, "utf8")) {
+    bytes.push(b);
+  }
+}
+function readPbtxtStringLiteral(input, start, collectBytes) {
+  const quote = input[start];
+  if (quote !== '"' && quote !== "'") {
+    return { nextIndex: start, ok: false };
+  }
+  let i = start + 1;
+  while (i < input.length) {
+    const ch = input[i];
+    if (ch === quote) {
+      return { nextIndex: i + 1, ok: true };
+    }
+    if (ch === "\n" || ch === "\r") {
+      return { nextIndex: i, ok: false };
+    }
+    if (ch === "\\") {
+      i++;
+      if (i >= input.length) {
+        return { nextIndex: i, ok: false };
+      }
+      const esc = input[i];
+      const octMatch = /^[0-7]{1,3}/.exec(input.slice(i, i + 3));
+      if (octMatch) {
+        if (collectBytes) {
+          collectBytes.push(Number.parseInt(octMatch[0], 8) & 255);
+        }
+        i += octMatch[0].length;
+        continue;
+      }
+      if (esc === "x" || esc === "X") {
+        const hexMatch = /^[0-9a-fA-F]{1,2}/.exec(input.slice(i + 1, i + 3));
+        if (hexMatch) {
+          if (collectBytes) {
+            collectBytes.push(Number.parseInt(hexMatch[0], 16) & 255);
+          }
+          i += 1 + hexMatch[0].length;
+          continue;
+        }
+        if (collectBytes) collectBytes.push(esc.charCodeAt(0));
+        i++;
+        continue;
+      }
+      if (esc === "u") {
+        const uMatch = /^[0-9a-fA-F]{4}/.exec(input.slice(i + 1, i + 5));
+        if (uMatch) {
+          const cp3 = Number.parseInt(uMatch[0], 16);
+          i += 5;
+          if (cp3 >= 55296 && cp3 <= 56319) {
+            const pairMatch = /^\\u([0-9a-fA-F]{4})/.exec(input.slice(i, i + 6));
+            const low = pairMatch ? Number.parseInt(pairMatch[1], 16) : -1;
+            if (low >= 56320 && low <= 57343) {
+              i += 6;
+              const combined = 65536 + (cp3 - 55296 << 10) + (low - 56320);
+              if (collectBytes) appendUtf8String(collectBytes, String.fromCodePoint(combined));
+            }
+          } else if (cp3 < 55296 || cp3 > 57343) {
+            if (collectBytes) appendUtf8String(collectBytes, String.fromCodePoint(cp3));
+          }
+          continue;
+        }
+      }
+      if (esc === "U") {
+        const uMatch = /^[0-9a-fA-F]{8}/.exec(input.slice(i + 1, i + 9));
+        if (uMatch) {
+          const cp3 = Number.parseInt(uMatch[0], 16);
+          i += 9;
+          if (cp3 <= 1114111 && (cp3 < 55296 || cp3 > 57343)) {
+            if (collectBytes) appendUtf8String(collectBytes, String.fromCodePoint(cp3));
+          }
+          continue;
+        }
+      }
+      if (esc in SINGLE_CHAR_ESCAPES) {
+        if (collectBytes) collectBytes.push(SINGLE_CHAR_ESCAPES[esc]);
+        i++;
+        continue;
+      }
+      const cp2 = input.codePointAt(i);
+      if (cp2 !== void 0) {
+        const str = String.fromCodePoint(cp2);
+        if (collectBytes) appendUtf8String(collectBytes, str);
+        i += str.length;
+      } else {
+        i++;
+      }
+      continue;
+    }
+    const cp = input.codePointAt(i);
+    if (cp !== void 0) {
+      const str = String.fromCodePoint(cp);
+      if (collectBytes) appendUtf8String(collectBytes, str);
+      i += str.length;
+    } else {
+      i++;
+    }
+  }
+  return { nextIndex: i, ok: false };
+}
+function parseAnnotationPbtxtTitle(content) {
+  if (!content) return void 0;
+  let lastTitle;
+  let depth = 0;
+  let i = 0;
+  while (i < content.length) {
+    i = skipWhitespaceAndComments(content, i);
+    if (i >= content.length) break;
+    const ch = content[i];
+    if (ch === '"' || ch === "'") {
+      const res = readPbtxtStringLiteral(content, i);
+      i = res.nextIndex;
+      continue;
+    }
+    if (ch === "{" || ch === "<") {
+      depth++;
+      i++;
+      continue;
+    }
+    if (ch === "}" || ch === ">") {
+      if (depth > 0) depth--;
+      i++;
+      continue;
+    }
+    if (/[A-Za-z_]/.test(ch)) {
+      const start = i;
+      i++;
+      while (i < content.length && /[A-Za-z0-9_]/.test(content[i])) {
+        i++;
+      }
+      const ident = content.slice(start, i);
+      if (depth === 0 && ident === "title") {
+        let cursor = skipWhitespaceAndComments(content, i);
+        if (content[cursor] === ":") {
+          cursor = skipWhitespaceAndComments(content, cursor + 1);
+          const bytes = [];
+          let sawString = false;
+          while (cursor < content.length && (content[cursor] === '"' || content[cursor] === "'")) {
+            const lit = readPbtxtStringLiteral(content, cursor, bytes);
+            cursor = lit.nextIndex;
+            if (!lit.ok) {
+              sawString = false;
+              break;
+            }
+            sawString = true;
+            cursor = skipWhitespaceAndComments(content, cursor);
+          }
+          if (sawString) {
+            const decoded = Buffer.from(bytes).toString("utf8");
+            const cleaned = cleanExplicitTitle(decoded);
+            if (cleaned) lastTitle = cleaned;
+          }
+          i = cursor;
+        }
+      }
+      continue;
+    }
+    i++;
+  }
+  return lastTitle;
+}
+function lruSet(cache, key, value, maxEntries) {
+  if (cache.has(key)) {
+    cache.delete(key);
+  } else if (cache.size >= maxEntries) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== void 0) cache.delete(oldest);
+  }
+  cache.set(key, value);
+}
+function lruTouch(cache, key, value) {
+  cache.delete(key);
+  cache.set(key, value);
+}
+function statSignature(stat) {
+  return `${stat.ino}:${stat.mtimeMs}:${stat.size}`;
+}
+function extractMetadataTitle(entry) {
+  if (typeof entry === "string") return cleanExplicitTitle(entry);
+  if (!entry || typeof entry !== "object") return void 0;
+  const rec = entry;
+  const summaryTitle = typeof rec.summary?.Title === "string" ? rec.summary.Title : typeof rec.summary?.title === "string" ? rec.summary.title : void 0;
+  const directTitle = typeof rec.Title === "string" ? rec.Title : typeof rec.title === "string" ? rec.title : typeof rec.name === "string" ? rec.name : void 0;
+  return cleanExplicitTitle(summaryTitle ?? directTitle);
+}
+function parseMetadataJsonTitles(raw) {
+  const titles = /* @__PURE__ */ new Map();
+  const parsed = JSON.parse(raw);
+  if (!parsed || typeof parsed !== "object") return titles;
+  const root = parsed;
+  if (Array.isArray(root.conversations)) {
+    for (const item of root.conversations) {
+      if (!item || typeof item !== "object") continue;
+      const rec = item;
+      const cid = typeof rec.conversation_id === "string" ? rec.conversation_id : typeof rec.conversationId === "string" ? rec.conversationId : typeof rec.cascade_id === "string" ? rec.cascade_id : typeof rec.id === "string" ? rec.id : void 0;
+      if (!cid?.trim()) continue;
+      const title = extractMetadataTitle(rec);
+      if (title) titles.set(cid.trim(), title);
+    }
+    return titles;
+  }
+  if (root.conversations && typeof root.conversations === "object") {
+    for (const [cid, entry] of Object.entries(root.conversations)) {
+      if (!cid.trim()) continue;
+      const title = extractMetadataTitle(entry);
+      if (title) titles.set(cid.trim(), title);
+    }
+    return titles;
+  }
+  for (const [cid, entry] of Object.entries(root)) {
+    if (!cid.trim()) continue;
+    const title = extractMetadataTitle(entry);
+    if (title) titles.set(cid.trim(), title);
+  }
+  return titles;
+}
+var AntigravityTitleStore = class {
+  explicitDataDirs;
+  annotationCache = /* @__PURE__ */ new Map();
+  summariesDbCache = /* @__PURE__ */ new Map();
+  metadataJsonCache = /* @__PURE__ */ new Map();
+  constructor(opts) {
+    if (opts?.dataDirs !== void 0) {
+      const seen = /* @__PURE__ */ new Set();
+      const dirs = [];
+      for (const dir of opts.dataDirs) {
+        const trimmed = dir.trim();
+        if (!trimmed) continue;
+        const resolved = path10.resolve(trimmed);
+        if (!seen.has(resolved)) {
+          seen.add(resolved);
+          dirs.push(resolved);
+        }
+      }
+      this.explicitDataDirs = dirs;
+    }
+  }
+  readCachedAnnotationTitle(pbtxtPath) {
+    let stat;
+    try {
+      stat = fs12.statSync(pbtxtPath);
+      if (!stat.isFile() || stat.size > MAX_ANNOTATION_BYTES) {
+        this.annotationCache.delete(pbtxtPath);
+        return void 0;
+      }
+    } catch {
+      this.annotationCache.delete(pbtxtPath);
+      return void 0;
+    }
+    const cached = this.annotationCache.get(pbtxtPath);
+    if (cached && cached.ino === stat.ino && cached.size === stat.size && cached.mtimeMs === stat.mtimeMs) {
+      lruTouch(this.annotationCache, pbtxtPath, cached);
+      return cached.title;
+    }
+    let title;
+    try {
+      title = parseAnnotationPbtxtTitle(fs12.readFileSync(pbtxtPath, "utf8"));
+    } catch {
+      return cached?.title;
+    }
+    lruSet(
+      this.annotationCache,
+      pbtxtPath,
+      {
+        ino: stat.ino,
+        size: stat.size,
+        mtimeMs: stat.mtimeMs,
+        title
+      },
+      MAX_ANNOTATION_CACHE_ENTRIES
+    );
+    return title;
+  }
+  readTableTitles(db, allowedTable) {
+    const cols = db.prepare(`PRAGMA table_info("${allowedTable}")`).all();
+    const colNames = new Set(
+      cols.map((c) => typeof c.name === "string" ? c.name.trim().toLowerCase() : "").filter(Boolean)
+    );
+    const idCol = SUMMARY_ID_COLUMNS.find((col) => colNames.has(col));
+    const titleCol = SUMMARY_TITLE_COLUMNS.find((col) => colNames.has(col));
+    if (!idCol || !titleCol) return [];
+    const rows = db.prepare(
+      `SELECT "${idCol}" AS cid, "${titleCol}" AS title FROM "${allowedTable}" WHERE "${titleCol}" IS NOT NULL AND "${titleCol}" != ''`
+    ).all();
+    const out = [];
+    for (const row of rows) {
+      if (typeof row.cid !== "string" || !row.cid.trim()) continue;
+      if (typeof row.title !== "string") continue;
+      const cleaned = cleanExplicitTitle(row.title);
+      if (cleaned) out.push([row.cid.trim(), cleaned]);
+    }
+    return out;
+  }
+  readSummariesDatabase(dbPath) {
+    const sqlite = getSqliteModule();
+    if (!sqlite) return void 0;
+    let db;
+    try {
+      db = new sqlite.DatabaseSync(dbPath, { readOnly: true });
+      db.exec("PRAGMA query_only = ON; PRAGMA busy_timeout = 200;");
+      const tableRows = db.prepare("SELECT name FROM sqlite_master WHERE type IN ('table', 'view')").all();
+      const presentTables = new Set(
+        tableRows.map((r) => typeof r.name === "string" ? r.name.trim().toLowerCase() : "").filter(Boolean)
+      );
+      const titles = /* @__PURE__ */ new Map();
+      for (const tableName of PRIMARY_SUMMARY_TABLES) {
+        if (!presentTables.has(tableName)) continue;
+        for (const [cid, title] of this.readTableTitles(db, tableName)) {
+          titles.set(cid, title);
+        }
+      }
+      for (const tableName of FTS_SUMMARY_TABLES) {
+        if (!presentTables.has(tableName)) continue;
+        for (const [cid, title] of this.readTableTitles(db, tableName)) {
+          if (!titles.has(cid)) {
+            titles.set(cid, title);
+          }
+        }
+      }
+      return titles;
+    } catch {
+      return void 0;
+    } finally {
+      if (db) {
+        try {
+          db.close();
+        } catch {
+        }
+      }
+    }
+  }
+  readCachedSummariesDbTitle(dbPath, conversationId) {
+    let dbStat;
+    try {
+      dbStat = fs12.statSync(dbPath);
+      if (!dbStat.isFile()) {
+        this.summariesDbCache.delete(dbPath);
+        return void 0;
+      }
+    } catch {
+      this.summariesDbCache.delete(dbPath);
+      return void 0;
+    }
+    let walSig = "none";
+    try {
+      const walStat = fs12.statSync(`${dbPath}-wal`);
+      if (walStat.isFile()) {
+        walSig = statSignature(walStat);
+      }
+    } catch {
+      walSig = "none";
+    }
+    const signature = `${statSignature(dbStat)}|${walSig}`;
+    const cached = this.summariesDbCache.get(dbPath);
+    if (cached && cached.signature === signature) {
+      lruTouch(this.summariesDbCache, dbPath, cached);
+      return cached.titles.get(conversationId);
+    }
+    const titles = this.readSummariesDatabase(dbPath);
+    if (titles === void 0) {
+      return cached?.titles.get(conversationId);
+    }
+    lruSet(this.summariesDbCache, dbPath, { signature, titles }, MAX_DB_CACHE_ENTRIES);
+    return titles.get(conversationId);
+  }
+  readCachedMetadataJsonTitle(metaPath, conversationId) {
+    let stat;
+    try {
+      stat = fs12.statSync(metaPath);
+      if (!stat.isFile() || stat.size > MAX_METADATA_JSON_BYTES) {
+        this.metadataJsonCache.delete(metaPath);
+        return void 0;
+      }
+    } catch {
+      this.metadataJsonCache.delete(metaPath);
+      return void 0;
+    }
+    const cached = this.metadataJsonCache.get(metaPath);
+    if (cached && cached.ino === stat.ino && cached.size === stat.size && cached.mtimeMs === stat.mtimeMs) {
+      lruTouch(this.metadataJsonCache, metaPath, cached);
+      return cached.titles.get(conversationId);
+    }
+    let titles;
+    try {
+      titles = parseMetadataJsonTitles(fs12.readFileSync(metaPath, "utf8"));
+    } catch {
+      return cached?.titles.get(conversationId);
+    }
+    lruSet(
+      this.metadataJsonCache,
+      metaPath,
+      {
+        ino: stat.ino,
+        size: stat.size,
+        mtimeMs: stat.mtimeMs,
+        titles
+      },
+      MAX_META_CACHE_ENTRIES
+    );
+    return titles.get(conversationId);
+  }
+  resolveTitle(opts) {
+    const cid = opts.conversationId?.trim();
+    if (!cid) return void 0;
+    const candidateDirs = [
+      deriveAntigravityDataDir(opts.artifactDirectoryPath),
+      deriveAntigravityDataDir(opts.transcriptPath),
+      ...this.explicitDataDirs ?? getAntigravityDataDirs()
+    ];
+    const dataDirs = [];
+    const seen = /* @__PURE__ */ new Set();
+    for (const dir of candidateDirs) {
+      if (!dir || !dir.trim()) continue;
+      const resolved = path10.resolve(dir);
+      if (!seen.has(resolved)) {
+        seen.add(resolved);
+        dataDirs.push(resolved);
+      }
+    }
+    const safeSegment = isSafeConversationIdSegment(cid);
+    for (const dataDir of dataDirs) {
+      if (safeSegment) {
+        const pbtxtTitle = this.readCachedAnnotationTitle(path10.join(dataDir, "annotations", `${cid}.pbtxt`));
+        if (pbtxtTitle) return pbtxtTitle;
+      }
+      const dbTitle = this.readCachedSummariesDbTitle(path10.join(dataDir, "conversation_summaries.db"), cid);
+      if (dbTitle) return dbTitle;
+      const metaTitle = this.readCachedMetadataJsonTitle(
+        path10.join(dataDir, "cache", "conversation_metadata.json"),
+        cid
+      );
+      if (metaTitle) return metaTitle;
+    }
+    return void 0;
+  }
+};
+
+// src/hub/session-title.ts
+var DEFAULT_MAX_TITLE_CHARS = 120;
+var CHUNK_BYTES = 32 * 1024;
+var MAX_SCAN_BYTES = 256 * 1024;
+var MAX_CACHE_ENTRIES = 500;
+var MAX_PARTIAL_CONTENT_CHARS = 2048;
+var GENERIC_HEADING_LABELS = /* @__PURE__ */ new Set([
+  "goal",
+  "task",
+  "objective",
+  "context",
+  "background",
+  "summary",
+  "problem",
+  "request",
+  "prompt",
+  "\u76EE\u6807",
+  "\u4EFB\u52A1",
+  "\u4EFB\u52A1\u76EE\u6807",
+  "\u80CC\u666F",
+  "\u9700\u6C42",
+  "\u95EE\u9898",
+  "\u6458\u8981"
+]);
+var PI_COMMAND_PREFIX_RE = /^\/(?:pi-delegate|pi-monitor|skill:[a-zA-Z0-9._-]+)(?:\s+([\s\S]+))?$/i;
+var BARE_PI_COMMAND_RE = /^\/(?:pi-delegate|pi-monitor|skill:[a-zA-Z0-9._-]+)$/i;
+function truncateTitle(text, maxChars = DEFAULT_MAX_TITLE_CHARS) {
+  const chars = Array.from(text);
+  if (chars.length <= maxChars) return text;
+  if (maxChars <= 1) return "\u2026";
+  return `${chars.slice(0, maxChars - 1).join("").trimEnd()}\u2026`;
+}
+function isGenericHeading(text) {
+  const key = text.replace(/[:：]+$/, "").trim().toLowerCase();
+  return GENERIC_HEADING_LABELS.has(key);
+}
+function normalizeTitleText(raw, maxChars = DEFAULT_MAX_TITLE_CHARS) {
+  if (!raw || !raw.trim()) return void 0;
+  let text = stripUserEnvelope(raw);
+  if (/^\s*<USER_REQUEST>/i.test(text) && !/<\/USER_REQUEST>/i.test(text)) {
+    text = text.replace(/^\s*<USER_REQUEST>\s*/i, "");
+  }
+  text = text.replace(/<EPHEMERAL_MESSAGE>[\s\S]*?<\/EPHEMERAL_MESSAGE>/gi, "").replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gi, "");
+  const withoutSkill = text.replace(/^(?:\s*<skill\b[^>]*>[\s\S]*?<\/skill>\s*)+/i, "");
+  if (withoutSkill.trim()) {
+    text = withoutSkill;
+  }
+  text = text.replace(/\r?\n*Attached files available in the workspace:[\s\S]*$/i, "").replace(/<!--[\s\S]*?-->/g, "").replace(/\[([^\]\r\n]+)\]\([^)\r\n]+\)/g, "$1");
+  const candidates = [];
+  const lines = text.split(/\r?\n/);
+  for (const rawLine of lines) {
+    let line = rawLine.trim();
+    if (!line) continue;
+    if (/^(?:`{3,}|~{3,})/.test(line)) continue;
+    if (/^[-*_]{3,}$/.test(line)) continue;
+    if (/^<!--/.test(line) || /-->$/.test(line)) continue;
+    line = line.replace(/^(?:>\s*)+/, "").trim();
+    if (!line) continue;
+    const isHeading = /^#{1,6}\s+/.test(line);
+    if (isHeading) {
+      line = line.replace(/^#{1,6}\s+/, "");
+    }
+    line = line.replace(/^(?:[-*+]|\d+[.)])\s+/, "").trim();
+    if (!line) continue;
+    const isBareCommand = BARE_PI_COMMAND_RE.test(line);
+    if (!isBareCommand) {
+      const cmdMatch = line.match(PI_COMMAND_PREFIX_RE);
+      if (cmdMatch?.[1]?.trim()) {
+        line = cmdMatch[1].trim();
+      }
+    }
+    line = line.replace(/\s+/g, " ").trim();
+    if (!line) continue;
+    const skipIfNext = isBareCommand || isHeading && isGenericHeading(line);
+    candidates.push({ text: line, skipIfNext });
+  }
+  if (candidates.length === 0) return void 0;
+  let startIdx = 0;
+  while (startIdx < candidates.length - 1 && candidates[startIdx].skipIfNext) {
+    startIdx++;
+  }
+  const first = candidates[startIdx].text;
+  const second = startIdx + 1 < candidates.length ? candidates[startIdx + 1].text : void 0;
+  let combined = first;
+  if (second && (first.endsWith(":") || first.endsWith("\uFF1A") || Array.from(first).length < 10)) {
+    combined = first.endsWith("\uFF1A") ? `${first}${second}` : `${first} ${second}`;
+  }
+  combined = combined.replace(/\s+/g, " ").trim();
+  if (!combined) return void 0;
+  return truncateTitle(combined, maxChars);
+}
+function parseUserInputLine(rawLine) {
+  const trimmed = rawLine.trim();
+  if (!trimmed || !trimmed.includes('"USER_INPUT"')) return void 0;
+  try {
+    const obj = JSON.parse(trimmed);
+    if (obj && obj.type === "USER_INPUT" && typeof obj.content === "string") {
+      return normalizeTitleText(obj.content);
+    }
+  } catch {
+    return void 0;
+  }
+  return void 0;
+}
+function parseOversizedPartialUserInput(partial) {
+  if (!partial.includes('"USER_INPUT"')) return void 0;
+  if (!/"type"\s*:\s*"USER_INPUT"/.test(partial)) return void 0;
+  const match = /"content"\s*:\s*"/.exec(partial);
+  if (!match) return void 0;
+  const start = match.index + match[0].length;
+  const maxEnd = Math.min(partial.length, start + MAX_PARTIAL_CONTENT_CHARS);
+  let end = start;
+  let escaped = false;
+  while (end < maxEnd) {
+    const ch = partial[end];
+    if (escaped) {
+      escaped = false;
+      end++;
+      continue;
+    }
+    if (ch === "\\") {
+      if (end + 1 >= maxEnd) break;
+      if (partial[end + 1] === "u" && end + 5 >= maxEnd) break;
+      escaped = true;
+      end++;
+      continue;
+    }
+    if (ch === '"') break;
+    end++;
+  }
+  const slice = partial.slice(start, end);
+  if (!slice) return void 0;
+  try {
+    const content = JSON.parse(`"${slice}"`);
+    if (typeof content === "string") {
+      return normalizeTitleText(content);
+    }
+  } catch {
+    return void 0;
+  }
+  return void 0;
+}
+function readFirstTranscriptTitle(transcriptPath) {
+  if (!transcriptPath) return void 0;
+  let fd;
+  try {
+    fd = fs13.openSync(transcriptPath, "r");
+    const decoder = new StringDecoder("utf8");
+    const buf = Buffer.allocUnsafe(CHUNK_BYTES);
+    let leftover = "";
+    let bytesReadTotal = 0;
+    let eof = false;
+    while (bytesReadTotal < MAX_SCAN_BYTES) {
+      const toRead = Math.min(CHUNK_BYTES, MAX_SCAN_BYTES - bytesReadTotal);
+      const n = fs13.readSync(fd, buf, 0, toRead, bytesReadTotal);
+      if (n <= 0) {
+        eof = true;
+        break;
+      }
+      bytesReadTotal += n;
+      leftover += decoder.write(buf.subarray(0, n));
+      const lines = leftover.split("\n");
+      leftover = lines.pop() ?? "";
+      for (const line of lines) {
+        const title = parseUserInputLine(line);
+        if (title) return title;
+      }
+      if (n < toRead) {
+        eof = true;
+        break;
+      }
+    }
+    leftover += decoder.end();
+    if (leftover) {
+      return parseUserInputLine(leftover) ?? (!eof ? parseOversizedPartialUserInput(leftover) : void 0);
+    }
+  } catch {
+    return void 0;
+  } finally {
+    if (fd !== void 0) {
+      try {
+        fs13.closeSync(fd);
+      } catch {
+      }
+    }
+  }
+  return void 0;
+}
+function extractTextFromMessageContent(content) {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  const parts = [];
+  for (const item of content) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item;
+    if (rec.type === "text" && typeof rec.text === "string" && rec.text.trim()) {
+      parts.push(rec.text);
+    }
+  }
+  return parts.join("\n");
+}
+function extractTitleFromSessionManager(sm) {
+  if (!sm || typeof sm.getBranch !== "function") return {};
+  let explicitTitle;
+  let firstUserTitle;
+  try {
+    for (const rawEntry of sm.getBranch()) {
+      if (!rawEntry || typeof rawEntry !== "object") continue;
+      const entry = rawEntry;
+      if (entry.type === "session_info" && typeof entry.name === "string") {
+        const cleaned = cleanExplicitTitle(entry.name);
+        if (cleaned) explicitTitle = cleaned;
+        continue;
+      }
+      if (!firstUserTitle && entry.type === "message" && entry.message && typeof entry.message === "object") {
+        const msg = entry.message;
+        if (msg.role !== "user") continue;
+        const text = extractTextFromMessageContent(msg.content);
+        if (!text || text.trimStart().startsWith("[Synced Antigravity plan/artifacts]")) continue;
+        const normalized = normalizeTitleText(text);
+        if (normalized) firstUserTitle = normalized;
+      }
+    }
+  } catch {
+    return {};
+  }
+  return { explicitTitle, firstUserTitle };
+}
+var SessionTitleResolver = class {
+  cache = /* @__PURE__ */ new Map();
+  agyTitles;
+  constructor(opts) {
+    this.agyTitles = new AntigravityTitleStore(
+      opts?.antigravityDataDirs !== void 0 ? { dataDirs: opts.antigravityDataDirs } : void 0
+    );
+  }
+  readCachedTranscriptTitle(transcriptPath) {
+    if (!transcriptPath) return void 0;
+    let stat;
+    try {
+      stat = fs13.statSync(transcriptPath);
+      if (!stat.isFile()) return void 0;
+    } catch {
+      this.cache.delete(transcriptPath);
+      return void 0;
+    }
+    const cached = this.cache.get(transcriptPath);
+    if (cached && cached.ino === stat.ino && (cached.title !== void 0 && stat.size >= cached.size || cached.mtimeMs === stat.mtimeMs && cached.size === stat.size)) {
+      this.cache.delete(transcriptPath);
+      this.cache.set(transcriptPath, cached);
+      return cached.title;
+    }
+    const title = readFirstTranscriptTitle(transcriptPath);
+    if (this.cache.has(transcriptPath)) {
+      this.cache.delete(transcriptPath);
+    } else if (this.cache.size >= MAX_CACHE_ENTRIES) {
+      const oldestKey = this.cache.keys().next().value;
+      if (oldestKey !== void 0) this.cache.delete(oldestKey);
+    }
+    this.cache.set(transcriptPath, {
+      ino: stat.ino,
+      size: stat.size,
+      mtimeMs: stat.mtimeMs,
+      title
+    });
+    return title;
+  }
+  resolve(opts) {
+    const bridgeTitle = cleanExplicitTitle(opts.bridge?.title);
+    if (bridgeTitle) return bridgeTitle;
+    const smTitles = extractTitleFromSessionManager(opts.sessionManager);
+    if (smTitles.explicitTitle) return smTitles.explicitTitle;
+    const agyTitle = this.agyTitles.resolveTitle({
+      conversationId: opts.conversationId ?? opts.bridge?.conversationId,
+      transcriptPath: opts.bridge?.transcriptPath,
+      artifactDirectoryPath: opts.bridge?.artifactDirectoryPath
+    });
+    if (agyTitle) return agyTitle;
+    const transcriptTitle = this.readCachedTranscriptTitle(opts.bridge?.transcriptPath);
+    if (transcriptTitle) return transcriptTitle;
+    const firstUserTitle = normalizeTitleText(opts.bridge?.firstUserInput);
+    if (firstUserTitle) return firstUserTitle;
+    if (smTitles.firstUserTitle) return smTitles.firstUserTitle;
+    const runLabelTitle = normalizeTitleText(opts.runLabel);
+    if (runLabelTitle) return runLabelTitle;
+    const runTaskTitle = normalizeTitleText(opts.runTask);
+    if (runTaskTitle) return runTaskTitle;
+    return normalizeTitleText(opts.bridge?.lastUserInput);
+  }
+};
+
 // src/hub/worktree-manager.ts
 import { execFileSync as execFileSync3 } from "node:child_process";
 import crypto3 from "node:crypto";
-import fs12 from "node:fs";
-import path10 from "node:path";
+import fs14 from "node:fs";
+import path11 from "node:path";
 var MAX_UNTRACKED_CARRYOVER_BYTES = 10 * 1024 * 1024;
 function writeJsonAtomic3(filePath, data) {
-  fs12.mkdirSync(path10.dirname(filePath), { recursive: true });
+  fs14.mkdirSync(path11.dirname(filePath), { recursive: true });
   const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
   try {
-    fs12.writeFileSync(tmp, JSON.stringify(data, null, 2), "utf8");
-    fs12.renameSync(tmp, filePath);
+    fs14.writeFileSync(tmp, JSON.stringify(data, null, 2), "utf8");
+    fs14.renameSync(tmp, filePath);
   } catch (err) {
     try {
-      if (fs12.existsSync(tmp)) fs12.unlinkSync(tmp);
+      if (fs14.existsSync(tmp)) fs14.unlinkSync(tmp);
     } catch {
     }
     throw err;
@@ -4757,15 +5616,15 @@ var WorktreeManager = class {
   worktreesDir;
   registryPath;
   constructor(paths) {
-    this.worktreesDir = path10.join(paths.dataDir, "worktrees");
-    this.registryPath = path10.join(this.worktreesDir, "registry.json");
+    this.worktreesDir = path11.join(paths.dataDir, "worktrees");
+    this.registryPath = path11.join(this.worktreesDir, "registry.json");
   }
   readRegistry() {
-    if (!fs12.existsSync(this.registryPath)) {
+    if (!fs14.existsSync(this.registryPath)) {
       return { version: 1, entries: {} };
     }
     try {
-      const parsed = JSON.parse(fs12.readFileSync(this.registryPath, "utf8"));
+      const parsed = JSON.parse(fs14.readFileSync(this.registryPath, "utf8"));
       if (parsed && parsed.entries && typeof parsed.entries === "object") {
         return { version: 1, entries: parsed.entries };
       }
@@ -4789,12 +5648,12 @@ var WorktreeManager = class {
     } catch {
       throw new Error("Git worktree isolation requires at least one commit (HEAD) in the repository.");
     }
-    const relSubdir = path10.relative(repoRoot, path10.resolve(opts.primaryCwd));
+    const relSubdir = path11.relative(repoRoot, path11.resolve(opts.primaryCwd));
     const repoHash = crypto3.createHash("sha256").update(repoRoot).digest("hex").slice(0, 12);
-    const worktreeRoot = path10.join(this.worktreesDir, repoHash, opts.runId);
-    fs12.mkdirSync(path10.dirname(worktreeRoot), { recursive: true });
-    if (fs12.existsSync(worktreeRoot)) {
-      fs12.rmSync(worktreeRoot, { recursive: true, force: true });
+    const worktreeRoot = path11.join(this.worktreesDir, repoHash, opts.runId);
+    fs14.mkdirSync(path11.dirname(worktreeRoot), { recursive: true });
+    if (fs14.existsSync(worktreeRoot)) {
+      fs14.rmSync(worktreeRoot, { recursive: true, force: true });
     }
     gitText2(["worktree", "add", "--detach", worktreeRoot, headSha], repoRoot);
     if (opts.copyDirty) {
@@ -4809,13 +5668,13 @@ var WorktreeManager = class {
         const rawUntracked = gitText2(["ls-files", "--others", "--exclude-standard", "-z"], repoRoot);
         for (const rel of rawUntracked.split("\0")) {
           if (!rel || rel === "node_modules" || rel.startsWith("node_modules/")) continue;
-          const src = path10.join(repoRoot, rel);
-          const dst = path10.join(worktreeRoot, rel);
+          const src = path11.join(repoRoot, rel);
+          const dst = path11.join(worktreeRoot, rel);
           try {
-            const st = fs12.lstatSync(src);
+            const st = fs14.lstatSync(src);
             if (st.isSymbolicLink() || !st.isFile() || st.size > MAX_UNTRACKED_CARRYOVER_BYTES) continue;
-            fs12.mkdirSync(path10.dirname(dst), { recursive: true });
-            fs12.copyFileSync(src, dst);
+            fs14.mkdirSync(path11.dirname(dst), { recursive: true });
+            fs14.copyFileSync(src, dst);
           } catch {
           }
         }
@@ -4823,20 +5682,20 @@ var WorktreeManager = class {
       }
     }
     const symlinkedDirs = [];
-    const rootNm = path10.join(repoRoot, "node_modules");
-    const wtNm = path10.join(worktreeRoot, "node_modules");
-    if (fs12.existsSync(rootNm) && !fs12.existsSync(wtNm)) {
+    const rootNm = path11.join(repoRoot, "node_modules");
+    const wtNm = path11.join(worktreeRoot, "node_modules");
+    if (fs14.existsSync(rootNm) && !fs14.existsSync(wtNm)) {
       try {
         execFileSync3("git", ["check-ignore", "-q", "node_modules"], {
           cwd: repoRoot,
           stdio: ["ignore", "ignore", "ignore"]
         });
-        fs12.symlinkSync(rootNm, wtNm, process.platform === "win32" ? "junction" : "dir");
+        fs14.symlinkSync(rootNm, wtNm, process.platform === "win32" ? "junction" : "dir");
         symlinkedDirs.push("node_modules");
       } catch {
       }
     }
-    const worktreeCwd = relSubdir && relSubdir !== "." ? path10.join(worktreeRoot, relSubdir) : worktreeRoot;
+    const worktreeCwd = relSubdir && relSubdir !== "." ? path11.join(worktreeRoot, relSubdir) : worktreeRoot;
     const baseline = captureGitBaseline(worktreeCwd, new Set(symlinkedDirs));
     const now = (/* @__PURE__ */ new Date()).toISOString();
     const record = {
@@ -4888,7 +5747,7 @@ var WorktreeManager = class {
     if (record.status === "applied") {
       throw new Error(`Worktree for run ${runId} has already been applied.`);
     }
-    if (!fs12.existsSync(record.worktreeRoot)) {
+    if (!fs14.existsSync(record.worktreeRoot)) {
       throw new Error(`Worktree directory missing on disk: ${record.worktreeRoot}`);
     }
     const artifacts = extractNetDeltaArtifacts(record.worktreeCwd, baseline, new Set(record.symlinkedDirs));
@@ -4907,10 +5766,10 @@ var WorktreeManager = class {
       }
     }
     for (const added of artifacts.addedFiles) {
-      const dst = path10.join(record.repoRoot, added.relPath);
-      if (fs12.existsSync(dst)) {
+      const dst = path11.join(record.repoRoot, added.relPath);
+      if (fs14.existsSync(dst)) {
         try {
-          const existingBuf = fs12.readFileSync(dst);
+          const existingBuf = fs14.readFileSync(dst);
           if (!existingBuf.equals(added.content)) {
             conflictFiles.add(added.relPath);
           }
@@ -4946,15 +5805,15 @@ var WorktreeManager = class {
       }
     }
     for (const added of artifacts.addedFiles) {
-      const dst = path10.join(record.repoRoot, added.relPath);
-      fs12.mkdirSync(path10.dirname(dst), { recursive: true });
-      fs12.writeFileSync(dst, added.content);
+      const dst = path11.join(record.repoRoot, added.relPath);
+      fs14.mkdirSync(path11.dirname(dst), { recursive: true });
+      fs14.writeFileSync(dst, added.content);
       filesApplied.add(added.relPath);
     }
     for (const delRel of artifacts.deletedFiles) {
-      const dst = path10.join(record.repoRoot, delRel);
-      if (fs12.existsSync(dst)) {
-        fs12.unlinkSync(dst);
+      const dst = path11.join(record.repoRoot, delRel);
+      if (fs14.existsSync(dst)) {
+        fs14.unlinkSync(dst);
         filesApplied.add(delRel);
       }
     }
@@ -4991,19 +5850,19 @@ var WorktreeManager = class {
       throw new Error(`Cannot clean up active worktree for running job ${runId}. Abort first or pass force=true.`);
     }
     for (const dir of record.symlinkedDirs) {
-      const linkPath = path10.join(record.worktreeRoot, dir);
+      const linkPath = path11.join(record.worktreeRoot, dir);
       try {
-        if (fs12.lstatSync(linkPath).isSymbolicLink()) {
-          fs12.unlinkSync(linkPath);
+        if (fs14.lstatSync(linkPath).isSymbolicLink()) {
+          fs14.unlinkSync(linkPath);
         }
       } catch {
       }
     }
-    if (fs12.existsSync(record.worktreeRoot)) {
+    if (fs14.existsSync(record.worktreeRoot)) {
       try {
         gitText2(["worktree", "remove", "--force", record.worktreeRoot], record.repoRoot);
       } catch {
-        fs12.rmSync(record.worktreeRoot, { recursive: true, force: true });
+        fs14.rmSync(record.worktreeRoot, { recursive: true, force: true });
       }
     }
     try {
@@ -5024,7 +5883,7 @@ var WorktreeManager = class {
     const registry = this.readRegistry();
     let dirty = false;
     for (const entry of Object.values(registry.entries)) {
-      if (entry.record.status !== "cleaned" && !fs12.existsSync(entry.record.worktreeRoot)) {
+      if (entry.record.status !== "cleaned" && !fs14.existsSync(entry.record.worktreeRoot)) {
         entry.record.status = "cleaned";
         entry.record.cleanedAt = entry.record.cleanedAt ?? (/* @__PURE__ */ new Date()).toISOString();
         entry.record.updatedAt = entry.record.cleanedAt;
@@ -5038,8 +5897,8 @@ var WorktreeManager = class {
 };
 
 // src/runtime.ts
-import fs13 from "node:fs";
-import path11 from "node:path";
+import fs15 from "node:fs";
+import path12 from "node:path";
 import { DefaultResourceLoader, ModelRuntime, SettingsManager } from "@earendil-works/pi-coding-agent";
 var ANTIGRAVITY_TOOL_ALIAS_HINT = [
   "Tool Compatibility Note for Loaded Antigravity Skills:",
@@ -5053,8 +5912,8 @@ var ANTIGRAVITY_TOOL_ALIAS_HINT = [
   "- list_dir / list_directory -> ls"
 ].join("\n");
 function readJsonRecord(filePath) {
-  if (!fs13.existsSync(filePath)) return {};
-  return JSON.parse(fs13.readFileSync(filePath, "utf8"));
+  if (!fs15.existsSync(filePath)) return {};
+  return JSON.parse(fs15.readFileSync(filePath, "utf8"));
 }
 var ReadOnlyHostCredentialStore = class {
   constructor(hostAuthPath, overlayAuthPath) {
@@ -5089,8 +5948,8 @@ var ReadOnlyHostCredentialStore = class {
       if (next !== void 0) {
         const overlay = readJsonRecord(this.overlayAuthPath);
         overlay[providerId] = next;
-        fs13.mkdirSync(path11.dirname(this.overlayAuthPath), { recursive: true, mode: 448 });
-        fs13.writeFileSync(this.overlayAuthPath, JSON.stringify(overlay, null, 2), { mode: 384 });
+        fs15.mkdirSync(path12.dirname(this.overlayAuthPath), { recursive: true, mode: 448 });
+        fs15.writeFileSync(this.overlayAuthPath, JSON.stringify(overlay, null, 2), { mode: 384 });
       }
       return next ?? current;
     });
@@ -5100,36 +5959,36 @@ var ReadOnlyHostCredentialStore = class {
       options?.signal?.throwIfAborted();
       const overlay = readJsonRecord(this.overlayAuthPath);
       overlay[providerId] = null;
-      fs13.mkdirSync(path11.dirname(this.overlayAuthPath), { recursive: true, mode: 448 });
-      fs13.writeFileSync(this.overlayAuthPath, JSON.stringify(overlay, null, 2), { mode: 384 });
+      fs15.mkdirSync(path12.dirname(this.overlayAuthPath), { recursive: true, mode: 448 });
+      fs15.writeFileSync(this.overlayAuthPath, JSON.stringify(overlay, null, 2), { mode: 384 });
     });
   }
 };
 function resolveModelsPath(agentDir, hostDir) {
-  const hostModels = path11.join(hostDir, "models.json");
-  const localModels = path11.join(agentDir, "models.json");
-  if (fs13.existsSync(hostModels) && fs13.existsSync(localModels)) {
-    const hostCfg = JSON.parse(fs13.readFileSync(hostModels, "utf8"));
-    const localCfg = JSON.parse(fs13.readFileSync(localModels, "utf8"));
+  const hostModels = path12.join(hostDir, "models.json");
+  const localModels = path12.join(agentDir, "models.json");
+  if (fs15.existsSync(hostModels) && fs15.existsSync(localModels)) {
+    const hostCfg = JSON.parse(fs15.readFileSync(hostModels, "utf8"));
+    const localCfg = JSON.parse(fs15.readFileSync(localModels, "utf8"));
     const merged = { ...hostCfg, ...localCfg, providers: { ...hostCfg.providers, ...localCfg.providers } };
-    const mergedPath = path11.join(agentDir, "models.merged.json");
-    fs13.writeFileSync(mergedPath, JSON.stringify(merged, null, 2));
+    const mergedPath = path12.join(agentDir, "models.merged.json");
+    fs15.writeFileSync(mergedPath, JSON.stringify(merged, null, 2));
     return mergedPath;
   }
-  return fs13.existsSync(localModels) ? localModels : hostModels;
+  return fs15.existsSync(localModels) ? localModels : hostModels;
 }
 function collectAntigravityRules(cwd) {
   const out = [];
-  const geminiMd = path11.join(cwd, "GEMINI.md");
-  if (fs13.existsSync(geminiMd)) {
-    out.push({ path: geminiMd, content: fs13.readFileSync(geminiMd, "utf8") });
+  const geminiMd = path12.join(cwd, "GEMINI.md");
+  if (fs15.existsSync(geminiMd)) {
+    out.push({ path: geminiMd, content: fs15.readFileSync(geminiMd, "utf8") });
   }
-  const rulesDir = path11.join(cwd, ".agents", "rules");
-  if (fs13.existsSync(rulesDir)) {
-    for (const file of fs13.readdirSync(rulesDir).sort()) {
+  const rulesDir = path12.join(cwd, ".agents", "rules");
+  if (fs15.existsSync(rulesDir)) {
+    for (const file of fs15.readdirSync(rulesDir).sort()) {
       if (!file.endsWith(".md")) continue;
-      const full = path11.join(rulesDir, file);
-      const content = fs13.readFileSync(full, "utf8");
+      const full = path12.join(rulesDir, file);
+      const content = fs15.readFileSync(full, "utf8");
       const fm = content.match(/^---\r?\n([\s\S]*?)\r?\n---/);
       if (!fm || /^trigger:\s*always_on\s*$/m.test(fm[1])) {
         out.push({ path: full, content });
@@ -5140,36 +5999,36 @@ function collectAntigravityRules(cwd) {
 }
 function getIsolatedPaths() {
   const dataDir = getDataDir();
-  const agentDir = path11.join(dataDir, "agent");
-  const sessionsDir = path11.join(dataDir, "sessions");
-  const logsDir = path11.join(dataDir, "logs");
+  const agentDir = path12.join(dataDir, "agent");
+  const sessionsDir = path12.join(dataDir, "sessions");
+  const logsDir = path12.join(dataDir, "logs");
   for (const d of [agentDir, sessionsDir, logsDir]) {
-    fs13.mkdirSync(d, { recursive: true });
+    fs15.mkdirSync(d, { recursive: true });
   }
   return { dataDir, agentDir, sessionsDir, logsDir, hostDir: getHostPiAgentDir() };
 }
 function createIsolatedSettingsManager(cwd, paths) {
-  const localSettings = path11.join(paths.agentDir, "settings.json");
-  const hostSettings = path11.join(paths.hostDir, "settings.json");
-  if (!fs13.existsSync(localSettings) && fs13.existsSync(hostSettings)) {
-    const raw = JSON.parse(fs13.readFileSync(hostSettings, "utf8"));
+  const localSettings = path12.join(paths.agentDir, "settings.json");
+  const hostSettings = path12.join(paths.hostDir, "settings.json");
+  if (!fs15.existsSync(localSettings) && fs15.existsSync(hostSettings)) {
+    const raw = JSON.parse(fs15.readFileSync(hostSettings, "utf8"));
     const seeded = {};
     for (const key of ["defaultProvider", "defaultModel", "defaultThinkingLevel"]) {
       if (raw[key] !== void 0) seeded[key] = raw[key];
     }
-    fs13.writeFileSync(localSettings, JSON.stringify(seeded, null, 2));
+    fs15.writeFileSync(localSettings, JSON.stringify(seeded, null, 2));
   }
   return SettingsManager.create(cwd, paths.agentDir);
 }
 async function createIsolatedModelRuntime(paths = getIsolatedPaths()) {
   const credentials = new ReadOnlyHostCredentialStore(
-    path11.join(paths.hostDir, "auth.json"),
-    path11.join(paths.agentDir, "auth-overlay.json")
+    path12.join(paths.hostDir, "auth.json"),
+    path12.join(paths.agentDir, "auth-overlay.json")
   );
   return ModelRuntime.create({
     credentials,
     modelsPath: resolveModelsPath(paths.agentDir, paths.hostDir),
-    modelsStorePath: path11.join(paths.agentDir, "models-store.json")
+    modelsStorePath: path12.join(paths.agentDir, "models-store.json")
   });
 }
 async function createIsolatedResourceLoader(cwd, agentDir, skillsSnapshot) {
@@ -5202,6 +6061,7 @@ var SessionHub = class {
   runtimeConfig = new RuntimeConfigStore(this.paths);
   branchStore = new BranchStore(this.paths);
   worktreeManager = new WorktreeManager(this.paths);
+  titleResolver = new SessionTitleResolver();
   runtimePromise;
   managed = /* @__PURE__ */ new Map();
   runs = /* @__PURE__ */ new Map();
@@ -5236,7 +6096,7 @@ var SessionHub = class {
     return readBridgeContext()?.conversationId ?? "default";
   }
   managedKey(cid, branchId, cwd) {
-    return `${cid}::${branchId}::${path12.resolve(cwd)}`;
+    return `${cid}::${branchId}::${path13.resolve(cwd)}`;
   }
   compactKey(cid, branchId) {
     return `${cid}::${branchId}`;
@@ -5307,7 +6167,7 @@ var SessionHub = class {
       });
     }
     const branchMeta = this.branchStore.getBranch(cid, branchId);
-    if (fs14.existsSync(branchMeta.sessionFile)) {
+    if (fs16.existsSync(branchMeta.sessionFile)) {
       try {
         const sm = SessionManager4.open(branchMeta.sessionFile, this.paths.sessionsDir, cwd || process.cwd());
         return buildContextUsageSnapshot({
@@ -5323,7 +6183,7 @@ var SessionHub = class {
   async syncAndOpen(opts) {
     const cid = this.resolveConversationId(opts.conversationId);
     const bridge = readBridgeContext(cid === "default" ? void 0 : cid) ?? readBridgeContext();
-    const cwd = path12.resolve(opts.cwd);
+    const cwd = path13.resolve(opts.cwd);
     const tools = opts.tools ?? DEFAULT_TOOLS;
     const toolsKey = tools.join(",");
     const mKey = this.managedKey(cid, opts.branchId, cwd);
@@ -5407,7 +6267,7 @@ var SessionHub = class {
     }
     const cid = this.resolveConversationId(params.conversationId);
     const bridge = readBridgeContext(cid === "default" ? void 0 : cid) ?? readBridgeContext();
-    const primaryCwd = path12.resolve(params.cwd || bridge?.cwd || process.cwd());
+    const primaryCwd = path13.resolve(params.cwd || bridge?.cwd || process.cwd());
     const repoRoot = findGitRepoRoot(primaryCwd);
     const repoLockKey = repoRoot || primaryCwd;
     const repoBusyInPlace = this.activeInPlaceByRepo.has(repoLockKey);
@@ -5476,7 +6336,7 @@ var SessionHub = class {
       }
       throw err;
     }
-    const logPath = path12.join(this.paths.logsDir, `${runId}.log`);
+    const logPath = path13.join(this.paths.logsDir, `${runId}.log`);
     const touchedByPi = /* @__PURE__ */ new Set();
     const prevLatest = this.latestRunByConv.get(cid);
     const run = {
@@ -5560,7 +6420,7 @@ var SessionHub = class {
       pendingCompact: this.pendingCompactKeys.has(this.compactKey(cid, targetBranchId))
     });
     this.branchStore.recordRun(cid, targetBranchId, runId, "running");
-    const logStream = fs14.createWriteStream(logPath, { flags: "a" });
+    const logStream = fs16.createWriteStream(logPath, { flags: "a" });
     const log = (line) => logStream.write(`[${(/* @__PURE__ */ new Date()).toISOString()}] ${line}
 `);
     log(
@@ -5772,7 +6632,7 @@ ${fullOutput}`);
     const ignoredDirs = this.runSymlinks.get(r.runId);
     const runCwd = this.runCwds.get(r.runId);
     if (opts?.includeDiff || opts?.diffFile) {
-      if (runCwd && baseline && r.worktree?.status !== "cleaned" && fs14.existsSync(runCwd)) {
+      if (runCwd && baseline && r.worktree?.status !== "cleaned" && fs16.existsSync(runCwd)) {
         const touched = this.runTouchedFiles.get(r.runId) ?? /* @__PURE__ */ new Set();
         if (opts.diffFile) {
           const single = computeNetDeltaDiff(runCwd, baseline, touched, {
@@ -5866,8 +6726,8 @@ ${fullOutput}`);
     for (const entry of this.managed.values()) {
       ids.add(entry.conversationId);
     }
-    if (fs14.existsSync(this.paths.sessionsDir)) {
-      for (const f of fs14.readdirSync(this.paths.sessionsDir)) {
+    if (fs16.existsSync(this.paths.sessionsDir)) {
+      for (const f of fs16.readdirSync(this.paths.sessionsDir)) {
         if (f.endsWith(".jsonl") && !f.includes("__fork_")) {
           ids.add(f.slice(0, -6));
         }
@@ -5887,11 +6747,16 @@ ${fullOutput}`);
       const branches = this.branchStore.listBranches(cid, runningBranches);
       const active = this.findManagedForBranch(cid, activeBranchId);
       const bridge = bridgeMap.get(cid);
-      let lastSyncedStepIndex = -1;
-      if (fs14.existsSync(activeBranch.sessionFile)) {
-        const sm = active?.session.sessionManager ?? SessionManager4.open(activeBranch.sessionFile, this.paths.sessionsDir, bridge?.cwd || process.cwd());
-        lastSyncedStepIndex = readSyncCursor(sm).lastSyncedStepIndex;
+      const sessionCwd = active?.cwd || bridge?.cwd || process.cwd();
+      let sm = active?.session.sessionManager;
+      if (!sm && fs16.existsSync(activeBranch.sessionFile)) {
+        try {
+          sm = SessionManager4.open(activeBranch.sessionFile, this.paths.sessionsDir, sessionCwd);
+        } catch {
+          sm = void 0;
+        }
       }
+      const lastSyncedStepIndex = sm ? readSyncCursor(sm).lastSyncedStepIndex : -1;
       const ov = config.sessionOverrides[cid];
       const ovKey = ov ? modelKey(ov.provider, ov.model) : void 0;
       const ovAvailable = ov && ovKey && !disabledSet.has(ovKey) ? avail.find((m) => m.provider === ov.provider && m.id === ov.model) : void 0;
@@ -5917,15 +6782,31 @@ ${fullOutput}`);
         contextWindow = effectiveDefault.model?.contextWindow;
         thinkingLevel = effectiveDefault.thinkingLevel;
       }
-      const contextUsage = this.resolveBranchContextUsage(
-        cid,
-        activeBranchId,
-        active?.cwd || bridge?.cwd || process.cwd(),
-        contextWindow
-      );
+      const pendingCompact = this.pendingCompactKeys.has(this.compactKey(cid, activeBranchId));
+      const contextUsage = active ? buildContextUsageSnapshot({
+        session: active.session,
+        contextWindow: active.session.model?.contextWindow ?? contextWindow,
+        pendingCompact
+      }) : buildContextUsageSnapshot({
+        sm,
+        contextWindow,
+        pendingCompact
+      });
+      const runIds = this.runHistoryByConv.get(cid);
+      const latestRun = this.latestRunByConv.get(cid) ?? (runIds?.[0] ? this.runs.get(runIds[0]) : void 0);
+      const earliestRunId = runIds && runIds.length > 0 ? runIds[runIds.length - 1] : void 0;
+      const earliestRun = earliestRunId ? this.runs.get(earliestRunId) : void 0;
+      const title = this.titleResolver.resolve({
+        conversationId: cid,
+        bridge,
+        sessionManager: sm,
+        runLabel: latestRun?.label ?? earliestRun?.label,
+        runTask: earliestRun?.task ?? latestRun?.task
+      });
       out.push({
         conversationId: cid,
-        cwd: active?.cwd || bridge?.cwd || process.cwd(),
+        ...title ? { title } : {},
+        cwd: sessionCwd,
         sessionFile: activeBranch.sessionFile,
         model,
         modelSource,
@@ -5959,26 +6840,50 @@ ${fullOutput}`);
     const bridge = readBridgeContext(cid === "default" ? void 0 : cid) ?? readBridgeContext();
     const cwd = active?.cwd || bridge?.cwd || process.cwd();
     const skillsSnapshot = resolveSkillsSnapshot(cwd);
+    let sm = active?.session.sessionManager;
+    if (!sm && fs16.existsSync(branchMeta.sessionFile)) {
+      try {
+        sm = SessionManager4.open(branchMeta.sessionFile, this.paths.sessionsDir, cwd);
+      } catch {
+        sm = void 0;
+      }
+    }
     const snapshot = buildInspectSnapshot({
       cid,
       bridge,
       sessionFile: branchMeta.sessionFile,
       sessionsDir: this.paths.sessionsDir,
       active,
+      sessionManager: sm,
       skillsSnapshot,
       skillSyncContext: buildSkillSyncContext(skillsSnapshot)
     });
     const runningBranches = this.runningBranchIdsForConv(cid);
     const branches = this.branchStore.listBranches(cid, runningBranches);
-    const contextUsage = this.resolveBranchContextUsage(
-      cid,
-      activeBranchId,
-      cwd,
-      active?.session.model?.contextWindow
-    );
+    const contextUsage = active ? buildContextUsageSnapshot({
+      session: active.session,
+      contextWindow: active.session.model?.contextWindow,
+      pendingCompact: this.pendingCompactKeys.has(this.compactKey(cid, activeBranchId))
+    }) : buildContextUsageSnapshot({
+      sm,
+      pendingCompact: this.pendingCompactKeys.has(this.compactKey(cid, activeBranchId))
+    });
+    const runIds = this.runHistoryByConv.get(cid);
+    const latestRun = this.latestRunByConv.get(cid) ?? (runIds?.[0] ? this.runs.get(runIds[0]) : void 0);
+    const earliestRunId = runIds && runIds.length > 0 ? runIds[runIds.length - 1] : void 0;
+    const earliestRun = earliestRunId ? this.runs.get(earliestRunId) : void 0;
+    const cidBridge = bridge?.conversationId === cid ? bridge : void 0;
+    const title = this.titleResolver.resolve({
+      conversationId: cid,
+      bridge: cidBridge,
+      sessionManager: sm,
+      runLabel: latestRun?.label ?? earliestRun?.label,
+      runTask: earliestRun?.task ?? latestRun?.task
+    });
     const runtimeCfg = this.runtimeConfig.read();
     return {
       ...snapshot,
+      ...title ? { title } : {},
       activeBranchId,
       branches,
       contextUsage,
@@ -6108,14 +7013,14 @@ ${fullOutput}`);
       run.worktree = res.record;
     }
     if (res.cleaned) {
-      this.disposeManagedWhere((e) => path12.resolve(e.cwd) === path12.resolve(res.record.worktreeCwd));
+      this.disposeManagedWhere((e) => path13.resolve(e.cwd) === path13.resolve(res.record.worktreeCwd));
     }
     return res;
   }
   cleanupWorktree(runId, opts) {
     const record = this.worktreeManager.getRecord(runId);
     if (record) {
-      this.disposeManagedWhere((e) => path12.resolve(e.cwd) === path12.resolve(record.worktreeCwd));
+      this.disposeManagedWhere((e) => path13.resolve(e.cwd) === path13.resolve(record.worktreeCwd));
     }
     const res = this.worktreeManager.cleanupWorktree(runId, opts);
     const run = this.runs.get(runId);
@@ -6195,7 +7100,7 @@ ${fullOutput}`);
 };
 
 // src/server.ts
-var uiDir = path13.resolve(import.meta.dirname, "ui");
+var uiDir = path14.resolve(import.meta.dirname, "ui");
 var hub = new SessionHub();
 var server = new McpServer(
   {
@@ -6221,7 +7126,7 @@ function registerHtmlUi(name, uri, file) {
       {
         uri,
         mimeType: RESOURCE_MIME_TYPE,
-        text: injectUiLanguageIntoHtml(fs15.readFileSync(path13.join(uiDir, file), "utf8"), hub.getUiLanguage())
+        text: injectUiLanguageIntoHtml(fs17.readFileSync(path14.join(uiDir, file), "utf8"), hub.getUiLanguage())
       }
     ]
   }));

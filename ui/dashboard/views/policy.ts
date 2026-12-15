@@ -203,9 +203,9 @@ export function renderPolicyDrawer(s: DashboardState): string {
 			</div>
 			${
 				!isCustomMode
-					? `<div class="inline-drawer-desc">
+					? `<div class="inline-drawer-desc policy-default-summary">
 						<span class="mono">${esc(defaultModel ?? t(lang, "controls.noModels"))}</span>
-						${defaultModel ? ` · <span>${esc(defaultThinkingText)}</span>` : ""}
+						${defaultModel ? `<span class="tag-badge">${esc(defaultThinkingText)}</span>` : ""}
 					</div>`
 					: `<div class="field-stack">
 						<label class="field-label" for="model-select">${esc(t(lang, "controls.model"))}</label>
@@ -213,7 +213,7 @@ export function renderPolicyDrawer(s: DashboardState): string {
 							<select id="model-select" ${busy ? "disabled" : ""}>
 								${sessionModelOptions
 									.map((m) => {
-										const ctxLabel = m.contextWindow ? ` · ${formatCompactNumber(m.contextWindow)}` : "";
+										const ctxLabel = m.contextWindow ? ` (${formatCompactNumber(m.contextWindow)})` : "";
 										return `<option value="${esc(m.key)}" ${m.key === draftSessionModel ? "selected" : ""}>${esc(m.key)}${esc(ctxLabel)}</option>`;
 									})
 									.join("")}

@@ -68,7 +68,7 @@ function parseJsonl(filePath: string): TranscriptStep[] {
 	return steps;
 }
 
-function stripUserEnvelope(raw: string): string {
+export function stripUserEnvelope(raw: string): string {
 	const match = raw.match(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/);
 	if (match) return match[1].trim();
 	return raw

@@ -121,14 +121,17 @@ export function buildInspectSnapshot(params: {
 	sessionFile: string;
 	sessionsDir: string;
 	active?: ManagedSession;
+	sessionManager?: SessionManager;
 	skillsSnapshot?: SkillsSnapshot;
 	skillSyncContext?: SkillSyncContext;
 }): InspectInfo {
 	const sm = params.active
 		? params.active.session.sessionManager
-		: fs.existsSync(params.sessionFile)
-			? SessionManager.open(params.sessionFile, params.sessionsDir, params.bridge?.cwd || process.cwd())
-			: undefined;
+		: "sessionManager" in params
+			? params.sessionManager
+			: fs.existsSync(params.sessionFile)
+				? SessionManager.open(params.sessionFile, params.sessionsDir, params.bridge?.cwd || process.cwd())
+				: undefined;
 	const cursor = sm ? readSyncCursor(sm) : { lastSyncedStepIndex: -1, artifactHashes: {} };
 	const pendingDelta = translateTranscriptDelta({
 		transcriptPath: params.bridge?.transcriptPath,

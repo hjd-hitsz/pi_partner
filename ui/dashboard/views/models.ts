@@ -13,7 +13,7 @@ function renderModelRow(m: ModelInfo, s: DashboardState, busy: boolean): string 
 	const thinkingText =
 		!caps.reasoning || (caps.levels.length === 1 && caps.levels[0] === "off")
 			? t(lang, "models.noThinking")
-			: caps.levels.map((l) => formatThinkingLevel(l, lang)).join(" · ");
+			: caps.levels.map((l) => formatThinkingLevel(l, lang)).join(" / ");
 
 	return `
 		<div class="model-row ${m.enabled ? "" : "is-disabled"}">
@@ -123,7 +123,7 @@ export function renderModelsTop(s: DashboardState): string {
 								defaultOptions.length
 									? defaultOptions
 											.map((m) => {
-												const ctxLabel = m.contextWindow ? ` · ${formatCompactNumber(m.contextWindow)}` : "";
+												const ctxLabel = m.contextWindow ? ` (${formatCompactNumber(m.contextWindow)})` : "";
 												return `<option value="${esc(m.key)}" ${m.key === draftDefaultModel ? "selected" : ""}>${esc(m.key)}${esc(ctxLabel)}</option>`;
 											})
 											.join("")

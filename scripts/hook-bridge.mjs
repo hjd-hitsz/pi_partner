@@ -20,6 +20,23 @@ function writeAtomic(target, data) {
 	fs.renameSync(tmp, target);
 }
 
+function readJsonSafe(filePath) {
+	try {
+		if (!fs.existsSync(filePath)) return undefined;
+		const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
+		return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+function pickNonEmptyString(...values) {
+	for (const value of values) {
+		if (typeof value === "string" && value.trim()) return value;
+	}
+	return undefined;
+}
+
 function parsePositiveInt(rawValue, fallback) {
 	const parsed = Number.parseInt(rawValue ?? "", 10);
 	return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
@@ -101,19 +118,36 @@ function isInsideDir(filePath, dirPath, cwd) {
 
 if (cid) {
 	const convDir = path.join(bridgeDir, "conversations");
+	const convPath = path.join(convDir, `${cid}.json`);
+	const existing = readJsonSafe(convPath) ?? {};
+	const incomingWorkspacePaths =
+		Array.isArray(payload.workspacePaths) && payload.workspacePaths.length > 0
+			? payload.workspacePaths
+			: Array.isArray(existing.workspacePaths)
+				? existing.workspacePaths
+				: [];
+	const firstUserInput = pickNonEmptyString(
+		existing.firstUserInput,
+		existing.lastUserInput,
+		payload.lastUserInput,
+	);
+	const title = pickNonEmptyString(payload.conversationTitle, payload.title, existing.title);
+	const lastUserInput = pickNonEmptyString(payload.lastUserInput, existing.lastUserInput);
 	const record = {
 		conversationId: cid,
-		transcriptPath: payload.transcriptPath,
-		artifactDirectoryPath: payload.artifactDirectoryPath,
-		workspacePaths: payload.workspacePaths || [],
-		cwd: payload.cwd || payload.workspacePaths?.[0] || "",
-		modelName: payload.modelName,
-		lastUserInput: payload.lastUserInput,
-		stepIdx: payload.stepIdx,
+		transcriptPath: pickNonEmptyString(payload.transcriptPath, existing.transcriptPath),
+		artifactDirectoryPath: pickNonEmptyString(payload.artifactDirectoryPath, existing.artifactDirectoryPath),
+		workspacePaths: incomingWorkspacePaths,
+		cwd: pickNonEmptyString(payload.cwd, payload.workspacePaths?.[0], existing.cwd, incomingWorkspacePaths[0]) || "",
+		modelName: pickNonEmptyString(payload.modelName, existing.modelName),
+		...(firstUserInput ? { firstUserInput } : {}),
+		...(title ? { title } : {}),
+		...(lastUserInput ? { lastUserInput } : {}),
+		stepIdx: typeof payload.stepIdx === "number" ? payload.stepIdx : existing.stepIdx,
 		updatedAt: new Date().toISOString(),
 	};
 
-	writeAtomic(path.join(convDir, `${cid}.json`), record);
+	writeAtomic(convPath, record);
 	writeAtomic(path.join(bridgeDir, "latest.json"), record);
 }
 
