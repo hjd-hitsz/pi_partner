@@ -19,6 +19,11 @@ export function formatRunText(run: RunState, opts?: { maxOutputChars?: number })
 		`Run ${run.runId}${labelPart} [${run.status}] (${run.model ?? "unknown"}, thinking=${run.thinkingLevel ?? "off"})`,
 		`Branch: ${run.branchId ?? "main"} | Mode: ${run.executionMode ?? "in_place"} | Synced steps: ${run.syncedSteps} (${run.translatedMessages} messages), tools run: ${run.toolTrace.length}`,
 	];
+	if (run.status === "running" && run.liveActivity) {
+		const detailPart = run.liveActivity.detail ? ` (${run.liveActivity.detail})` : "";
+		const turnPart = run.liveActivity.turn > 0 ? ` [turn ${run.liveActivity.turn}]` : "";
+		lines.push(`Activity: ${run.liveActivity.phase}${detailPart}${turnPart}`);
+	}
 	if (run.worktree) {
 		lines.push(`Worktree: ${run.worktree.worktreeCwd} (status=${run.worktree.status})`);
 		if (run.worktree.status === "ready") {

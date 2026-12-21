@@ -281,6 +281,10 @@ describe("Built MCP Apps UI bundles", () => {
 		expect(dashboardHtml).toContain("正在连接 Pi Partner...");
 		expect(dashboardHtml).toContain("Task input");
 		expect(dashboardHtml).toContain("任务输入");
+		expect(dashboardHtml).toContain("Chain of thought");
+		expect(dashboardHtml).toContain("实时思维链");
+		expect(dashboardHtml).toContain("Waiting for model response");
+		expect(dashboardHtml).toContain("正在等待模型响应");
 		expect(dashboardHtml).toContain("run-task-md");
 		expect(dashboardHtml).toContain("copy-task-btn");
 		expect(dashboardHtml).toContain("中文");
@@ -294,6 +298,8 @@ describe("Built MCP Apps UI bundles", () => {
 		expect(cardHtml).toContain("执行步骤");
 		expect(cardHtml).toContain("Task input");
 		expect(cardHtml).toContain("任务输入");
+		expect(cardHtml).toContain("Chain of thought");
+		expect(cardHtml).toContain("实时思维链");
 		expect(cardHtml).toContain("card-task-md");
 		expect(cardHtml).toContain("card-copy-task-btn");
 		expect(cardHtml).toContain("中文");

@@ -1323,6 +1323,11 @@ function formatRunText(run, opts) {
     `Run ${run.runId}${labelPart} [${run.status}] (${run.model ?? "unknown"}, thinking=${run.thinkingLevel ?? "off"})`,
     `Branch: ${run.branchId ?? "main"} | Mode: ${run.executionMode ?? "in_place"} | Synced steps: ${run.syncedSteps} (${run.translatedMessages} messages), tools run: ${run.toolTrace.length}`
   ];
+  if (run.status === "running" && run.liveActivity) {
+    const detailPart = run.liveActivity.detail ? ` (${run.liveActivity.detail})` : "";
+    const turnPart = run.liveActivity.turn > 0 ? ` [turn ${run.liveActivity.turn}]` : "";
+    lines.push(`Activity: ${run.liveActivity.phase}${detailPart}${turnPart}`);
+  }
   if (run.worktree) {
     lines.push(`Worktree: ${run.worktree.worktreeCwd} (status=${run.worktree.status})`);
     if (run.worktree.status === "ready") {
@@ -1451,6 +1456,22 @@ function stripHeavyPatches(run) {
     }
   };
 }
+function stripRunForList(run) {
+  const base = stripHeavyPatches(run);
+  if (!base.thinkingTrace?.length) return base;
+  return {
+    ...base,
+    thinkingTrace: void 0
+  };
+}
+function compactStatusPayload(run, keepPatches) {
+  const base = keepPatches ? run : stripHeavyPatches(run);
+  if (!base.runs?.length) return base;
+  return {
+    ...base,
+    runs: base.runs.map(stripRunForList)
+  };
+}
 function registerExecutionTools(server2, hub2) {
   registerAppTool(
     server2,
@@ -1536,7 +1557,7 @@ function registerExecutionTools(server2, hub2) {
           structuredContent: { found: false }
         };
       }
-      const payload = includeDiff || diffFile ? run : stripHeavyPatches(run);
+      const payload = compactStatusPayload(run, Boolean(includeDiff || diffFile));
       const text = run.outputPage ? formatOutputPageText(run, run.outputPage) : formatRunText(run);
       return {
         content: [{ type: "text", text }],
@@ -1618,8 +1639,8 @@ function registerExecutionTools(server2, hub2) {
       ]);
       const skillsSnapshot = hub2.getSkillsSnapshot({ conversationId });
       const activeRaw = hub2.getStatus(conversationId, void 0, { includeRuns: true });
-      const active = activeRaw ? stripHeavyPatches(activeRaw) : void 0;
-      const runs = hub2.getConversationRuns(conversationId).map(stripHeavyPatches);
+      const active = activeRaw ? compactStatusPayload(activeRaw, false) : void 0;
+      const runs = hub2.getConversationRuns(conversationId).map(stripRunForList);
       const branchesSnapshot = hub2.listBranches(conversationId);
       const worktreeMode = hub2.getWorktreeMode();
       const uiLanguage = hub2.getUiLanguage();
@@ -5566,6 +5587,334 @@ var SessionTitleResolver = class {
   }
 };
 
+// src/hub/thinking-trace.ts
+var MAX_LIVE_THINKING_CHARS = 16e3;
+var MAX_DONE_THINKING_CHARS = 8e3;
+var MAX_THINKING_BLOCKS = 60;
+var DONE_HEAD_CHARS = 2400;
+var DONE_ELLIPSIS = "\n\n\u2026\n\n";
+function trimCompletedThinking(text, alreadyTailTruncated, maxDoneChars) {
+  if (text.length <= maxDoneChars) {
+    return { text, truncated: alreadyTailTruncated };
+  }
+  if (alreadyTailTruncated) {
+    return { text: text.slice(-maxDoneChars), truncated: true };
+  }
+  const headLen = Math.min(DONE_HEAD_CHARS, Math.floor(maxDoneChars * 0.3));
+  const tailLen = Math.max(0, maxDoneChars - headLen - DONE_ELLIPSIS.length);
+  if (tailLen <= 0) {
+    return { text: text.slice(-maxDoneChars), truncated: true };
+  }
+  return {
+    text: `${text.slice(0, headLen)}${DONE_ELLIPSIS}${text.slice(-tailLen)}`,
+    truncated: true
+  };
+}
+function readThinkingContentBlock(partial, contentIndex) {
+  const block = partial?.content?.[contentIndex];
+  if (block && block.type === "thinking") return block;
+  return void 0;
+}
+function readToolCallBlock(partial, contentIndex) {
+  const block = partial?.content?.[contentIndex];
+  if (block && block.type === "toolCall") return block;
+  return void 0;
+}
+var RunTraceTracker = class {
+  constructor(run, opts) {
+    this.run = run;
+    this.now = opts?.now ?? (() => (/* @__PURE__ */ new Date()).toISOString());
+    this.maxLiveChars = opts?.maxLiveChars ?? MAX_LIVE_THINKING_CHARS;
+    this.maxDoneChars = opts?.maxDoneChars ?? MAX_DONE_THINKING_CHARS;
+    this.maxBlocks = opts?.maxBlocks ?? MAX_THINKING_BLOCKS;
+    this.run.thinkingTrace ??= [];
+    const ts = this.now();
+    this.run.liveActivity = {
+      phase: "starting",
+      startedAt: ts,
+      updatedAt: ts,
+      turn: 0
+    };
+  }
+  now;
+  maxLiveChars;
+  maxDoneChars;
+  maxBlocks;
+  seq = 0;
+  turn = 0;
+  thinkingCounter = 0;
+  hadThinkingInAssistantMsg = false;
+  openThinking = /* @__PURE__ */ new Map();
+  turnThinkingByIndex = /* @__PURE__ */ new Map();
+  activeTools = /* @__PURE__ */ new Map();
+  streamingToolNames = /* @__PURE__ */ new Map();
+  nextSeq() {
+    return ++this.seq;
+  }
+  currentTurn() {
+    return Math.max(1, this.turn);
+  }
+  setPhase(phase, detail) {
+    const ts = this.now();
+    const turn = this.turn;
+    const prev = this.run.liveActivity;
+    if (prev && prev.phase === phase && prev.detail === detail && prev.turn === turn) {
+      prev.updatedAt = ts;
+      return;
+    }
+    this.run.liveActivity = {
+      phase,
+      ...detail ? { detail } : {},
+      startedAt: ts,
+      updatedAt: ts,
+      turn
+    };
+  }
+  touchActivity() {
+    if (this.run.liveActivity) {
+      this.run.liveActivity.updatedAt = this.now();
+    }
+  }
+  enforceBlockLimit() {
+    const list = this.run.thinkingTrace;
+    if (!list || list.length <= this.maxBlocks) return;
+    while (list.length > this.maxBlocks) {
+      const idx = list.findIndex((item) => item.status === "done");
+      if (idx === -1) break;
+      list.splice(idx, 1);
+    }
+  }
+  startThinkingBlock(contentIndex, partial, readInitialText = true) {
+    const existing = this.openThinking.get(contentIndex);
+    if (existing) return existing;
+    const ts = this.now();
+    if (this.turn === 0) this.turn = 1;
+    const block = readThinkingContentBlock(partial, contentIndex);
+    const isRedacted = Boolean(block?.redacted);
+    const initialText = readInitialText && typeof block?.thinking === "string" ? block.thinking : "";
+    const trimmedInitial = initialText.length > this.maxLiveChars ? initialText.slice(-this.maxLiveChars) : initialText;
+    const item = {
+      id: `think-${++this.thinkingCounter}`,
+      seq: this.nextSeq(),
+      turn: this.turn,
+      text: trimmedInitial,
+      totalChars: initialText.length,
+      ...initialText.length > this.maxLiveChars ? { truncated: true } : {},
+      ...isRedacted ? { redacted: true } : {},
+      status: "streaming",
+      startedAt: ts,
+      updatedAt: ts
+    };
+    this.run.thinkingTrace ??= [];
+    this.run.thinkingTrace.push(item);
+    this.enforceBlockLimit();
+    this.openThinking.set(contentIndex, item);
+    this.turnThinkingByIndex.set(contentIndex, item);
+    this.hadThinkingInAssistantMsg = true;
+    this.setPhase("thinking");
+    return item;
+  }
+  appendThinkingDelta(contentIndex, delta, partial) {
+    const item = this.startThinkingBlock(contentIndex, partial, false);
+    if (delta.length > 0) {
+      item.totalChars += delta.length;
+      const combined = item.text + delta;
+      if (combined.length > this.maxLiveChars) {
+        item.text = combined.slice(-this.maxLiveChars);
+        item.truncated = true;
+      } else {
+        item.text = combined;
+      }
+    }
+    item.updatedAt = this.now();
+    this.setPhase("thinking");
+  }
+  finalizeThinkingItem(contentIndex, item, finalContent) {
+    const ts = this.now();
+    if (typeof finalContent === "string" && finalContent.length > 0 && item.totalChars === 0) {
+      item.totalChars = finalContent.length;
+      item.text = finalContent;
+    }
+    if (!item.redacted && item.text.trim().length === 0) {
+      const list = this.run.thinkingTrace;
+      if (list) {
+        const idx = list.indexOf(item);
+        if (idx !== -1) list.splice(idx, 1);
+      }
+      this.turnThinkingByIndex.set(contentIndex, "dropped");
+      return;
+    }
+    const trimmed = trimCompletedThinking(item.text, Boolean(item.truncated), this.maxDoneChars);
+    item.text = trimmed.text;
+    if (trimmed.truncated) item.truncated = true;
+    item.status = "done";
+    item.endedAt = ts;
+    item.updatedAt = ts;
+    this.turnThinkingByIndex.set(contentIndex, item);
+  }
+  endThinkingBlock(contentIndex, finalContent, partial) {
+    const existing = this.openThinking.get(contentIndex);
+    if (existing) {
+      this.openThinking.delete(contentIndex);
+      this.finalizeThinkingItem(contentIndex, existing, finalContent);
+    } else {
+      const previous = this.turnThinkingByIndex.get(contentIndex);
+      if (previous && previous !== "dropped") {
+        this.touchActivity();
+        return;
+      }
+      if (typeof finalContent === "string" && finalContent.trim().length > 0) {
+        const created = this.startThinkingBlock(contentIndex, partial, false);
+        this.openThinking.delete(contentIndex);
+        this.finalizeThinkingItem(contentIndex, created, finalContent);
+      }
+    }
+    this.touchActivity();
+  }
+  closeAllOpenThinking() {
+    if (this.openThinking.size === 0) return;
+    const entries = [...this.openThinking.entries()];
+    this.openThinking.clear();
+    for (const [contentIndex, item] of entries) {
+      this.finalizeThinkingItem(contentIndex, item);
+    }
+  }
+  handleEvent(event) {
+    switch (event.type) {
+      case "turn_start": {
+        this.turn += 1;
+        this.hadThinkingInAssistantMsg = false;
+        this.turnThinkingByIndex.clear();
+        this.streamingToolNames.clear();
+        this.setPhase("waiting");
+        return {};
+      }
+      case "message_start": {
+        if (event.message.role === "assistant") {
+          if (this.turn === 0) this.turn = 1;
+          this.hadThinkingInAssistantMsg = false;
+          this.turnThinkingByIndex.clear();
+          this.streamingToolNames.clear();
+          this.setPhase("waiting");
+        }
+        return {};
+      }
+      case "message_update": {
+        const aev = event.assistantMessageEvent;
+        switch (aev.type) {
+          case "thinking_start": {
+            this.startThinkingBlock(aev.contentIndex, aev.partial);
+            return { thinkingStarted: true };
+          }
+          case "thinking_delta": {
+            const wasOpen = this.openThinking.has(aev.contentIndex);
+            this.appendThinkingDelta(aev.contentIndex, aev.delta, aev.partial);
+            return { thinkingStarted: !wasOpen, thinkingDelta: true };
+          }
+          case "thinking_end": {
+            this.endThinkingBlock(aev.contentIndex, aev.content, aev.partial);
+            return {};
+          }
+          case "text_start": {
+            this.closeAllOpenThinking();
+            this.setPhase("responding");
+            return {};
+          }
+          case "text_delta": {
+            this.closeAllOpenThinking();
+            this.setPhase("responding");
+            return {};
+          }
+          case "text_end": {
+            this.touchActivity();
+            return {};
+          }
+          case "toolcall_start":
+          case "toolcall_delta": {
+            this.closeAllOpenThinking();
+            const tc = readToolCallBlock(aev.partial, aev.contentIndex);
+            if (tc?.name) this.streamingToolNames.set(aev.contentIndex, tc.name);
+            const toolName = this.streamingToolNames.get(aev.contentIndex);
+            this.setPhase("calling_tool", toolName);
+            return {};
+          }
+          case "toolcall_end": {
+            this.streamingToolNames.delete(aev.contentIndex);
+            this.setPhase("calling_tool", aev.toolCall.name);
+            return {};
+          }
+          default:
+            return {};
+        }
+      }
+      case "tool_execution_start": {
+        this.closeAllOpenThinking();
+        this.activeTools.set(event.toolCallId, event.toolName);
+        this.setPhase("running_tool", event.toolName);
+        return {};
+      }
+      case "tool_execution_update": {
+        this.touchActivity();
+        return {};
+      }
+      case "tool_execution_end": {
+        this.activeTools.delete(event.toolCallId);
+        const remaining = [...this.activeTools.values()][0];
+        if (remaining) {
+          this.setPhase("running_tool", remaining);
+        } else {
+          this.setPhase("waiting");
+        }
+        return {};
+      }
+      case "message_end": {
+        if (event.message.role === "assistant") {
+          this.closeAllOpenThinking();
+          const msg = event.message;
+          if (!this.hadThinkingInAssistantMsg && Array.isArray(msg.content)) {
+            for (let i = 0; i < msg.content.length; i++) {
+              const part = msg.content[i];
+              if (part && part.type === "thinking" && (part.redacted || part.thinking.trim().length > 0)) {
+                const created = this.startThinkingBlock(i, msg, false);
+                this.openThinking.delete(i);
+                this.finalizeThinkingItem(i, created, part.thinking);
+              }
+            }
+          }
+        }
+        return {};
+      }
+      case "auto_retry_start": {
+        this.closeAllOpenThinking();
+        this.setPhase("retrying", `${event.attempt}/${event.maxAttempts}`);
+        return {};
+      }
+      case "auto_retry_end": {
+        if (event.success) this.setPhase("waiting");
+        return {};
+      }
+      case "compaction_start": {
+        this.closeAllOpenThinking();
+        this.setPhase("compacting");
+        return {};
+      }
+      case "compaction_end": {
+        this.setPhase("waiting");
+        return {};
+      }
+      default:
+        return {};
+    }
+  }
+  finish() {
+    this.closeAllOpenThinking();
+    this.turnThinkingByIndex.clear();
+    this.activeTools.clear();
+    this.streamingToolNames.clear();
+    this.run.liveActivity = void 0;
+  }
+};
+
 // src/hub/worktree-manager.ts
 import { execFileSync as execFileSync3 } from "node:child_process";
 import crypto3 from "node:crypto";
@@ -6354,10 +6703,12 @@ var SessionHub = class {
       syncedSteps: 0,
       translatedMessages: 0,
       toolTrace: [],
+      thinkingTrace: [],
       outputText: "",
       modifiedFiles: [],
       logPath
     };
+    const traceTracker = new RunTraceTracker(run);
     this.runs.set(runId, run);
     this.latestRunByConv.set(cid, run);
     this.runCwds.set(runId, runCwd);
@@ -6445,6 +6796,7 @@ var SessionHub = class {
     }
     let assistantAborted = false;
     let lastDiffSyncMs = 0;
+    let lastThinkingProgressMs = 0;
     let rawOutputAccumulator = "";
     const refreshLiveDiff = () => {
       const now = Date.now();
@@ -6458,7 +6810,22 @@ var SessionHub = class {
       }
     };
     const unsub = session.subscribe((event) => {
-      if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") {
+      const traceUpdate = traceTracker.handleEvent(event);
+      if (traceUpdate.thinkingStarted) {
+        lastThinkingProgressMs = Date.now();
+        emitProgress("Thinking...");
+        log(`THINKING_START turn=${traceTracker.currentTurn()}`);
+      } else if (traceUpdate.thinkingDelta) {
+        const nowMs = Date.now();
+        if (nowMs - lastThinkingProgressMs >= 5e3) {
+          lastThinkingProgressMs = nowMs;
+          emitProgress("Thinking...");
+        }
+      }
+      if (event.type === "message_update" && event.assistantMessageEvent.type === "thinking_end") {
+        const chars = event.assistantMessageEvent.content?.length ?? 0;
+        if (chars > 0) log(`THINKING_END turn=${traceTracker.currentTurn()} chars=${chars}`);
+      } else if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") {
         rawOutputAccumulator += event.assistantMessageEvent.delta;
         run.outputText = rawOutputAccumulator;
       } else if (event.type === "tool_execution_start") {
@@ -6469,6 +6836,8 @@ var SessionHub = class {
         const preview = summarize(args);
         run.toolTrace.push({
           id: event.toolCallId,
+          seq: traceTracker.nextSeq(),
+          turn: traceTracker.currentTurn(),
           name: event.toolName,
           argsPreview: preview,
           status: "running",
@@ -6583,6 +6952,7 @@ ${fullOutput}`);
         log(`ERROR ${run.error}`);
       } finally {
         params.signal?.removeEventListener("abort", onSignalAbort);
+        traceTracker.finish();
         if (inPlaceLockReserved && this.activeInPlaceByRepo.get(repoLockKey) === runId) {
           this.activeInPlaceByRepo.delete(repoLockKey);
         }

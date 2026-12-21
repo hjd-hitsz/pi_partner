@@ -93,6 +93,8 @@ export interface DashboardState {
 	deliveryDraft: "steer" | "followUp";
 	forkLabelDraft: string;
 	openToolIds: Set<string>;
+	openThinkingIds: Set<string>;
+	closedThinkingIds: Set<string>;
 	openDiffFiles: Set<string>;
 	diffCache: Record<string, Record<string, FileDiffItem>>;
 	loadingDiffFiles: Set<string>;
@@ -160,6 +162,8 @@ export function createDashboardState(version: string): DashboardState {
 		deliveryDraft: "steer",
 		forkLabelDraft: "",
 		openToolIds: new Set<string>(),
+		openThinkingIds: new Set<string>(),
+		closedThinkingIds: new Set<string>(),
 		openDiffFiles: new Set<string>(),
 		diffCache: {},
 		loadingDiffFiles: new Set<string>(),

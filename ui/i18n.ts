@@ -123,6 +123,15 @@ export function formatRelativeTime(iso: string, lang: Lang = "en"): string {
 	return t(lang, "time.daysAgo", { n: Math.floor(hours / 24) });
 }
 
+export function formatHeartbeatAge(iso: string, lang: Lang = "en"): string {
+	const ts = Date.parse(iso);
+	if (Number.isNaN(ts)) return "";
+	const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+	if (diffSec < 3) return t(lang, "time.justNow");
+	if (diffSec < 60) return t(lang, "time.secsAgo", { n: diffSec });
+	return formatRelativeTime(iso, lang);
+}
+
 export function formatStatus(status: string | undefined, lang: Lang): string {
 	switch (status) {
 		case "running":

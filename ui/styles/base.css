@@ -93,10 +93,37 @@ details > summary::-webkit-details-marker {
 	}
 }
 
+@keyframes piBlink {
+	0%,
+	100% {
+		opacity: 1;
+	}
+	50% {
+		opacity: 0;
+	}
+}
+
+@keyframes piDotPulse {
+	0%,
+	80%,
+	100% {
+		opacity: 0.25;
+		transform: scale(0.8);
+	}
+	40% {
+		opacity: 1;
+		transform: scale(1);
+	}
+}
+
 @media (prefers-reduced-motion: reduce) {
 	.spin,
 	.status-dot,
 	.step-dot.is-running,
+	.step-dot.is-thinking,
+	.thinking-cursor,
+	.thinking-heartbeat-dot,
+	.live-dots span,
 	.tab-dot {
 		animation: none !important;
 	}

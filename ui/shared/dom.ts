@@ -72,6 +72,13 @@ export function captureFocusSnapshot(
 		if (toolId) {
 			return { selector: `.step-card[data-tool-id="${attrEsc(toolId)}"] > .step-summary`, selStart, selEnd };
 		}
+		const thinkingId = activeEl.closest<HTMLElement>("[data-thinking-id]")?.dataset.thinkingId;
+		if (thinkingId) {
+			return { selector: `.step-card[data-thinking-id="${attrEsc(thinkingId)}"] > .step-summary`, selStart, selEnd };
+		}
+	}
+	if (activeEl.dataset.copyThinkingId) {
+		return { selector: `[data-copy-thinking-id="${attrEsc(activeEl.dataset.copyThinkingId)}"]`, selStart, selEnd };
 	}
 	if (extraSelector) {
 		const matched = extraSelector(activeEl);
@@ -103,4 +110,61 @@ export function restoreFocusSnapshot(root: HTMLElement, snap: FocusSnapshot, pen
 			}
 		}
 	}
+}
+
+export interface StreamScrollEntry {
+	scrollTop: number;
+	atBottom: boolean;
+}
+
+export interface StreamScrollSnapshot {
+	output: StreamScrollEntry | null;
+	thinking: Map<string, StreamScrollEntry>;
+}
+
+const STICKY_BOTTOM_THRESHOLD_PX = 24;
+
+function isNearBottom(el: HTMLElement): boolean {
+	return el.scrollHeight - el.scrollTop - el.clientHeight <= STICKY_BOTTOM_THRESHOLD_PX;
+}
+
+export function captureStreamScrolls(root: ParentNode, outputPreId: string): StreamScrollSnapshot {
+	const outEl = document.getElementById(outputPreId);
+	const output: StreamScrollEntry | null = outEl
+		? { scrollTop: outEl.scrollTop, atBottom: isNearBottom(outEl) }
+		: null;
+	const thinking = new Map<string, StreamScrollEntry>();
+	root.querySelectorAll<HTMLElement>(".thinking-stream[data-thinking-stream-id]").forEach((el) => {
+		const id = el.dataset.thinkingStreamId;
+		if (!id) return;
+		thinking.set(id, { scrollTop: el.scrollTop, atBottom: isNearBottom(el) });
+	});
+	return { output, thinking };
+}
+
+export function restoreStreamScrolls(
+	root: ParentNode,
+	outputPreId: string,
+	snap: StreamScrollSnapshot,
+	isRunning: boolean,
+): void {
+	const nextOut = document.getElementById(outputPreId);
+	if (nextOut && snap.output) {
+		nextOut.scrollTop = isRunning && snap.output.atBottom ? nextOut.scrollHeight : snap.output.scrollTop;
+	}
+	root.querySelectorAll<HTMLElement>(".thinking-stream[data-thinking-stream-id]").forEach((el) => {
+		const id = el.dataset.thinkingStreamId;
+		if (!id) return;
+		const isStreaming = el.dataset.streaming === "true";
+		const prev = snap.thinking.get(id);
+		if (isStreaming) {
+			if (!prev || prev.atBottom) {
+				el.scrollTop = el.scrollHeight;
+			} else {
+				el.scrollTop = prev.scrollTop;
+			}
+		} else if (prev) {
+			el.scrollTop = prev.scrollTop;
+		}
+	});
 }

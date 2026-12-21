@@ -14,12 +14,46 @@ export interface BridgeContext {
 
 export interface ToolTraceItem {
 	id: string;
+	seq?: number;
+	turn?: number;
 	name: string;
 	argsPreview: string;
 	status: "running" | "done" | "error";
 	resultPreview?: string;
 	startedAt: string;
 	endedAt?: string;
+}
+
+export interface ThinkingTraceItem {
+	id: string;
+	seq: number;
+	turn: number;
+	text: string;
+	totalChars: number;
+	truncated?: boolean;
+	redacted?: boolean;
+	status: "streaming" | "done";
+	startedAt: string;
+	endedAt?: string;
+	updatedAt: string;
+}
+
+export type RunActivityPhase =
+	| "starting"
+	| "waiting"
+	| "thinking"
+	| "calling_tool"
+	| "running_tool"
+	| "responding"
+	| "retrying"
+	| "compacting";
+
+export interface RunLiveActivity {
+	phase: RunActivityPhase;
+	detail?: string;
+	startedAt: string;
+	updatedAt: string;
+	turn: number;
 }
 
 export interface UsageSummary {
@@ -123,6 +157,8 @@ export interface RunState {
 	syncedSteps: number;
 	translatedMessages: number;
 	toolTrace: ToolTraceItem[];
+	thinkingTrace?: ThinkingTraceItem[];
+	liveActivity?: RunLiveActivity;
 	outputText: string;
 	outputTotalChars?: number;
 	outputTruncated?: boolean;

@@ -3,11 +3,13 @@ import { formatDuration, type MessageKey, t, type Lang } from "../../i18n.js";
 import { icons } from "../../icons.js";
 import {
 	renderErrorPanel,
+	renderExecutionTimelineNodes,
+	renderLivePhaseChip,
 	renderOutputPanel,
 	renderStatusPill,
-	renderStepCard,
 	renderTaskPanel,
 	renderTelemetryBlock,
+	renderTimelineBadges,
 } from "../../shared/components.js";
 import { esc } from "../../shared/dom.js";
 import type { DashboardState } from "../state.js";
@@ -60,7 +62,18 @@ function renderWorktreeBanner(
 }
 
 export function renderExecutionBody(s: DashboardState): string {
-	const { lang, activeRun, runs, initialLoaded, busyAction, filesListOpen, openToolIds, copiedKey } = s;
+	const {
+		lang,
+		activeRun,
+		runs,
+		initialLoaded,
+		busyAction,
+		filesListOpen,
+		openToolIds,
+		openThinkingIds,
+		closedThinkingIds,
+		copiedKey,
+	} = s;
 
 	if (!activeRun) {
 		if (!initialLoaded) {
@@ -93,6 +106,14 @@ export function renderExecutionBody(s: DashboardState): string {
 	const r = activeRun;
 	const fullLoaded = s.fullOutputByRun[r.runId];
 	const displayedOutput = fullLoaded ?? r.outputText;
+	const timeline = renderExecutionTimelineNodes({
+		run: r,
+		openToolIds,
+		openThinkingIds,
+		closedThinkingIds,
+		copiedKey,
+		lang,
+	});
 
 	return `
 		${
@@ -118,6 +139,7 @@ export function renderExecutionBody(s: DashboardState): string {
 			<div class="hero-meta-row">
 				<div class="hero-meta-left">
 					${renderStatusPill(r.status, lang)}
+					${renderLivePhaseChip(r.liveActivity, r.status, lang)}
 					<span class="meta-chip mono">#${esc(r.runId)}</span>
 					${
 						r.executionMode === "worktree"
@@ -161,14 +183,14 @@ export function renderExecutionBody(s: DashboardState): string {
 		})}
 
 		${
-			r.toolTrace.length
+			timeline.hasContent
 				? `<section class="steps-section">
 					<div class="section-head">
 						<h3 class="section-title">${icons.terminal()}<span>${esc(t(lang, "run.steps"))}</span></h3>
-						<span class="tab-count num">${esc(t(lang, "run.stepCount", { count: r.toolTrace.length }))}</span>
+						${renderTimelineBadges(timeline.thinkingCount, timeline.toolCount, lang)}
 					</div>
 					<div class="step-timeline">
-						${r.toolTrace.map((item) => renderStepCard(item, openToolIds, lang)).join("")}
+						${timeline.html}
 					</div>
 				</section>`
 				: ""

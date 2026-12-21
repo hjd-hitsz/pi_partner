@@ -17,6 +17,24 @@ function stripHeavyPatches(run: RunState): RunState {
 	};
 }
 
+function stripRunForList(run: RunState): RunState {
+	const base = stripHeavyPatches(run);
+	if (!base.thinkingTrace?.length) return base;
+	return {
+		...base,
+		thinkingTrace: undefined,
+	};
+}
+
+function compactStatusPayload<T extends RunState & { runs?: RunState[] }>(run: T, keepPatches: boolean): T {
+	const base = (keepPatches ? run : stripHeavyPatches(run)) as T;
+	if (!base.runs?.length) return base;
+	return {
+		...base,
+		runs: base.runs.map(stripRunForList),
+	};
+}
+
 export function registerExecutionTools(server: McpServer, hub: SessionHub): void {
 	registerAppTool(
 		server,
@@ -135,7 +153,7 @@ export function registerExecutionTools(server: McpServer, hub: SessionHub): void
 					structuredContent: { found: false },
 				};
 			}
-			const payload = includeDiff || diffFile ? run : stripHeavyPatches(run);
+			const payload = compactStatusPayload(run, Boolean(includeDiff || diffFile));
 			const text = run.outputPage ? formatOutputPageText(run, run.outputPage) : formatRunText(run);
 			return {
 				content: [{ type: "text", text }],
@@ -223,8 +241,8 @@ export function registerExecutionTools(server: McpServer, hub: SessionHub): void
 			]);
 			const skillsSnapshot = hub.getSkillsSnapshot({ conversationId });
 			const activeRaw = hub.getStatus(conversationId, undefined, { includeRuns: true });
-			const active = activeRaw ? stripHeavyPatches(activeRaw) : undefined;
-			const runs = hub.getConversationRuns(conversationId).map(stripHeavyPatches);
+			const active = activeRaw ? compactStatusPayload(activeRaw, false) : undefined;
+			const runs = hub.getConversationRuns(conversationId).map(stripRunForList);
 			const branchesSnapshot = hub.listBranches(conversationId);
 			const worktreeMode = hub.getWorktreeMode();
 			const uiLanguage = hub.getUiLanguage();

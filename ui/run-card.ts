@@ -4,19 +4,33 @@ import { applyDocumentLang, formatDuration, formatThinkingLevel, getInitialLang,
 import { icons } from "./icons.js";
 import {
 	renderErrorPanel,
+	renderExecutionTimelineNodes,
 	renderLangSwitch,
+	renderLivePhaseChip,
 	renderOutputPanel,
 	renderStatusPill,
-	renderStepCard,
 	renderTaskPanel,
 	renderTelemetryBlock,
+	renderTimelineBadges,
+	tickLiveIndicators,
 } from "./shared/components.js";
-import { applyHostTheme, captureFocusSnapshot, copyToClipboard, esc, extractToolError, restoreFocusSnapshot } from "./shared/dom.js";
+import {
+	applyHostTheme,
+	captureFocusSnapshot,
+	captureStreamScrolls,
+	copyToClipboard,
+	esc,
+	extractToolError,
+	restoreFocusSnapshot,
+	restoreStreamScrolls,
+} from "./shared/dom.js";
 import { splitModelLabel } from "./shared/format.js";
 import { bindImeInput, createImeGuard } from "./shared/ime.js";
 import { createLanguageSyncController } from "./shared/lang-sync.js";
 
 declare const __PI_PARTNER_VERSION__: string;
+
+const LIVE_POLL_INTERVAL_MS = 800;
 
 const root = document.getElementById("app")!;
 const app = new App({ name: "pi-partner-card", version: __PI_PARTNER_VERSION__ });
@@ -33,6 +47,8 @@ let steerDraft = "";
 let traceListOpen: boolean | undefined;
 let filesListOpen = false;
 const openToolIds = new Set<string>();
+const openThinkingIds = new Set<string>();
+const closedThinkingIds = new Set<string>();
 const openDiffFiles = new Set<string>();
 const diffCache: Record<string, Record<string, FileDiffItem>> = {};
 const loadingDiffFiles = new Set<string>();
@@ -40,7 +56,7 @@ const fullOutputByRun: Record<string, string> = {};
 let loadingFullOutputRunId: string | null = null;
 let busyAction: "steer" | "abort" | null = null;
 let cardError: string | null = null;
-let copiedKey: "task" | "output" | null = null;
+let copiedKey: string | null = null;
 let copiedTimer: number | undefined;
 
 let shellMounted = false;
@@ -51,6 +67,7 @@ let steerSubmitBtnEl!: HTMLButtonElement;
 let abortBtnEl!: HTMLButtonElement;
 let lastSteerSubmitKey = "";
 let lastAbortKey = "";
+let lastCardBodyHtml = "";
 
 const langSync = createLanguageSyncController({
 	client: app,
@@ -61,7 +78,7 @@ const langSync = createLanguageSyncController({
 	},
 });
 
-async function handleCopy(text: string, key: "task" | "output") {
+async function handleCopy(text: string, key: string) {
 	if (!(await copyToClipboard(text))) return;
 	copiedKey = key;
 	if (copiedTimer !== undefined) window.clearTimeout(copiedTimer);
@@ -279,15 +296,48 @@ function bindCardBodyEvents(r?: RunState) {
 		};
 	});
 
+	document.querySelectorAll<HTMLDetailsElement>(".thinking-card[data-thinking-id]").forEach((el) => {
+		el.ontoggle = () => {
+			const id = el.dataset.thinkingId;
+			if (!id) return;
+			const isStreaming = el.dataset.thinkingStatus === "streaming";
+			if (isStreaming) {
+				if (el.open) {
+					closedThinkingIds.delete(id);
+					openThinkingIds.add(id);
+				} else {
+					closedThinkingIds.add(id);
+					openThinkingIds.delete(id);
+				}
+			} else if (el.open) {
+				openThinkingIds.add(id);
+			} else {
+				openThinkingIds.delete(id);
+			}
+		};
+	});
+
+	document.querySelectorAll<HTMLButtonElement>("[data-copy-thinking-id]").forEach((btn) => {
+		btn.onclick = () => {
+			const id = btn.dataset.copyThinkingId;
+			if (!id || !currentRun?.thinkingTrace) return;
+			const found = currentRun.thinkingTrace.find((item) => item.id === id);
+			if (found?.text) void handleCopy(found.text, `thinking:${id}`);
+		};
+	});
+
 	const copyTaskBtn = document.getElementById("card-copy-task-btn");
 	if (copyTaskBtn && r.task) {
 		copyTaskBtn.onclick = () => void handleCopy(r.task, "task");
 	}
 
 	const copyBtn = document.getElementById("card-copy-btn");
-	const outText = fullOutputByRun[r.runId] ?? r.outputText;
-	if (copyBtn && outText) {
-		copyBtn.onclick = () => void handleCopy(outText, "output");
+	if (copyBtn) {
+		copyBtn.onclick = () => {
+			if (!currentRun) return;
+			const outText = fullOutputByRun[currentRun.runId] ?? currentRun.outputText;
+			if (outText) void handleCopy(outText, "output");
+		};
 	}
 }
 
@@ -343,17 +393,21 @@ function render() {
 		if (el.dataset.diffPath) return `[data-diff-path="${el.dataset.diffPath}"]`;
 		return undefined;
 	});
-	const prevOutputScroll = document.getElementById("card-output-pre")?.scrollTop ?? null;
+	const streamScrollSnap = captureStreamScrolls(cardBodyEl, "card-output-pre");
 
 	if (!currentRun) {
-		cardBodyEl.innerHTML = `
+		const loadingHtml = `
 			<div class="card-topbar">
 				<span class="meta-chip">${icons.refresh(true)}<span>${esc(t(lang, "empty.loadingTitle"))}</span></span>
 				${renderLangSwitch(lang, { enId: "card-lang-en", zhId: "card-lang-zh" })}
 			</div>
 		`;
+		if (loadingHtml !== lastCardBodyHtml) {
+			cardBodyEl.innerHTML = loadingHtml;
+			lastCardBodyHtml = loadingHtml;
+			bindCardBodyEvents();
+		}
 		syncSteerForm();
-		bindCardBodyEvents();
 		restoreFocusSnapshot(root, focusSnap);
 		return;
 	}
@@ -363,11 +417,20 @@ function render() {
 	const isTraceOpen = traceListOpen ?? r.status === "running";
 	const fullLoaded = fullOutputByRun[r.runId];
 	const displayedOutput = fullLoaded ?? r.outputText;
+	const timeline = renderExecutionTimelineNodes({
+		run: r,
+		openToolIds,
+		openThinkingIds,
+		closedThinkingIds,
+		copiedKey,
+		lang,
+	});
 
-	cardBodyEl.innerHTML = `
+	const nextCardHtml = `
 		<div class="card-topbar">
 			<div class="card-meta-row">
 				${renderStatusPill(r.status, lang)}
+				${renderLivePhaseChip(r.liveActivity, r.status, lang)}
 				<span class="meta-chip mono">#${esc(r.runId)}</span>
 				${r.executionMode === "worktree" ? `<span class="meta-chip is-wt">${icons.gitBranch()}<span>${esc(t(lang, "run.execWorktree"))}</span></span>` : ""}
 				${r.branchId && r.branchId !== "main" ? `<span class="meta-chip mono">${icons.gitBranch()}<span>${esc(r.branchId)}</span></span>` : ""}
@@ -403,7 +466,7 @@ function render() {
 		})}
 
 		${
-			r.toolTrace.length
+			timeline.hasContent
 				? `<details id="card-trace-details" class="trace-disclosure" ${isTraceOpen ? "open" : ""}>
 					<summary>
 						<span class="card-meta-row">
@@ -411,10 +474,10 @@ function render() {
 							${icons.terminal()}
 							<span>${esc(t(lang, "run.steps"))}</span>
 						</span>
-						<span class="tab-count num">${esc(t(lang, "run.stepCount", { count: r.toolTrace.length }))}</span>
+						${renderTimelineBadges(timeline.thinkingCount, timeline.toolCount, lang)}
 					</summary>
 					<div class="step-timeline">
-						${r.toolTrace.map((item) => renderStepCard(item, openToolIds, lang)).join("")}
+						${timeline.html}
 					</div>
 				</details>`
 				: ""
@@ -444,12 +507,17 @@ function render() {
 		}
 	`;
 
+	let cardBodyUpdated = false;
+	if (nextCardHtml !== lastCardBodyHtml) {
+		cardBodyEl.innerHTML = nextCardHtml;
+		lastCardBodyHtml = nextCardHtml;
+		cardBodyUpdated = true;
+		bindCardBodyEvents(r);
+	}
 	syncSteerForm();
-	bindCardBodyEvents(r);
 	restoreFocusSnapshot(root, focusSnap);
-	if (prevOutputScroll !== null) {
-		const nextPre = document.getElementById("card-output-pre");
-		if (nextPre) nextPre.scrollTop = prevOutputScroll;
+	if (cardBodyUpdated) {
+		restoreStreamScrolls(cardBodyEl, "card-output-pre", streamScrollSnap, r.status === "running");
 	}
 }
 
@@ -491,7 +559,7 @@ app.ontoolinput = (params) => {
 		pendingConversationId = args.conversationId.trim();
 	}
 	if (!hasFinalResult && timer === undefined) {
-		timer = window.setInterval(pollOnce, 2000);
+		timer = window.setInterval(pollOnce, LIVE_POLL_INTERVAL_MS);
 		void pollOnce();
 	}
 };
@@ -506,7 +574,7 @@ app.ontoolresult = (result) => {
 		cardError = null;
 		render();
 		if (currentRun.status === "running") {
-			if (timer === undefined) timer = window.setInterval(pollOnce, 2000);
+			if (timer === undefined) timer = window.setInterval(pollOnce, LIVE_POLL_INTERVAL_MS);
 		} else if (timer !== undefined) {
 			clearInterval(timer);
 			timer = undefined;
@@ -530,10 +598,7 @@ void (async () => {
 	void langSync.onConnected();
 	window.setInterval(() => {
 		if (currentRun?.status === "running") {
-			const nextDuration = formatDuration(currentRun.startedAt, currentRun.endedAt, lang);
-			document.querySelectorAll(".live-duration").forEach((el) => {
-				el.textContent = nextDuration;
-			});
+			tickLiveIndicators(root, currentRun, lang);
 		}
 	}, 1000);
 })();

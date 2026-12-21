@@ -28,7 +28,7 @@ export const UPDATE_INSTALL_MAX_TOTAL_TIMEOUT_MS = 10 * 60 * 1000;
 
 export interface DashboardActions {
 	loadInspect: () => Promise<void>;
-	refreshCurrent: () => Promise<void>;
+	refreshCurrent: (opts?: { skipInspect?: boolean }) => Promise<void>;
 	refreshAll: () => Promise<void>;
 	refreshWithToast: () => Promise<void>;
 	activateTab: (nextTab: DashboardTab, moveFocus?: boolean) => Promise<void>;
@@ -100,21 +100,22 @@ export function createDashboardActions(deps: {
 		}
 	}
 
-	async function refreshCurrent() {
+	async function refreshCurrent(opts?: { skipInspect?: boolean }) {
 		if (state.polling) return;
 		state.polling = true;
+		const wasRunning = state.activeRun?.status === "running";
 		try {
-			const [statusRes] = await Promise.all([
-				app.callServerTool({
-					name: "status",
-					arguments: {
-						conversationId: state.selectedCid,
-						runId: state.selectedRunId,
-						includeRuns: true,
-					},
-				}),
-				loadInspect().catch(() => {}),
-			]);
+			const statusPromise = app.callServerTool({
+				name: "status",
+				arguments: {
+					conversationId: state.selectedCid,
+					runId: state.selectedRunId,
+					includeRuns: true,
+				},
+			});
+			const [statusRes] = opts?.skipInspect
+				? [await statusPromise]
+				: await Promise.all([statusPromise, loadInspect().catch(() => {})]);
 			const sc = statusRes.structuredContent as (RunState & { runs?: RunState[] }) | undefined;
 			const incomingRun = sc && "runId" in sc ? (sc as RunState) : undefined;
 			if (sc && Array.isArray(sc.runs)) {
@@ -133,6 +134,9 @@ export function createDashboardActions(deps: {
 				}
 			} else {
 				state.selectedRunId = undefined;
+			}
+			if (opts?.skipInspect && wasRunning && incomingRun?.status !== "running") {
+				await loadInspect().catch(() => {});
 			}
 			render();
 		} finally {
@@ -203,6 +207,8 @@ export function createDashboardActions(deps: {
 		state.worktrees = [];
 		state.contextUsage = undefined;
 		state.openToolIds.clear();
+		state.openThinkingIds.clear();
+		state.closedThinkingIds.clear();
 		state.openDiffFiles.clear();
 		await refreshCurrent();
 	}
@@ -213,6 +219,8 @@ export function createDashboardActions(deps: {
 		const matched = state.runs.find((r) => r.runId === runId);
 		if (matched) state.activeRun = matched;
 		state.openToolIds.clear();
+		state.openThinkingIds.clear();
+		state.closedThinkingIds.clear();
 		render();
 		await refreshCurrent();
 	}
@@ -564,6 +572,9 @@ export function createDashboardActions(deps: {
 			state.activeRun = undefined;
 			state.runs = [];
 			state.inspectData = undefined;
+			state.openToolIds.clear();
+			state.openThinkingIds.clear();
+			state.closedThinkingIds.clear();
 			state.openDiffFiles.clear();
 			state.diffCache = {};
 			state.fullOutputByRun = {};

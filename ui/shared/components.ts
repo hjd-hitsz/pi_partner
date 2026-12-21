@@ -1,5 +1,21 @@
-import type { DiffSummary, FileDiffItem, RunState, ToolTraceItem, UsageSummary } from "../../src/types.js";
-import { formatCompactNumber, formatSpanMs, formatStatus, t, type Lang } from "../i18n.js";
+import type {
+	DiffSummary,
+	FileDiffItem,
+	RunLiveActivity,
+	RunState,
+	ThinkingTraceItem,
+	ToolTraceItem,
+	UsageSummary,
+} from "../../src/types.js";
+import {
+	formatCompactNumber,
+	formatDuration,
+	formatHeartbeatAge,
+	formatSpanMs,
+	formatStatus,
+	t,
+	type Lang,
+} from "../i18n.js";
 import { icons, toolIcon } from "../icons.js";
 import { renderMarkdown } from "../markdown.js";
 import { esc } from "./dom.js";
@@ -203,9 +219,10 @@ export function renderTelemetryBlock(params: {
 
 export function renderStepCard(item: ToolTraceItem, openToolIds: ReadonlySet<string>, lang: Lang): string {
 	const statusClass = item.status === "error" ? "is-error" : item.status === "done" ? "is-done" : "is-running";
+	const isRunning = !item.endedAt && item.status === "running";
 	const duration = item.endedAt
 		? formatSpanMs(Math.max(0, Date.parse(item.endedAt) - Date.parse(item.startedAt)))
-		: "…";
+		: formatDuration(item.startedAt, undefined, lang);
 	const isOpen = openToolIds.has(item.id);
 
 	return `
@@ -219,7 +236,7 @@ export function renderStepCard(item: ToolTraceItem, openToolIds: ReadonlySet<str
 						<span class="step-preview truncate" title="${esc(item.argsPreview)}">${esc(item.argsPreview)}</span>
 					</span>
 					<span class="step-summary-right">
-						<span class="step-duration num">${esc(duration)}</span>
+						<span class="step-duration num${isRunning ? " live-elapsed" : ""}"${isRunning ? ` data-live-since="${esc(item.startedAt)}"` : ""}>${esc(duration)}</span>
 						<span class="step-chevron" aria-hidden="true">${icons.chevronRight()}</span>
 					</span>
 				</summary>
@@ -240,6 +257,302 @@ export function renderStepCard(item: ToolTraceItem, openToolIds: ReadonlySet<str
 			</details>
 		</div>
 	`;
+}
+
+export type ExecutionTimelineItem =
+	| { kind: "thinking"; item: ThinkingTraceItem; sortSeq?: number; sortTime: number; order: number }
+	| { kind: "tool"; item: ToolTraceItem; sortSeq?: number; sortTime: number; order: number };
+
+export function buildExecutionTimeline(run: Pick<RunState, "toolTrace" | "thinkingTrace">): ExecutionTimelineItem[] {
+	const items: ExecutionTimelineItem[] = [];
+	const thinkingList = run.thinkingTrace ?? [];
+	for (let i = 0; i < thinkingList.length; i++) {
+		const item = thinkingList[i];
+		items.push({
+			kind: "thinking",
+			item,
+			sortSeq: typeof item.seq === "number" ? item.seq : undefined,
+			sortTime: Date.parse(item.startedAt) || 0,
+			order: i,
+		});
+	}
+	for (let i = 0; i < run.toolTrace.length; i++) {
+		const item = run.toolTrace[i];
+		items.push({
+			kind: "tool",
+			item,
+			sortSeq: typeof item.seq === "number" ? item.seq : undefined,
+			sortTime: Date.parse(item.startedAt) || 0,
+			order: thinkingList.length + i,
+		});
+	}
+	items.sort((a, b) => {
+		if (a.sortSeq !== undefined && b.sortSeq !== undefined && a.sortSeq !== b.sortSeq) {
+			return a.sortSeq - b.sortSeq;
+		}
+		if (a.sortTime !== b.sortTime) return a.sortTime - b.sortTime;
+		if (a.kind !== b.kind) return a.kind === "thinking" ? -1 : 1;
+		return a.order - b.order;
+	});
+	return items;
+}
+
+export function extractThinkingPreview(text: string, isStreaming: boolean): string {
+	const lines = text
+		.split(/\r?\n/)
+		.map((l) => l.trim())
+		.filter(Boolean);
+	if (!lines.length) return "";
+	const raw = isStreaming ? lines[lines.length - 1] : lines[0];
+	const cleaned = raw.replace(/^[#>*\-\s]+/, "").trim() || raw;
+	return cleaned.length > 140 ? `${cleaned.slice(0, 140)}…` : cleaned;
+}
+
+export function formatActivityLabel(activity: RunLiveActivity, lang: Lang): string {
+	switch (activity.phase) {
+		case "starting":
+			return t(lang, "activity.starting");
+		case "waiting":
+			return t(lang, "activity.waiting");
+		case "thinking":
+			return t(lang, "activity.thinking");
+		case "calling_tool":
+			return activity.detail
+				? t(lang, "activity.callingToolNamed", { tool: activity.detail })
+				: t(lang, "activity.callingTool");
+		case "running_tool":
+			return activity.detail
+				? t(lang, "activity.runningTool", { tool: activity.detail })
+				: t(lang, "activity.callingTool");
+		case "responding":
+			return t(lang, "activity.responding");
+		case "retrying":
+			return t(lang, "activity.retrying", { detail: activity.detail ?? "…" });
+		case "compacting":
+			return t(lang, "activity.compacting");
+		default:
+			return t(lang, "activity.waiting");
+	}
+}
+
+function activityPhaseIcon(activity: RunLiveActivity): string {
+	switch (activity.phase) {
+		case "thinking":
+			return icons.sparkles();
+		case "calling_tool":
+		case "running_tool":
+			return activity.detail ? toolIcon(activity.detail) : icons.cpu();
+		case "responding":
+			return icons.fileText();
+		case "retrying":
+			return icons.refresh(true);
+		case "compacting":
+			return icons.compact();
+		case "starting":
+		case "waiting":
+		default:
+			return icons.activity();
+	}
+}
+
+export function renderLivePhaseChip(
+	activity: RunLiveActivity | undefined,
+	status: RunState["status"],
+	lang: Lang,
+): string {
+	if (status !== "running" || !activity) return "";
+	const label = formatActivityLabel(activity, lang);
+	return `<span class="live-phase-chip is-${esc(activity.phase)}" role="status" aria-live="polite">${activityPhaseIcon(activity)}<span>${esc(label)}</span></span>`;
+}
+
+export function renderTimelineBadges(thinkingCount: number, toolCount: number, lang: Lang): string {
+	if (thinkingCount > 0 && toolCount > 0) {
+		return `<span class="steps-head-badges"><span class="tab-count is-thinking num">${icons.sparkles()}<span>${esc(t(lang, "run.thinkingCount", { count: thinkingCount }))}</span></span><span class="tab-count num">${esc(t(lang, "run.toolCount", { count: toolCount }))}</span></span>`;
+	}
+	if (thinkingCount > 0) {
+		return `<span class="tab-count is-thinking num">${icons.sparkles()}<span>${esc(t(lang, "run.thinkingCount", { count: thinkingCount }))}</span></span>`;
+	}
+	if (toolCount > 0) {
+		return `<span class="tab-count num">${esc(t(lang, "run.stepCount", { count: toolCount }))}</span>`;
+	}
+	return "";
+}
+
+export function renderThinkingCard(params: {
+	item: ThinkingTraceItem;
+	openThinkingIds: ReadonlySet<string>;
+	closedThinkingIds: ReadonlySet<string>;
+	copied: boolean;
+	lang: Lang;
+}): string {
+	const { item, openThinkingIds, closedThinkingIds, copied, lang } = params;
+	const isStreaming = item.status === "streaming";
+	const isOpen = isStreaming ? !closedThinkingIds.has(item.id) : openThinkingIds.has(item.id);
+	const dotClass = isStreaming ? "is-thinking" : "is-thinking-done";
+	const titleText = item.redacted
+		? t(lang, "run.thinkingRedacted")
+		: isStreaming
+			? t(lang, "run.thinkingActive")
+			: t(lang, "run.thinkingDone");
+	const preview = item.redacted ? "" : extractThinkingPreview(item.text, isStreaming);
+	const duration = isStreaming
+		? formatDuration(item.startedAt, undefined, lang)
+		: item.endedAt
+			? formatSpanMs(Math.max(0, Date.parse(item.endedAt) - Date.parse(item.startedAt)))
+			: "";
+	const showChars = item.totalChars > 0 && !item.redacted;
+	const heartbeatAge = formatHeartbeatAge(item.updatedAt, lang);
+	const canCopy = Boolean(item.text.trim() && !item.redacted);
+
+	return `
+		<div class="step-node">
+			<span class="step-dot ${dotClass}" aria-hidden="true"></span>
+			<details class="step-card thinking-card ${isStreaming ? "is-streaming" : "is-done"}" data-thinking-id="${esc(item.id)}" data-thinking-status="${esc(item.status)}" ${isOpen ? "open" : ""}>
+				<summary class="step-summary thinking-summary">
+					<span class="step-summary-left">
+						<span class="step-icon-pill is-thinking">${icons.sparkles()}</span>
+						<span class="thinking-label">${esc(titleText)}</span>
+						${isStreaming ? `<span class="live-dots" aria-hidden="true"><span></span><span></span><span></span></span>` : ""}
+						${preview ? `<span class="thinking-preview truncate" title="${esc(preview)}">${esc(preview)}</span>` : ""}
+					</span>
+					<span class="step-summary-right">
+						${showChars ? `<span class="thinking-chars num">${esc(formatCompactNumber(item.totalChars))}</span>` : ""}
+						${
+							duration
+								? `<span class="step-duration num${isStreaming ? " live-elapsed" : ""}"${isStreaming ? ` data-live-since="${esc(item.startedAt)}"` : ""}>${esc(duration)}</span>`
+								: ""
+						}
+						<span class="step-chevron" aria-hidden="true">${icons.chevronRight()}</span>
+					</span>
+				</summary>
+				<div class="thinking-body">
+					${
+						item.truncated
+							? `<div class="thinking-trunc-note num">${esc(t(lang, "run.thinkingTruncated", { total: formatCompactNumber(item.totalChars) }))}</div>`
+							: ""
+					}
+					<pre class="thinking-stream ${isStreaming ? "is-streaming" : "is-done"}" data-thinking-stream-id="${esc(item.id)}" data-streaming="${isStreaming}" tabindex="0" role="region" aria-label="${esc(t(lang, "run.thinkingRegionAria"))}">${
+						item.text
+							? `${esc(item.text)}${isStreaming ? `<span class="thinking-cursor" aria-hidden="true"></span>` : ""}`
+							: `<span class="thinking-placeholder">${esc(t(lang, "run.thinkingPlaceholder"))}</span>${isStreaming ? `<span class="thinking-cursor" aria-hidden="true"></span>` : ""}`
+					}</pre>
+					<div class="thinking-foot">
+						<div class="thinking-foot-left num">
+							${
+								isStreaming
+									? `<span class="thinking-heartbeat"><span class="thinking-heartbeat-dot" aria-hidden="true"></span><span class="live-ago" data-live-ago="${esc(item.updatedAt)}">${esc(t(lang, "run.lastUpdated", { age: heartbeatAge }))}</span></span>`
+									: showChars
+										? `<span class="thinking-meta-text">${esc(t(lang, "run.thinkingChars", { count: formatCompactNumber(item.totalChars) }))}</span>`
+										: ""
+							}
+						</div>
+						${
+							canCopy
+								? `<button type="button" class="btn btn-xs thinking-copy-btn" data-copy-thinking-id="${esc(item.id)}">${copied ? icons.check() : icons.copy()}<span>${esc(t(lang, copied ? "run.copied" : "run.copy"))}</span></button>`
+								: ""
+						}
+					</div>
+				</div>
+			</details>
+		</div>
+	`;
+}
+
+export function shouldShowLiveActivityTail(run: RunState): boolean {
+	if (run.status !== "running" || !run.liveActivity) return false;
+	const { phase } = run.liveActivity;
+	if (phase === "thinking" && run.thinkingTrace?.some((item) => item.status === "streaming")) {
+		return false;
+	}
+	if (phase === "running_tool" && run.toolTrace.some((item) => item.status === "running")) {
+		return false;
+	}
+	if (phase === "responding" && Boolean(run.outputText)) {
+		return false;
+	}
+	return true;
+}
+
+export function renderLiveActivityNode(activity: RunLiveActivity, lang: Lang): string {
+	const label = formatActivityLabel(activity, lang);
+	const elapsed = formatDuration(activity.startedAt, undefined, lang);
+	const heartbeatAge = formatHeartbeatAge(activity.updatedAt, lang);
+	return `
+		<div class="step-node step-node-live" role="status" aria-live="polite">
+			<span class="step-dot is-running" aria-hidden="true"></span>
+			<div class="live-activity-card is-${esc(activity.phase)}">
+				<div class="live-activity-left">
+					<span class="step-icon-pill is-live">${activityPhaseIcon(activity)}</span>
+					<span class="live-activity-label">${esc(label)}</span>
+					<span class="live-dots" aria-hidden="true"><span></span><span></span><span></span></span>
+				</div>
+				<div class="live-activity-right num">
+					<span class="live-activity-elapsed live-elapsed" data-live-since="${esc(activity.startedAt)}">${esc(elapsed)}</span>
+					<span class="live-activity-ago live-ago" data-live-ago="${esc(activity.updatedAt)}" data-live-ago-raw="true">${esc(heartbeatAge)}</span>
+				</div>
+			</div>
+		</div>
+	`;
+}
+
+export function renderExecutionTimelineNodes(params: {
+	run: RunState;
+	openToolIds: ReadonlySet<string>;
+	openThinkingIds: ReadonlySet<string>;
+	closedThinkingIds: ReadonlySet<string>;
+	copiedKey: string | null;
+	lang: Lang;
+}): { html: string; thinkingCount: number; toolCount: number; hasContent: boolean } {
+	const { run, openToolIds, openThinkingIds, closedThinkingIds, copiedKey, lang } = params;
+	const timeline = buildExecutionTimeline(run);
+	const showLiveTail = shouldShowLiveActivityTail(run);
+	const thinkingCount = run.thinkingTrace?.length ?? 0;
+	const toolCount = run.toolTrace.length;
+	const hasContent = timeline.length > 0 || showLiveTail;
+	if (!hasContent) {
+		return { html: "", thinkingCount, toolCount, hasContent: false };
+	}
+
+	const parts = timeline.map((entry) =>
+		entry.kind === "thinking"
+			? renderThinkingCard({
+					item: entry.item,
+					openThinkingIds,
+					closedThinkingIds,
+					copied: copiedKey === `thinking:${entry.item.id}`,
+					lang,
+				})
+			: renderStepCard(entry.item, openToolIds, lang),
+	);
+
+	if (showLiveTail && run.liveActivity) {
+		parts.push(renderLiveActivityNode(run.liveActivity, lang));
+	}
+
+	return {
+		html: parts.join(""),
+		thinkingCount,
+		toolCount,
+		hasContent: true,
+	};
+}
+
+export function tickLiveIndicators(root: ParentNode, run: RunState | undefined, lang: Lang): void {
+	if (!run || run.status !== "running") return;
+	const nextDuration = formatDuration(run.startedAt, run.endedAt, lang);
+	root.querySelectorAll<HTMLElement>(".live-duration").forEach((el) => {
+		el.textContent = nextDuration;
+	});
+	root.querySelectorAll<HTMLElement>(".live-elapsed[data-live-since]").forEach((el) => {
+		const since = el.dataset.liveSince;
+		if (since) el.textContent = formatDuration(since, undefined, lang);
+	});
+	root.querySelectorAll<HTMLElement>(".live-ago[data-live-ago]").forEach((el) => {
+		const iso = el.dataset.liveAgo;
+		if (!iso) return;
+		const age = formatHeartbeatAge(iso, lang);
+		el.textContent = el.dataset.liveAgoRaw === "true" ? age : t(lang, "run.lastUpdated", { age });
+	});
 }
 
 export function renderErrorPanel(error: string, lang: Lang): string {

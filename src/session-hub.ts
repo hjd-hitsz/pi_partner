@@ -40,6 +40,7 @@ import {
 	type SyncCursor,
 } from "./hub/session-helpers.js";
 import { SessionTitleResolver } from "./hub/session-title.js";
+import { RunTraceTracker } from "./hub/thinking-trace.js";
 import { WorktreeManager } from "./hub/worktree-manager.js";
 import { ModelConfigStore, modelKey } from "./model-config.js";
 import {
@@ -446,10 +447,12 @@ export class SessionHub {
 			syncedSteps: 0,
 			translatedMessages: 0,
 			toolTrace: [],
+			thinkingTrace: [],
 			outputText: "",
 			modifiedFiles: [],
 			logPath,
 		};
+		const traceTracker = new RunTraceTracker(run);
 
 		this.runs.set(runId, run);
 		this.latestRunByConv.set(cid, run);
@@ -547,6 +550,7 @@ export class SessionHub {
 
 		let assistantAborted = false;
 		let lastDiffSyncMs = 0;
+		let lastThinkingProgressMs = 0;
 		let rawOutputAccumulator = "";
 
 		const refreshLiveDiff = () => {
@@ -563,7 +567,23 @@ export class SessionHub {
 		};
 
 		const unsub = session.subscribe((event) => {
-			if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") {
+			const traceUpdate = traceTracker.handleEvent(event);
+			if (traceUpdate.thinkingStarted) {
+				lastThinkingProgressMs = Date.now();
+				emitProgress("Thinking...");
+				log(`THINKING_START turn=${traceTracker.currentTurn()}`);
+			} else if (traceUpdate.thinkingDelta) {
+				const nowMs = Date.now();
+				if (nowMs - lastThinkingProgressMs >= 5000) {
+					lastThinkingProgressMs = nowMs;
+					emitProgress("Thinking...");
+				}
+			}
+
+			if (event.type === "message_update" && event.assistantMessageEvent.type === "thinking_end") {
+				const chars = event.assistantMessageEvent.content?.length ?? 0;
+				if (chars > 0) log(`THINKING_END turn=${traceTracker.currentTurn()} chars=${chars}`);
+			} else if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") {
 				rawOutputAccumulator += event.assistantMessageEvent.delta;
 				run.outputText = rawOutputAccumulator;
 			} else if (event.type === "tool_execution_start") {
@@ -574,6 +594,8 @@ export class SessionHub {
 				const preview = summarize(args);
 				run.toolTrace.push({
 					id: event.toolCallId,
+					seq: traceTracker.nextSeq(),
+					turn: traceTracker.currentTurn(),
 					name: event.toolName,
 					argsPreview: preview,
 					status: "running",
@@ -697,6 +719,7 @@ export class SessionHub {
 				log(`ERROR ${run.error}`);
 			} finally {
 				params.signal?.removeEventListener("abort", onSignalAbort);
+				traceTracker.finish();
 				if (inPlaceLockReserved && this.activeInPlaceByRepo.get(repoLockKey) === runId) {
 					this.activeInPlaceByRepo.delete(repoLockKey);
 				}

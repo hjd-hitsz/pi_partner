@@ -53,6 +53,7 @@ function startMockOpenAIServer() {
 			const holdUntilAbort = userText.includes("[HOLD_UNTIL_ABORT]");
 			const isLongOutput = userText.includes("[LONG_OUTPUT]");
 			const isWtWorker = userText.includes("[WT_WORKER]");
+			const isReasoningRun = userText.includes("[REASONING_RUN]");
 			const isCompactionCall = !Array.isArray(parsed.tools) || parsed.tools.length === 0;
 
 			res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
@@ -73,6 +74,75 @@ function startMockOpenAIServer() {
 				res.on("close", () => {
 					clearTimeout(safetyTimer);
 					if (!res.writableEnded) res.end();
+				});
+				return;
+			}
+
+			if (isReasoningRun && lastRole === "user") {
+				sendChunk({
+					id: "chatcmpl-reason-1",
+					object: "chat.completion.chunk",
+					model: reqModel,
+					choices: [
+						{
+							index: 0,
+							delta: { role: "assistant", reasoning_content: "Analyzing workspace files... " },
+							finish_reason: null,
+						},
+					],
+				});
+				const reasonTimer = setTimeout(() => {
+					if (res.writableEnded) return;
+					sendChunk({
+						id: "chatcmpl-reason-1",
+						object: "chat.completion.chunk",
+						model: reqModel,
+						choices: [
+							{
+								index: 0,
+								delta: { reasoning_content: "Ready to write created-by-pi.txt." },
+								finish_reason: null,
+							},
+						],
+					});
+					sendChunk({
+						id: "chatcmpl-reason-1",
+						object: "chat.completion.chunk",
+						model: reqModel,
+						choices: [
+							{
+								index: 0,
+								delta: {
+									tool_calls: [
+										{
+											index: 0,
+											id: "call_reason_w1",
+											type: "function",
+											function: {
+												name: "write",
+												arguments: JSON.stringify({ path: "created-by-pi.txt", content: "hello from reasoning pi" }),
+											},
+										},
+									],
+								},
+								finish_reason: null,
+							},
+						],
+					});
+					sendChunk({
+						id: "chatcmpl-reason-1",
+						object: "chat.completion.chunk",
+						model: reqModel,
+						choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
+						usage: { prompt_tokens: 20, completion_tokens: 12, total_tokens: 32 },
+					});
+					if (!res.writableEnded) {
+						res.write("data: [DONE]\n\n");
+						res.end();
+					}
+				}, 180);
+				res.on("close", () => {
+					clearTimeout(reasonTimer);
 				});
 				return;
 			}
@@ -145,6 +215,20 @@ function startMockOpenAIServer() {
 						usage: { prompt_tokens: 20, completion_tokens: 8, total_tokens: 28 },
 					});
 				} else {
+					if (isReasoningRun) {
+						sendChunk({
+							id: "chatcmpl-reason-2",
+							object: "chat.completion.chunk",
+							model: reqModel,
+							choices: [
+								{
+									index: 0,
+									delta: { role: "assistant", reasoning_content: "Confirmed write succeeded, replying concisely." },
+									finish_reason: null,
+								},
+							],
+						});
+					}
 					const finalText = isLongOutput
 						? [
 								"## Long Report",
@@ -1382,4 +1466,64 @@ describe("Pi Partner real Pi SDK & MCP stdio integration", () => {
 			else process.env.PI_PARTNER_DATA_DIR = prevData;
 		}
 	}, 20_000);
+
+	it("streams real-time chain-of-thought thinkingTrace and liveActivity through Pi SDK and MCP tools", async () => {
+		const reasonDataDir = path.join(tempRoot, "data-reasoning");
+		fs.mkdirSync(reasonDataDir, { recursive: true });
+		const prevDataDir = process.env.PI_PARTNER_DATA_DIR;
+		process.env.PI_PARTNER_DATA_DIR = reasonDataDir;
+
+		const hub = new SessionHub();
+		try {
+			const execPromise = hub.execute({
+				conversationId: "conv-reasoning-1",
+				provider: "mock-local",
+				model: "mock-coder-pro",
+				thinkingLevel: "high",
+				task: "[REASONING_RUN] Analyze workspace and write file",
+			});
+
+			// Poll live status while Turn 1 reasoning_content is mid-stream
+			let sawLiveThinking = false;
+			let liveSnapshotText = "";
+			for (let i = 0; i < 40; i++) {
+				const st = hub.getStatus("conv-reasoning-1");
+				if (
+					st?.status === "running" &&
+					st.liveActivity?.phase === "thinking" &&
+					st.thinkingTrace?.some((item) => item.status === "streaming" && item.text.includes("Analyzing workspace files"))
+				) {
+					sawLiveThinking = true;
+					liveSnapshotText = st.thinkingTrace[0].text;
+					break;
+				}
+				await new Promise((r) => setTimeout(r, 15));
+			}
+
+			const completed = await execPromise;
+			expect(sawLiveThinking).toBe(true);
+			expect(liveSnapshotText).toContain("Analyzing workspace files");
+			expect(completed.status).toBe("completed");
+			expect(completed.liveActivity).toBeUndefined();
+			expect(completed.thinkingTrace).toHaveLength(2);
+			expect(completed.thinkingTrace![0]).toMatchObject({
+				status: "done",
+				turn: 1,
+			});
+			expect(completed.thinkingTrace![0].text).toContain("Analyzing workspace files...");
+			expect(completed.thinkingTrace![0].text).toContain("Ready to write created-by-pi.txt.");
+			expect(completed.thinkingTrace![1]).toMatchObject({
+				status: "done",
+				turn: 2,
+			});
+			expect(completed.thinkingTrace![1].text).toContain("Confirmed write succeeded");
+			expect(completed.toolTrace).toHaveLength(1);
+			expect(completed.thinkingTrace![0].seq).toBeLessThan(completed.toolTrace[0].seq!);
+			expect(completed.toolTrace[0].seq!).toBeLessThan(completed.thinkingTrace![1].seq);
+		} finally {
+			hub.disposeAll();
+			if (prevDataDir === undefined) delete process.env.PI_PARTNER_DATA_DIR;
+			else process.env.PI_PARTNER_DATA_DIR = prevDataDir;
+		}
+	});
 });

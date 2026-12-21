@@ -289,11 +289,21 @@ export function bindExecutionBodyEvents({ state, actions }: BindDeps): void {
 	}
 	const copyOutBtn = document.getElementById("copy-output-btn");
 	if (copyOutBtn && state.activeRun) {
-		const outText = state.fullOutputByRun[state.activeRun.runId] ?? state.activeRun.outputText;
-		if (outText) {
-			copyOutBtn.onclick = () => void actions.copyWithFeedback(outText, "output");
-		}
+		copyOutBtn.onclick = () => {
+			if (!state.activeRun) return;
+			const outText = state.fullOutputByRun[state.activeRun.runId] ?? state.activeRun.outputText;
+			if (outText) void actions.copyWithFeedback(outText, "output");
+		};
 	}
+
+	document.querySelectorAll<HTMLButtonElement>("[data-copy-thinking-id]").forEach((btn) => {
+		btn.onclick = () => {
+			const id = btn.dataset.copyThinkingId;
+			if (!id || !state.activeRun?.thinkingTrace) return;
+			const found = state.activeRun.thinkingTrace.find((item) => item.id === id);
+			if (found?.text) void actions.copyWithFeedback(found.text, `thinking:${id}`);
+		};
+	});
 
 	document.querySelectorAll<HTMLDetailsElement>(".step-card[data-tool-id]").forEach((el) => {
 		el.ontoggle = () => {
@@ -301,6 +311,27 @@ export function bindExecutionBodyEvents({ state, actions }: BindDeps): void {
 			if (!id) return;
 			if (el.open) state.openToolIds.add(id);
 			else state.openToolIds.delete(id);
+		};
+	});
+
+	document.querySelectorAll<HTMLDetailsElement>(".thinking-card[data-thinking-id]").forEach((el) => {
+		el.ontoggle = () => {
+			const id = el.dataset.thinkingId;
+			if (!id) return;
+			const isStreaming = el.dataset.thinkingStatus === "streaming";
+			if (isStreaming) {
+				if (el.open) {
+					state.closedThinkingIds.delete(id);
+					state.openThinkingIds.add(id);
+				} else {
+					state.closedThinkingIds.add(id);
+					state.openThinkingIds.delete(id);
+				}
+			} else if (el.open) {
+				state.openThinkingIds.add(id);
+			} else {
+				state.openThinkingIds.delete(id);
+			}
 		};
 	});
 }

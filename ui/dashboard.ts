@@ -1,6 +1,6 @@
 import { App } from "@modelcontextprotocol/ext-apps";
 import type { ContextUsageSnapshot, RunState, SessionBranchMeta, SessionSummary, WorktreeMode, WorktreeRecord } from "../src/types.js";
-import { applyDocumentLang, formatDuration, t, type Lang } from "./i18n.js";
+import { applyDocumentLang, t, type Lang } from "./i18n.js";
 import { icons } from "./icons.js";
 import { createDashboardActions } from "./dashboard/actions.js";
 import {
@@ -26,11 +26,23 @@ import {
 	renderTopbarInner,
 	renderUpdateDrawer,
 } from "./dashboard/views/topbar.js";
-import { applyHostTheme, attrEsc, captureFocusSnapshot, esc, restoreFocusSnapshot } from "./shared/dom.js";
+import { tickLiveIndicators } from "./shared/components.js";
+import {
+	applyHostTheme,
+	attrEsc,
+	captureFocusSnapshot,
+	captureStreamScrolls,
+	esc,
+	restoreFocusSnapshot,
+	restoreStreamScrolls,
+} from "./shared/dom.js";
 import { bindImeInput, createImeGuard } from "./shared/ime.js";
 import { createLanguageSyncController } from "./shared/lang-sync.js";
 
 declare const __PI_PARTNER_VERSION__: string;
+
+const LIVE_POLL_INTERVAL_MS = 800;
+const INSPECT_EVERY_N_TICKS = 5;
 
 const root = document.getElementById("app")!;
 const app = new App({ name: "pi-partner-dashboard", version: __PI_PARTNER_VERSION__ });
@@ -78,6 +90,8 @@ let slotModelsList!: HTMLElement;
 let lastAbortBtnKey = "";
 let lastSteerSubmitKey = "";
 let lastLiveLogKey = "";
+let lastLiveBodyHtml = "";
+let livePollTick = 0;
 let lastModelsTitleLang = "";
 let lastBranchesHeadLang = "";
 let lastForkSubmitKey = "";
@@ -463,7 +477,7 @@ function render() {
 	syncDraftsFromEffective(state);
 
 	const focusSnap = captureDashboardFocus();
-	const prevOutputScroll = document.getElementById("run-output-pre")?.scrollTop ?? null;
+	const streamScrollSnap = captureStreamScrolls(slotLiveBody, "run-output-pre");
 	const prevScrollY = window.scrollY;
 
 	slotTopbar.innerHTML = renderTopbarInner(state);
@@ -495,10 +509,16 @@ function render() {
 	bindPolicyEvents(bindDeps);
 	bindTabButtons(bindDeps);
 
+	let liveBodyUpdated = false;
 	if (state.tab === "live") {
-		slotLiveBody.innerHTML = renderExecutionBody(state);
+		const nextLiveHtml = renderExecutionBody(state);
+		if (nextLiveHtml !== lastLiveBodyHtml) {
+			slotLiveBody.innerHTML = nextLiveHtml;
+			lastLiveBodyHtml = nextLiveHtml;
+			liveBodyUpdated = true;
+			bindExecutionBodyEvents(bindDeps);
+		}
 		syncComposer();
-		bindExecutionBodyEvents(bindDeps);
 	} else if (state.tab === "context") {
 		syncMemoryBranchesCard();
 		slotMemoryBranchesList.innerHTML = renderBranchesList(state);
@@ -516,9 +536,8 @@ function render() {
 	restoreFocusSnapshot(root, focusSnap, state.pendingFocusSelector);
 	state.pendingFocusSelector = null;
 
-	if (prevOutputScroll !== null) {
-		const nextPre = document.getElementById("run-output-pre");
-		if (nextPre) nextPre.scrollTop = prevOutputScroll;
+	if (liveBodyUpdated) {
+		restoreStreamScrolls(slotLiveBody, "run-output-pre", streamScrollSnap, state.activeRun?.status === "running");
 	}
 	if (state.tab === "models" && prevScrollY > 0) {
 		window.scrollTo(0, prevScrollY);
@@ -568,6 +587,8 @@ app.ontoolresult = (result) => {
 		if (isNewRunning || (!state.initialLoaded && incomingRun.status === "running")) {
 			state.tab = "live";
 			state.openToolIds.clear();
+			state.openThinkingIds.clear();
+			state.closedThinkingIds.clear();
 			state.filesListOpen = false;
 		}
 	}
@@ -645,14 +666,17 @@ void (async () => {
 	}
 	void actions.checkUpdate(false, true);
 	window.setInterval(() => {
-		if (hasRunningRun()) void actions.refreshCurrent();
-	}, 2000);
+		if (!hasRunningRun()) {
+			livePollTick = 0;
+			return;
+		}
+		livePollTick += 1;
+		const shouldInspect = state.tab === "context" || livePollTick % INSPECT_EVERY_N_TICKS === 0;
+		void actions.refreshCurrent({ skipInspect: !shouldInspect });
+	}, LIVE_POLL_INTERVAL_MS);
 	window.setInterval(() => {
 		if (hasRunningRun() && state.activeRun?.status === "running") {
-			const nextDuration = formatDuration(state.activeRun.startedAt, state.activeRun.endedAt, state.lang);
-			document.querySelectorAll(".live-duration").forEach((el) => {
-				el.textContent = nextDuration;
-			});
+			tickLiveIndicators(root, state.activeRun, state.lang);
 		}
 	}, 1000);
 })();
