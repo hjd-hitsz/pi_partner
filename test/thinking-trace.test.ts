@@ -14,6 +14,13 @@ import {
 	renderTimelineBadges,
 	shouldShowLiveActivityTail,
 } from "../ui/shared/components.js";
+import {
+	applyRunStreamDeltaToRun,
+	computeSmoothDrainChars,
+	isRunStreamDelta,
+	shouldAcceptIncomingRunSnapshot,
+	takeSurrogateSafeSlice,
+} from "../ui/shared/live-stream.js";
 
 function makeRun(overrides?: Partial<RunState>): RunState {
 	return {
@@ -495,5 +502,154 @@ describe("Thinking timeline and live activity UI rendering", () => {
 
 		expect(formatHeartbeatAge(new Date().toISOString(), "zh")).toBe("刚刚");
 		expect(formatHeartbeatAge(new Date(Date.now() - 12_000).toISOString(), "en")).toBe("12s ago");
+	});
+
+	it("avoids duplicating first thinking delta when partial is already mutated before thinking_start is consumed", () => {
+		const run = makeRun();
+		const tracker = new RunTraceTracker(run);
+
+		// Simulate @earendil-works/pi-ai openai-completions/google-generative-ai where partial.content[0].thinking
+		// is mutated synchronously with the first delta before the async consumer reads thinking_start.
+		const sharedPartial = makePartialAssistant([{ type: "thinking", thinking: "First chunk. " }]);
+		const startRes = tracker.handleEvent({
+			type: "message_update",
+			message: sharedPartial,
+			assistantMessageEvent: { type: "thinking_start", contentIndex: 0, partial: sharedPartial },
+		});
+		expect(startRes.thinkingStarted).toBe(true);
+		expect(startRes.structuralChange).toBe(true);
+		expect(run.thinkingTrace![0].text).toBe("");
+		expect(run.thinkingTrace![0].totalChars).toBe(0);
+
+		const delta1Res = tracker.handleEvent({
+			type: "message_update",
+			message: sharedPartial,
+			assistantMessageEvent: { type: "thinking_delta", contentIndex: 0, delta: "First chunk. ", partial: sharedPartial },
+		});
+		expect(delta1Res.thinkingDelta).toBe(true);
+		expect(delta1Res.structuralChange).toBe(false);
+
+		const delta2Res = tracker.handleEvent({
+			type: "message_update",
+			message: sharedPartial,
+			assistantMessageEvent: { type: "thinking_delta", contentIndex: 0, delta: "Second chunk.", partial: sharedPartial },
+		});
+		expect(delta2Res.thinkingDelta).toBe(true);
+		expect(delta2Res.structuralChange).toBe(false);
+
+		expect(run.thinkingTrace![0].text).toBe("First chunk. Second chunk.");
+		expect(run.thinkingTrace![0].totalChars).toBe("First chunk. Second chunk.".length);
+	});
+
+	it("extracts fallback thinking text from OpenRouter reasoning_details signature when thinking text is empty", () => {
+		const run = makeRun();
+		const tracker = new RunTraceTracker(run);
+		const sig = JSON.stringify([
+			{ type: "reasoning.summary", summary: "Plan the edit." },
+			{ type: "reasoning.text", text: "Check edge cases." },
+		]);
+		const pEnd = makePartialAssistant([{ type: "thinking", thinking: "", thinkingSignature: sig }]);
+		tracker.handleEvent({
+			type: "message_update",
+			message: pEnd,
+			assistantMessageEvent: { type: "thinking_start", contentIndex: 0, partial: pEnd },
+		});
+		tracker.handleEvent({
+			type: "message_update",
+			message: pEnd,
+			assistantMessageEvent: { type: "thinking_end", contentIndex: 0, content: "", partial: pEnd },
+		});
+		expect(run.thinkingTrace).toHaveLength(1);
+		expect(run.thinkingTrace![0].text).toBe("Plan the edit.\n\nCheck edge cases.");
+		expect(run.thinkingTrace![0].status).toBe("done");
+	});
+
+	it("renders surgical streaming DOM hooks on empty and populated thinking cards", () => {
+		const emptyStreaming = renderThinkingCard({
+			item: {
+				id: "think-empty",
+				seq: 1,
+				turn: 1,
+				text: "",
+				totalChars: 0,
+				status: "streaming",
+				startedAt: "2026-12-20T00:00:00.000Z",
+				updatedAt: "2026-12-20T00:00:00.000Z",
+			},
+			openThinkingIds: new Set(),
+			closedThinkingIds: new Set(),
+			copied: false,
+			lang: "zh",
+		});
+		expect(emptyStreaming).toContain('<span class="thinking-text"></span>');
+		expect(emptyStreaming).toContain('<span class="thinking-placeholder">正在组织思路...</span>');
+		expect(emptyStreaming).toContain('<span class="thinking-cursor"');
+		expect(emptyStreaming).toContain('data-copy-thinking-id="think-empty" hidden>');
+	});
+});
+
+describe("Live stream delta helpers", () => {
+	it("applies incremental thinking and output deltas, bounds rolling tail, and rejects stale snapshots", () => {
+		const run = makeRun({
+			streamRev: 3,
+			structureRev: 2,
+			thinkingTrace: [
+				{
+					id: "think-1",
+					seq: 1,
+					turn: 1,
+					text: "Hello ",
+					totalChars: 6,
+					status: "streaming",
+					startedAt: "2026-12-20T00:00:00.000Z",
+					updatedAt: "2026-12-20T00:00:01.000Z",
+				},
+			],
+			liveActivity: {
+				phase: "thinking",
+				startedAt: "2026-12-20T00:00:00.000Z",
+				updatedAt: "2026-12-20T00:00:01.000Z",
+				turn: 1,
+			},
+		});
+
+		const delta = {
+			delta: true as const,
+			runId: "run-test",
+			conversationId: "conv-test",
+			status: "running" as const,
+			streamRev: 4,
+			structureRev: 2,
+			thinkingDelta: {
+				id: "think-1",
+				append: "world!",
+				totalChars: 12,
+				updatedAt: "2026-12-20T00:00:02.000Z",
+			},
+			outputDelta: {
+				append: "Out1",
+				totalChars: 4,
+			},
+		};
+		expect(isRunStreamDelta(delta)).toBe(true);
+		const applied = applyRunStreamDeltaToRun(run, delta, 10);
+		expect(applied).not.toBeNull();
+		expect(run.streamRev).toBe(4);
+		expect(run.thinkingTrace![0].text).toBe("llo world!");
+		expect(run.thinkingTrace![0].totalChars).toBe(12);
+		expect(run.outputText).toBe("Out1");
+
+		// Stale running snapshot with older streamRev must be rejected; terminal snapshot must be accepted
+		expect(shouldAcceptIncomingRunSnapshot(run, makeRun({ streamRev: 3, status: "running" }))).toBe(false);
+		expect(shouldAcceptIncomingRunSnapshot(run, makeRun({ streamRev: 4, status: "running" }))).toBe(true);
+		expect(shouldAcceptIncomingRunSnapshot(run, makeRun({ streamRev: 2, status: "completed" }))).toBe(true);
+
+		// Surrogate-safe slicing never splits an emoji pair
+		const emojiText = "A🚀B";
+		const s1 = takeSurrogateSafeSlice(emojiText, 2);
+		expect(s1.chunk).toBe("A🚀");
+		expect(s1.rest).toBe("B");
+		expect(computeSmoothDrainChars(3)).toBe(3);
+		expect(computeSmoothDrainChars(50)).toBe(10);
 	});
 });

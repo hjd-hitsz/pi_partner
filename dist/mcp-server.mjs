@@ -1540,10 +1540,54 @@ function registerExecutionTools(server2, hub2) {
         limit: z2.number().int().min(200).max(5e4).optional().describe("Page size in chars (default 6000)"),
         includeDiff: z2.boolean().optional().describe("Include live net-delta patch content"),
         diffFile: z2.string().optional().describe("Fetch detailed patch for a single relative file path"),
-        includeRuns: z2.boolean().optional().describe("Include recent runs list for the conversation")
+        includeRuns: z2.boolean().optional().describe("Include recent runs list for the conversation"),
+        sinceRev: z2.number().int().min(0).optional().describe("Internal UI stream revision cursor"),
+        sinceStructureRev: z2.number().int().min(0).optional().describe("Internal UI structural revision cursor"),
+        waitMs: z2.number().int().min(0).max(5e3).optional().describe("Internal UI long-poll wait budget in milliseconds"),
+        deltaOnly: z2.boolean().optional().describe("Internal UI mode returning incremental thinking/output deltas when structure is unchanged"),
+        thinkingId: z2.string().optional().describe("Internal UI active streaming thinking block ID"),
+        thinkingChars: z2.number().int().min(0).optional().describe("Internal UI received char count for active thinking block"),
+        outputChars: z2.number().int().min(0).optional().describe("Internal UI received char count for live outputText")
       }
     },
-    async ({ conversationId, runId, offset, limit, includeDiff, diffFile, includeRuns }) => {
+    async ({
+      conversationId,
+      runId,
+      offset,
+      limit,
+      includeDiff,
+      diffFile,
+      includeRuns,
+      sinceRev,
+      sinceStructureRev,
+      waitMs,
+      deltaOnly,
+      thinkingId,
+      thinkingChars,
+      outputChars
+    }, extra) => {
+      if (waitMs && waitMs > 0) {
+        await hub2.waitForRunUpdate(conversationId, runId, {
+          sinceRev,
+          waitMs,
+          signal: extra.signal
+        });
+      }
+      if (deltaOnly && !includeDiff && !diffFile && offset === void 0 && limit === void 0) {
+        const delta = hub2.getStatusDelta(conversationId, runId, {
+          sinceRev,
+          sinceStructureRev,
+          thinkingId,
+          thinkingChars,
+          outputChars
+        });
+        if (delta) {
+          return {
+            content: [{ type: "text", text: "" }],
+            structuredContent: delta
+          };
+        }
+      }
       const run = hub2.getStatus(conversationId, runId, {
         offset,
         limit,
@@ -5620,6 +5664,26 @@ function readToolCallBlock(partial, contentIndex) {
   if (block && block.type === "toolCall") return block;
   return void 0;
 }
+function extractReasoningDetailsText(signature) {
+  if (!signature || signature[0] !== "[") return "";
+  try {
+    const parsed = JSON.parse(signature);
+    if (!Array.isArray(parsed)) return "";
+    const parts = [];
+    for (const entry of parsed) {
+      if (!entry || typeof entry !== "object") continue;
+      const rec = entry;
+      if (rec.type === "reasoning.text" && typeof rec.text === "string" && rec.text.trim()) {
+        parts.push(rec.text);
+      } else if (rec.type === "reasoning.summary" && typeof rec.summary === "string" && rec.summary.trim()) {
+        parts.push(rec.summary);
+      }
+    }
+    return parts.join("\n\n");
+  } catch {
+    return "";
+  }
+}
 var RunTraceTracker = class {
   constructor(run, opts) {
     this.run = run;
@@ -5660,7 +5724,7 @@ var RunTraceTracker = class {
     const prev = this.run.liveActivity;
     if (prev && prev.phase === phase && prev.detail === detail && prev.turn === turn) {
       prev.updatedAt = ts;
-      return;
+      return false;
     }
     this.run.liveActivity = {
       phase,
@@ -5669,6 +5733,7 @@ var RunTraceTracker = class {
       updatedAt: ts,
       turn
     };
+    return true;
   }
   touchActivity() {
     if (this.run.liveActivity) {
@@ -5684,14 +5749,14 @@ var RunTraceTracker = class {
       list.splice(idx, 1);
     }
   }
-  startThinkingBlock(contentIndex, partial, readInitialText = true) {
+  startThinkingBlock(contentIndex, partial, readRedactedInitialText = true) {
     const existing = this.openThinking.get(contentIndex);
     if (existing) return existing;
     const ts = this.now();
     if (this.turn === 0) this.turn = 1;
     const block = readThinkingContentBlock(partial, contentIndex);
     const isRedacted = Boolean(block?.redacted);
-    const initialText = readInitialText && typeof block?.thinking === "string" ? block.thinking : "";
+    const initialText = readRedactedInitialText && isRedacted && typeof block?.thinking === "string" ? block.thinking : "";
     const trimmedInitial = initialText.length > this.maxLiveChars ? initialText.slice(-this.maxLiveChars) : initialText;
     const item = {
       id: `think-${++this.thinkingCounter}`,
@@ -5716,6 +5781,7 @@ var RunTraceTracker = class {
   }
   appendThinkingDelta(contentIndex, delta, partial) {
     const item = this.startThinkingBlock(contentIndex, partial, false);
+    const wasTruncated = Boolean(item.truncated);
     if (delta.length > 0) {
       item.totalChars += delta.length;
       const combined = item.text + delta;
@@ -5728,12 +5794,15 @@ var RunTraceTracker = class {
     }
     item.updatedAt = this.now();
     this.setPhase("thinking");
+    return { item, becameTruncated: !wasTruncated && Boolean(item.truncated) };
   }
-  finalizeThinkingItem(contentIndex, item, finalContent) {
+  finalizeThinkingItem(contentIndex, item, finalContent, partial) {
     const ts = this.now();
-    if (typeof finalContent === "string" && finalContent.length > 0 && item.totalChars === 0) {
-      item.totalChars = finalContent.length;
-      item.text = finalContent;
+    const block = readThinkingContentBlock(partial, contentIndex);
+    const resolvedFinal = typeof finalContent === "string" && finalContent.length > 0 ? finalContent : extractReasoningDetailsText(block?.thinkingSignature);
+    if (resolvedFinal.length > 0 && (item.totalChars === 0 || !item.truncated && resolvedFinal.length > item.text.length)) {
+      item.totalChars = resolvedFinal.length;
+      item.text = resolvedFinal;
     }
     if (!item.redacted && item.text.trim().length === 0) {
       const list = this.run.thinkingTrace;
@@ -5756,28 +5825,35 @@ var RunTraceTracker = class {
     const existing = this.openThinking.get(contentIndex);
     if (existing) {
       this.openThinking.delete(contentIndex);
-      this.finalizeThinkingItem(contentIndex, existing, finalContent);
-    } else {
-      const previous = this.turnThinkingByIndex.get(contentIndex);
-      if (previous && previous !== "dropped") {
-        this.touchActivity();
-        return;
-      }
-      if (typeof finalContent === "string" && finalContent.trim().length > 0) {
-        const created = this.startThinkingBlock(contentIndex, partial, false);
-        this.openThinking.delete(contentIndex);
-        this.finalizeThinkingItem(contentIndex, created, finalContent);
-      }
+      this.finalizeThinkingItem(contentIndex, existing, finalContent, partial);
+      this.touchActivity();
+      return true;
+    }
+    const previous = this.turnThinkingByIndex.get(contentIndex);
+    if (previous && previous !== "dropped") {
+      this.touchActivity();
+      return false;
+    }
+    const block = readThinkingContentBlock(partial, contentIndex);
+    const resolvedFinal = typeof finalContent === "string" && finalContent.trim().length > 0 ? finalContent : extractReasoningDetailsText(block?.thinkingSignature);
+    if (resolvedFinal.trim().length > 0) {
+      const created = this.startThinkingBlock(contentIndex, partial, false);
+      this.openThinking.delete(contentIndex);
+      this.finalizeThinkingItem(contentIndex, created, resolvedFinal, partial);
+      this.touchActivity();
+      return true;
     }
     this.touchActivity();
+    return false;
   }
   closeAllOpenThinking() {
-    if (this.openThinking.size === 0) return;
+    if (this.openThinking.size === 0) return false;
     const entries = [...this.openThinking.entries()];
     this.openThinking.clear();
     for (const [contentIndex, item] of entries) {
       this.finalizeThinkingItem(contentIndex, item);
     }
+    return true;
   }
   handleEvent(event) {
     switch (event.type) {
@@ -5787,7 +5863,7 @@ var RunTraceTracker = class {
         this.turnThinkingByIndex.clear();
         this.streamingToolNames.clear();
         this.setPhase("waiting");
-        return {};
+        return { structuralChange: true };
       }
       case "message_start": {
         if (event.message.role === "assistant") {
@@ -5795,7 +5871,8 @@ var RunTraceTracker = class {
           this.hadThinkingInAssistantMsg = false;
           this.turnThinkingByIndex.clear();
           this.streamingToolNames.clear();
-          this.setPhase("waiting");
+          const changed = this.setPhase("waiting");
+          return { structuralChange: changed, activityTouched: !changed };
         }
         return {};
       }
@@ -5803,45 +5880,50 @@ var RunTraceTracker = class {
         const aev = event.assistantMessageEvent;
         switch (aev.type) {
           case "thinking_start": {
+            const wasOpen = this.openThinking.has(aev.contentIndex);
             this.startThinkingBlock(aev.contentIndex, aev.partial);
-            return { thinkingStarted: true };
+            return { thinkingStarted: !wasOpen, structuralChange: !wasOpen };
           }
           case "thinking_delta": {
             const wasOpen = this.openThinking.has(aev.contentIndex);
-            this.appendThinkingDelta(aev.contentIndex, aev.delta, aev.partial);
-            return { thinkingStarted: !wasOpen, thinkingDelta: true };
+            const { becameTruncated } = this.appendThinkingDelta(aev.contentIndex, aev.delta, aev.partial);
+            return {
+              thinkingStarted: !wasOpen,
+              thinkingDelta: true,
+              structuralChange: !wasOpen || becameTruncated
+            };
           }
           case "thinking_end": {
-            this.endThinkingBlock(aev.contentIndex, aev.content, aev.partial);
-            return {};
+            const changed = this.endThinkingBlock(aev.contentIndex, aev.content, aev.partial);
+            return { structuralChange: changed, activityTouched: !changed };
           }
           case "text_start": {
-            this.closeAllOpenThinking();
-            this.setPhase("responding");
-            return {};
+            const closed = this.closeAllOpenThinking();
+            const phaseChanged = this.setPhase("responding");
+            return { structuralChange: closed || phaseChanged, activityTouched: !(closed || phaseChanged) };
           }
           case "text_delta": {
-            this.closeAllOpenThinking();
-            this.setPhase("responding");
-            return {};
+            const closed = this.closeAllOpenThinking();
+            const phaseChanged = this.setPhase("responding");
+            return { structuralChange: closed || phaseChanged, activityTouched: !(closed || phaseChanged) };
           }
           case "text_end": {
             this.touchActivity();
-            return {};
+            return { activityTouched: true };
           }
           case "toolcall_start":
           case "toolcall_delta": {
-            this.closeAllOpenThinking();
+            const closed = this.closeAllOpenThinking();
             const tc = readToolCallBlock(aev.partial, aev.contentIndex);
             if (tc?.name) this.streamingToolNames.set(aev.contentIndex, tc.name);
             const toolName = this.streamingToolNames.get(aev.contentIndex);
-            this.setPhase("calling_tool", toolName);
-            return {};
+            const phaseChanged = this.setPhase("calling_tool", toolName);
+            return { structuralChange: closed || phaseChanged, activityTouched: !(closed || phaseChanged) };
           }
           case "toolcall_end": {
             this.streamingToolNames.delete(aev.contentIndex);
-            this.setPhase("calling_tool", aev.toolCall.name);
-            return {};
+            const phaseChanged = this.setPhase("calling_tool", aev.toolCall.name);
+            return { structuralChange: phaseChanged, activityTouched: !phaseChanged };
           }
           default:
             return {};
@@ -5851,11 +5933,11 @@ var RunTraceTracker = class {
         this.closeAllOpenThinking();
         this.activeTools.set(event.toolCallId, event.toolName);
         this.setPhase("running_tool", event.toolName);
-        return {};
+        return { structuralChange: true };
       }
       case "tool_execution_update": {
         this.touchActivity();
-        return {};
+        return { activityTouched: true };
       }
       case "tool_execution_end": {
         this.activeTools.delete(event.toolCallId);
@@ -5865,7 +5947,7 @@ var RunTraceTracker = class {
         } else {
           this.setPhase("waiting");
         }
-        return {};
+        return { structuralChange: true };
       }
       case "message_end": {
         if (event.message.role === "assistant") {
@@ -5874,33 +5956,40 @@ var RunTraceTracker = class {
           if (!this.hadThinkingInAssistantMsg && Array.isArray(msg.content)) {
             for (let i = 0; i < msg.content.length; i++) {
               const part = msg.content[i];
-              if (part && part.type === "thinking" && (part.redacted || part.thinking.trim().length > 0)) {
-                const created = this.startThinkingBlock(i, msg, false);
-                this.openThinking.delete(i);
-                this.finalizeThinkingItem(i, created, part.thinking);
+              if (part && part.type === "thinking") {
+                const fallbackText = part.thinking.trim().length > 0 ? part.thinking : extractReasoningDetailsText(part.thinkingSignature);
+                if (part.redacted || fallbackText.trim().length > 0) {
+                  const created = this.startThinkingBlock(i, msg, Boolean(part.redacted));
+                  this.openThinking.delete(i);
+                  this.finalizeThinkingItem(i, created, fallbackText, msg);
+                }
               }
             }
           }
+          return { structuralChange: true };
         }
         return {};
       }
       case "auto_retry_start": {
         this.closeAllOpenThinking();
         this.setPhase("retrying", `${event.attempt}/${event.maxAttempts}`);
-        return {};
+        return { structuralChange: true };
       }
       case "auto_retry_end": {
-        if (event.success) this.setPhase("waiting");
+        if (event.success) {
+          this.setPhase("waiting");
+          return { structuralChange: true };
+        }
         return {};
       }
       case "compaction_start": {
         this.closeAllOpenThinking();
         this.setPhase("compacting");
-        return {};
+        return { structuralChange: true };
       }
       case "compaction_end": {
         this.setPhase("waiting");
-        return {};
+        return { structuralChange: true };
       }
       default:
         return {};
@@ -6404,6 +6493,8 @@ async function createIsolatedResourceLoader(cwd, agentDir, skillsSnapshot) {
 // src/session-hub.ts
 var MAX_RUNS_PER_CONV = 20;
 var LIVE_DIFF_THROTTLE_MS = 1500;
+var DEFAULT_STREAM_COALESCE_MS = 35;
+var MAX_STREAM_WAIT_MS = 5e3;
 var SessionHub = class {
   paths = getIsolatedPaths();
   modelConfig = new ModelConfigStore(this.paths);
@@ -6424,6 +6515,8 @@ var SessionHub = class {
   runTouchedFiles = /* @__PURE__ */ new Map();
   runFullOutputs = /* @__PURE__ */ new Map();
   pendingCompactKeys = /* @__PURE__ */ new Set();
+  runWaiters = /* @__PURE__ */ new Map();
+  convWaiters = /* @__PURE__ */ new Map();
   modelService = new ModelService({
     getModelRuntime: () => this.getModelRuntime(),
     modelConfig: this.modelConfig,
@@ -6704,6 +6797,8 @@ var SessionHub = class {
       translatedMessages: 0,
       toolTrace: [],
       thinkingTrace: [],
+      streamRev: 1,
+      structureRev: 1,
       outputText: "",
       modifiedFiles: [],
       logPath
@@ -6725,6 +6820,7 @@ var SessionHub = class {
       this.activeRunsByConv.set(cid, activeSet);
     }
     activeSet.add(runId);
+    this.notifyRunUpdate(run, true);
     let session;
     let delta;
     let skillsSnapshot;
@@ -6759,6 +6855,7 @@ var SessionHub = class {
       if (hIdx !== -1) history.splice(hIdx, 1);
       if (prevLatest) this.latestRunByConv.set(cid, prevLatest);
       else this.latestRunByConv.delete(cid);
+      this.wakeWaiters(runId, cid, true);
       throw err;
     }
     run.model = session.model ? `${session.model.provider}/${session.model.id}` : run.model;
@@ -6771,6 +6868,7 @@ var SessionHub = class {
       pendingCompact: this.pendingCompactKeys.has(this.compactKey(cid, targetBranchId))
     });
     this.branchStore.recordRun(cid, targetBranchId, runId, "running");
+    this.notifyRunUpdate(run, true);
     const logStream = fs16.createWriteStream(logPath, { flags: "a" });
     const log = (line) => logStream.write(`[${(/* @__PURE__ */ new Date()).toISOString()}] ${line}
 `);
@@ -6811,6 +6909,10 @@ var SessionHub = class {
     };
     const unsub = session.subscribe((event) => {
       const traceUpdate = traceTracker.handleEvent(event);
+      let isStructural = Boolean(traceUpdate.structuralChange);
+      let hasUpdate = Boolean(
+        traceUpdate.thinkingStarted || traceUpdate.thinkingDelta || traceUpdate.structuralChange || traceUpdate.activityTouched
+      );
       if (traceUpdate.thinkingStarted) {
         lastThinkingProgressMs = Date.now();
         emitProgress("Thinking...");
@@ -6826,8 +6928,13 @@ var SessionHub = class {
         const chars = event.assistantMessageEvent.content?.length ?? 0;
         if (chars > 0) log(`THINKING_END turn=${traceTracker.currentTurn()} chars=${chars}`);
       } else if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") {
+        const wasEmpty = rawOutputAccumulator.length === 0;
         rawOutputAccumulator += event.assistantMessageEvent.delta;
         run.outputText = rawOutputAccumulator;
+        if (event.assistantMessageEvent.delta.length > 0) {
+          hasUpdate = true;
+          if (wasEmpty) isStructural = true;
+        }
       } else if (event.type === "tool_execution_start") {
         const args = event.args ?? {};
         if ((event.toolName === "edit" || event.toolName === "write") && typeof args.path === "string") {
@@ -6846,6 +6953,8 @@ var SessionHub = class {
         progressStep++;
         emitProgress(`Running ${event.toolName}: ${summarize(args, 120)}`);
         log(`TOOL_START ${event.toolName} ${preview}`);
+        hasUpdate = true;
+        isStructural = true;
       } else if (event.type === "tool_execution_end") {
         const item = run.toolTrace.find((t) => t.id === event.toolCallId);
         const resPreview = summarize(event.result, 400);
@@ -6859,6 +6968,8 @@ var SessionHub = class {
         }
         emitProgress(`Finished ${event.toolName} (${event.isError ? "error" : "ok"})`);
         log(`TOOL_END ${event.toolName} error=${event.isError} ${resPreview}`);
+        hasUpdate = true;
+        isStructural = true;
       } else if (event.type === "message_end" && event.message.role === "assistant") {
         const msg = event.message;
         run.usage = {
@@ -6875,6 +6986,11 @@ var SessionHub = class {
           contextWindow: session.model?.contextWindow,
           pendingCompact: this.pendingCompactKeys.has(this.compactKey(cid, targetBranchId))
         });
+        hasUpdate = true;
+        isStructural = true;
+      }
+      if (hasUpdate) {
+        this.notifyRunUpdate(run, isStructural);
       }
     });
     const runPromise = (async () => {
@@ -6962,6 +7078,7 @@ ${fullOutput}`);
           if (setForConv.size === 0) this.activeRunsByConv.delete(cid);
         }
         run.endedAt = (/* @__PURE__ */ new Date()).toISOString();
+        this.notifyRunUpdate(run, true);
         emitProgress(`Completed run ${runId} [${run.status}]`);
         unsub();
         logStream.end();
@@ -6983,6 +7100,135 @@ ${fullOutput}`);
     }
     await runPromise;
     return structuredClone(run);
+  }
+  wakeWaiters(runId, conversationId, structural) {
+    const runSet = this.runWaiters.get(runId);
+    if (runSet) {
+      for (const cb of [...runSet]) cb(structural);
+    }
+    const convSet = this.convWaiters.get(conversationId);
+    if (convSet) {
+      for (const cb of [...convSet]) cb(structural);
+    }
+  }
+  notifyRunUpdate(run, structural) {
+    run.streamRev = (run.streamRev ?? 0) + 1;
+    if (structural) {
+      run.structureRev = (run.structureRev ?? 0) + 1;
+    }
+    this.wakeWaiters(run.runId, run.conversationId, structural);
+  }
+  async waitForRunUpdate(conversationId, runId, opts) {
+    const waitMs = Math.max(0, Math.min(MAX_STREAM_WAIT_MS, Math.floor(opts?.waitMs ?? 0)));
+    if (waitMs <= 0 || opts?.signal?.aborted) return;
+    const cid = runId ? this.runs.get(runId)?.conversationId : this.resolveConversationId(conversationId);
+    const target = runId ? this.runs.get(runId) : cid ? this.latestRunByConv.get(cid) : void 0;
+    if (target) {
+      if (target.status !== "running") return;
+      if (opts?.sinceRev !== void 0 && (target.streamRev ?? 0) > opts.sinceRev) return;
+    } else if (runId || !cid) {
+      return;
+    }
+    const coalesceMs = Math.max(0, Math.min(200, Math.floor(opts?.coalesceMs ?? DEFAULT_STREAM_COALESCE_MS)));
+    await new Promise((resolve) => {
+      let settled = false;
+      let timeoutTimer;
+      let coalesceTimer;
+      const waiterMap = target ? this.runWaiters : this.convWaiters;
+      const waiterKey = target ? target.runId : cid;
+      const cleanup = () => {
+        if (settled) return;
+        settled = true;
+        if (timeoutTimer !== void 0) clearTimeout(timeoutTimer);
+        if (coalesceTimer !== void 0) clearTimeout(coalesceTimer);
+        const set2 = waiterMap.get(waiterKey);
+        if (set2) {
+          set2.delete(onNotify);
+          if (set2.size === 0) waiterMap.delete(waiterKey);
+        }
+        opts?.signal?.removeEventListener("abort", onAbort);
+        resolve();
+      };
+      const onAbort = () => cleanup();
+      const onNotify = (structural) => {
+        if (settled) return;
+        if (structural || coalesceMs <= 0) {
+          cleanup();
+          return;
+        }
+        if (coalesceTimer === void 0) {
+          coalesceTimer = setTimeout(cleanup, coalesceMs);
+        }
+      };
+      let set = waiterMap.get(waiterKey);
+      if (!set) {
+        set = /* @__PURE__ */ new Set();
+        waiterMap.set(waiterKey, set);
+      }
+      set.add(onNotify);
+      opts?.signal?.addEventListener("abort", onAbort, { once: true });
+      timeoutTimer = setTimeout(cleanup, waitMs);
+    });
+  }
+  getStatusDelta(conversationId, runId, opts) {
+    if (opts?.sinceRev === void 0 || opts?.sinceStructureRev === void 0) return void 0;
+    const r = runId ? this.runs.get(runId) : this.latestRunByConv.get(this.resolveConversationId(conversationId));
+    if (!r || r.status !== "running") return void 0;
+    const streamRev = r.streamRev ?? 0;
+    const structureRev = r.structureRev ?? 0;
+    if (structureRev !== opts.sinceStructureRev) return void 0;
+    if (streamRev === opts.sinceRev) {
+      return {
+        delta: true,
+        unchanged: true,
+        runId: r.runId,
+        conversationId: r.conversationId,
+        status: r.status,
+        streamRev,
+        structureRev
+      };
+    }
+    let thinkingDelta;
+    const activeThinking = r.thinkingTrace?.find((item) => item.status === "streaming");
+    if (activeThinking) {
+      if (opts.thinkingId !== activeThinking.id || typeof opts.thinkingChars !== "number") {
+        return void 0;
+      }
+      if (opts.thinkingChars > activeThinking.totalChars) return void 0;
+      const deltaLen = activeThinking.totalChars - opts.thinkingChars;
+      if (deltaLen > activeThinking.text.length) return void 0;
+      if (deltaLen > 0) {
+        thinkingDelta = {
+          id: activeThinking.id,
+          append: activeThinking.text.slice(activeThinking.text.length - deltaLen),
+          totalChars: activeThinking.totalChars,
+          ...activeThinking.truncated ? { truncated: true } : {},
+          updatedAt: activeThinking.updatedAt
+        };
+      }
+    } else if (opts.thinkingId) {
+      return void 0;
+    }
+    let outputDelta;
+    const prevOutputChars = opts.outputChars ?? 0;
+    if (r.outputText.length < prevOutputChars) return void 0;
+    if (r.outputText.length > prevOutputChars) {
+      outputDelta = {
+        append: r.outputText.slice(prevOutputChars),
+        totalChars: r.outputText.length
+      };
+    }
+    return {
+      delta: true,
+      runId: r.runId,
+      conversationId: r.conversationId,
+      status: r.status,
+      streamRev,
+      structureRev,
+      ...thinkingDelta ? { thinkingDelta } : {},
+      ...outputDelta ? { outputDelta } : {},
+      ...r.liveActivity?.updatedAt ? { liveActivityUpdatedAt: r.liveActivity.updatedAt } : {}
+    };
   }
   getConversationRuns(conversationId) {
     const cid = this.resolveConversationId(conversationId);
@@ -7083,6 +7329,7 @@ ${fullOutput}`);
     const { cid, run, entry } = this.resolveTargetRunOrSession(conversationId, runId);
     if (run && run.status === "running") {
       run.status = "aborted";
+      this.notifyRunUpdate(run, true);
     }
     if (!entry) {
       return { conversationId: cid, runId: run?.runId, aborted: false };
@@ -7462,6 +7709,14 @@ ${fullOutput}`);
     return false;
   }
   disposeAll() {
+    for (const set of this.runWaiters.values()) {
+      for (const cb of [...set]) cb(true);
+    }
+    this.runWaiters.clear();
+    for (const set of this.convWaiters.values()) {
+      for (const cb of [...set]) cb(true);
+    }
+    this.convWaiters.clear();
     for (const entry of this.managed.values()) {
       entry.session.dispose();
     }

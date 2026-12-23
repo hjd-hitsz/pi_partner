@@ -91,7 +91,7 @@ function startMockOpenAIServer() {
 						},
 					],
 				});
-				const reasonTimer = setTimeout(() => {
+				const reasonTimer1 = setTimeout(() => {
 					if (res.writableEnded) return;
 					sendChunk({
 						id: "chatcmpl-reason-1",
@@ -105,6 +105,9 @@ function startMockOpenAIServer() {
 							},
 						],
 					});
+				}, 90);
+				const reasonTimer2 = setTimeout(() => {
+					if (res.writableEnded) return;
 					sendChunk({
 						id: "chatcmpl-reason-1",
 						object: "chat.completion.chunk",
@@ -140,9 +143,10 @@ function startMockOpenAIServer() {
 						res.write("data: [DONE]\n\n");
 						res.end();
 					}
-				}, 180);
+				}, 240);
 				res.on("close", () => {
-					clearTimeout(reasonTimer);
+					clearTimeout(reasonTimer1);
+					clearTimeout(reasonTimer2);
 				});
 				return;
 			}
@@ -1467,7 +1471,7 @@ describe("Pi Partner real Pi SDK & MCP stdio integration", () => {
 		}
 	}, 20_000);
 
-	it("streams real-time chain-of-thought thinkingTrace and liveActivity through Pi SDK and MCP tools", async () => {
+	it("streams real-time chain-of-thought thinkingTrace and incremental deltas through Pi SDK and SessionHub", async () => {
 		const reasonDataDir = path.join(tempRoot, "data-reasoning");
 		fs.mkdirSync(reasonDataDir, { recursive: true });
 		const prevDataDir = process.env.PI_PARTNER_DATA_DIR;
@@ -1483,26 +1487,52 @@ describe("Pi Partner real Pi SDK & MCP stdio integration", () => {
 				task: "[REASONING_RUN] Analyze workspace and write file",
 			});
 
-			// Poll live status while Turn 1 reasoning_content is mid-stream
-			let sawLiveThinking = false;
-			let liveSnapshotText = "";
-			for (let i = 0; i < 40; i++) {
+			// Wait for Turn 1 chunk 1 via event-driven waitForRunUpdate (no sleep loop)
+			let firstSnapshot: ReturnType<SessionHub["getStatus"]>;
+			for (let i = 0; i < 20; i++) {
 				const st = hub.getStatus("conv-reasoning-1");
 				if (
 					st?.status === "running" &&
 					st.liveActivity?.phase === "thinking" &&
 					st.thinkingTrace?.some((item) => item.status === "streaming" && item.text.includes("Analyzing workspace files"))
 				) {
-					sawLiveThinking = true;
-					liveSnapshotText = st.thinkingTrace[0].text;
+					firstSnapshot = st;
 					break;
 				}
-				await new Promise((r) => setTimeout(r, 15));
+				await hub.waitForRunUpdate("conv-reasoning-1", st?.runId, {
+					sinceRev: st?.streamRev,
+					waitMs: 500,
+					coalesceMs: 0,
+				});
 			}
 
+			expect(firstSnapshot).toBeDefined();
+			const activeThink = firstSnapshot!.thinkingTrace!.find((item) => item.status === "streaming")!;
+			// Ensure first chunk from shared mutable partial was NOT duplicated
+			expect(activeThink.text).toBe("Analyzing workspace files... ");
+			expect(activeThink.totalChars).toBe("Analyzing workspace files... ".length);
+
+			// Wait for the next event-driven update on the same run and verify delta streaming works
+			await hub.waitForRunUpdate("conv-reasoning-1", firstSnapshot!.runId, {
+				sinceRev: firstSnapshot!.streamRev,
+				waitMs: 1500,
+				coalesceMs: 0,
+			});
+			const delta = hub.getStatusDelta("conv-reasoning-1", firstSnapshot!.runId, {
+				sinceRev: firstSnapshot!.streamRev,
+				sinceStructureRev: firstSnapshot!.structureRev,
+				thinkingId: activeThink.id,
+				thinkingChars: activeThink.totalChars,
+				outputChars: firstSnapshot!.outputText.length,
+			});
+			expect(delta).toBeDefined();
+			expect(delta!.delta).toBe(true);
+			expect(delta!.thinkingDelta?.append).toBe("Ready to write created-by-pi.txt.");
+			expect(delta!.thinkingDelta?.totalChars).toBe(
+				"Analyzing workspace files... Ready to write created-by-pi.txt.".length,
+			);
+
 			const completed = await execPromise;
-			expect(sawLiveThinking).toBe(true);
-			expect(liveSnapshotText).toContain("Analyzing workspace files");
 			expect(completed.status).toBe("completed");
 			expect(completed.liveActivity).toBeUndefined();
 			expect(completed.thinkingTrace).toHaveLength(2);
@@ -1510,13 +1540,12 @@ describe("Pi Partner real Pi SDK & MCP stdio integration", () => {
 				status: "done",
 				turn: 1,
 			});
-			expect(completed.thinkingTrace![0].text).toContain("Analyzing workspace files...");
-			expect(completed.thinkingTrace![0].text).toContain("Ready to write created-by-pi.txt.");
+			expect(completed.thinkingTrace![0].text).toBe("Analyzing workspace files... Ready to write created-by-pi.txt.");
 			expect(completed.thinkingTrace![1]).toMatchObject({
 				status: "done",
 				turn: 2,
 			});
-			expect(completed.thinkingTrace![1].text).toContain("Confirmed write succeeded");
+			expect(completed.thinkingTrace![1].text).toBe("Confirmed write succeeded, replying concisely.");
 			expect(completed.toolTrace).toHaveLength(1);
 			expect(completed.thinkingTrace![0].seq).toBeLessThan(completed.toolTrace[0].seq!);
 			expect(completed.toolTrace[0].seq!).toBeLessThan(completed.thinkingTrace![1].seq);

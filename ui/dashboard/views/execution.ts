@@ -179,6 +179,8 @@ export function renderExecutionBody(s: DashboardState): string {
 			copied: copiedKey === "task",
 			copyBtnId: "copy-task-btn",
 			mdId: "run-task-md",
+			toggleBtnId: "task-toggle-btn",
+			open: s.taskPanelOpen,
 			lang,
 		})}
 

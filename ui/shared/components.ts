@@ -404,6 +404,8 @@ export function renderThinkingCard(params: {
 	const heartbeatAge = formatHeartbeatAge(item.updatedAt, lang);
 	const canCopy = Boolean(item.text.trim() && !item.redacted);
 
+	const hasText = Boolean(item.text);
+
 	return `
 		<div class="step-node">
 			<span class="step-dot ${dotClass}" aria-hidden="true"></span>
@@ -413,10 +415,10 @@ export function renderThinkingCard(params: {
 						<span class="step-icon-pill is-thinking">${icons.sparkles()}</span>
 						<span class="thinking-label">${esc(titleText)}</span>
 						${isStreaming ? `<span class="live-dots" aria-hidden="true"><span></span><span></span><span></span></span>` : ""}
-						${preview ? `<span class="thinking-preview truncate" title="${esc(preview)}">${esc(preview)}</span>` : ""}
+						<span class="thinking-preview truncate" title="${esc(preview)}"${preview ? "" : " hidden"}>${esc(preview)}</span>
 					</span>
 					<span class="step-summary-right">
-						${showChars ? `<span class="thinking-chars num">${esc(formatCompactNumber(item.totalChars))}</span>` : ""}
+						<span class="thinking-chars num"${showChars ? "" : " hidden"}>${showChars ? esc(formatCompactNumber(item.totalChars)) : ""}</span>
 						${
 							duration
 								? `<span class="step-duration num${isStreaming ? " live-elapsed" : ""}"${isStreaming ? ` data-live-since="${esc(item.startedAt)}"` : ""}>${esc(duration)}</span>`
@@ -428,14 +430,10 @@ export function renderThinkingCard(params: {
 				<div class="thinking-body">
 					${
 						item.truncated
-							? `<div class="thinking-trunc-note num">${esc(t(lang, "run.thinkingTruncated", { total: formatCompactNumber(item.totalChars) }))}</div>`
+							? `<div class="thinking-trunc-note num" data-thinking-trunc-id="${esc(item.id)}">${esc(t(lang, "run.thinkingTruncated", { total: formatCompactNumber(item.totalChars) }))}</div>`
 							: ""
 					}
-					<pre class="thinking-stream ${isStreaming ? "is-streaming" : "is-done"}" data-thinking-stream-id="${esc(item.id)}" data-streaming="${isStreaming}" tabindex="0" role="region" aria-label="${esc(t(lang, "run.thinkingRegionAria"))}">${
-						item.text
-							? `${esc(item.text)}${isStreaming ? `<span class="thinking-cursor" aria-hidden="true"></span>` : ""}`
-							: `<span class="thinking-placeholder">${esc(t(lang, "run.thinkingPlaceholder"))}</span>${isStreaming ? `<span class="thinking-cursor" aria-hidden="true"></span>` : ""}`
-					}</pre>
+					<pre class="thinking-stream ${isStreaming ? "is-streaming" : "is-done"}" data-thinking-stream-id="${esc(item.id)}" data-streaming="${isStreaming}" tabindex="0" role="region" aria-label="${esc(t(lang, "run.thinkingRegionAria"))}"><span class="thinking-text">${esc(item.text)}</span>${hasText ? "" : `<span class="thinking-placeholder">${esc(t(lang, "run.thinkingPlaceholder"))}</span>`}${isStreaming ? `<span class="thinking-cursor" aria-hidden="true"></span>` : ""}</pre>
 					<div class="thinking-foot">
 						<div class="thinking-foot-left num">
 							${
@@ -447,9 +445,9 @@ export function renderThinkingCard(params: {
 							}
 						</div>
 						${
-							canCopy
-								? `<button type="button" class="btn btn-xs thinking-copy-btn" data-copy-thinking-id="${esc(item.id)}">${copied ? icons.check() : icons.copy()}<span>${esc(t(lang, copied ? "run.copied" : "run.copy"))}</span></button>`
-								: ""
+							item.redacted
+								? ""
+								: `<button type="button" class="btn btn-xs thinking-copy-btn" data-copy-thinking-id="${esc(item.id)}"${canCopy ? "" : " hidden"}>${copied ? icons.check() : icons.copy()}<span>${esc(t(lang, copied ? "run.copied" : "run.copy"))}</span></button>`
 						}
 					</div>
 				</div>
@@ -567,22 +565,43 @@ export function renderErrorPanel(error: string, lang: Lang): string {
 	`;
 }
 
+export function extractTaskPreview(task: string): string {
+	const lines = task
+		.split(/\r?\n/)
+		.map((l) => l.trim())
+		.filter(Boolean);
+	if (!lines.length) return "";
+	const cleaned = lines[0]
+		.replace(/^[#>*\-\d.)\s]+/, "")
+		.replace(/`([^`]+)`/g, "$1")
+		.replace(/\*\*([^*]+)\*\*/g, "$1")
+		.trim() || lines[0];
+	return cleaned.length > 140 ? `${cleaned.slice(0, 140)}…` : cleaned;
+}
+
 export function renderTaskPanel(params: {
 	task: string;
 	copied: boolean;
 	copyBtnId: string;
 	mdId: string;
 	lang: Lang;
+	open?: boolean;
+	toggleBtnId?: string;
 }): string {
-	const { task, copied, copyBtnId, mdId, lang } = params;
+	const { task, copied, copyBtnId, mdId, lang, open = false, toggleBtnId = `${mdId}-toggle` } = params;
 	if (!task.trim()) return "";
+	const preview = extractTaskPreview(task);
 	return `
-		<section class="result-panel">
-			<div class="result-panel-head">
-				<span class="section-title">${icons.fileText()}<span>${esc(t(lang, "run.input"))}</span></span>
-				<button type="button" id="${esc(copyBtnId)}" class="btn btn-xs">${copied ? icons.check() : icons.copy()}<span>${esc(t(lang, copied ? "run.copied" : "run.copy"))}</span></button>
+		<section class="result-panel task-panel${open ? " is-open" : ""}" data-task-panel>
+			<div class="result-panel-head task-panel-head">
+				<button type="button" id="${esc(toggleBtnId)}" class="task-toggle-btn" aria-expanded="${open}" aria-controls="${esc(mdId)}">
+					<span class="disclosure-chevron" aria-hidden="true">${icons.chevronRight()}</span>
+					<span class="section-title">${icons.fileText()}<span>${esc(t(lang, "run.input"))}</span></span>
+					${preview ? `<span class="task-preview truncate" title="${esc(preview)}">${esc(preview)}</span>` : ""}
+				</button>
+				<button type="button" id="${esc(copyBtnId)}" class="btn btn-xs task-copy-btn">${copied ? icons.check() : icons.copy()}<span>${esc(t(lang, copied ? "run.copied" : "run.copy"))}</span></button>
 			</div>
-			<div id="${esc(mdId)}" class="md-region" tabindex="0" role="region" aria-label="${esc(t(lang, "run.inputRegionAria"))}">${renderMarkdown(task)}</div>
+			<div id="${esc(mdId)}" class="md-region" tabindex="0" role="region" aria-label="${esc(t(lang, "run.inputRegionAria"))}"${open ? "" : " hidden"}>${renderMarkdown(task)}</div>
 		</section>
 	`;
 }

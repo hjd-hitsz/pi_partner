@@ -137,9 +137,64 @@ export function registerExecutionTools(server: McpServer, hub: SessionHub): void
 				includeDiff: z.boolean().optional().describe("Include live net-delta patch content"),
 				diffFile: z.string().optional().describe("Fetch detailed patch for a single relative file path"),
 				includeRuns: z.boolean().optional().describe("Include recent runs list for the conversation"),
+				sinceRev: z.number().int().min(0).optional().describe("Internal UI stream revision cursor"),
+				sinceStructureRev: z.number().int().min(0).optional().describe("Internal UI structural revision cursor"),
+				waitMs: z.number().int().min(0).max(5000).optional().describe("Internal UI long-poll wait budget in milliseconds"),
+				deltaOnly: z.boolean().optional().describe("Internal UI mode returning incremental thinking/output deltas when structure is unchanged"),
+				thinkingId: z.string().optional().describe("Internal UI active streaming thinking block ID"),
+				thinkingChars: z.number().int().min(0).optional().describe("Internal UI received char count for active thinking block"),
+				outputChars: z.number().int().min(0).optional().describe("Internal UI received char count for live outputText"),
 			},
 		},
-		async ({ conversationId, runId, offset, limit, includeDiff, diffFile, includeRuns }) => {
+		async (
+			{
+				conversationId,
+				runId,
+				offset,
+				limit,
+				includeDiff,
+				diffFile,
+				includeRuns,
+				sinceRev,
+				sinceStructureRev,
+				waitMs,
+				deltaOnly,
+				thinkingId,
+				thinkingChars,
+				outputChars,
+			},
+			extra,
+		) => {
+			if (waitMs && waitMs > 0) {
+				await hub.waitForRunUpdate(conversationId, runId, {
+					sinceRev,
+					waitMs,
+					signal: extra.signal,
+				});
+			}
+
+			if (
+				deltaOnly &&
+				!includeDiff &&
+				!diffFile &&
+				offset === undefined &&
+				limit === undefined
+			) {
+				const delta = hub.getStatusDelta(conversationId, runId, {
+					sinceRev,
+					sinceStructureRev,
+					thinkingId,
+					thinkingChars,
+					outputChars,
+				});
+				if (delta) {
+					return {
+						content: [{ type: "text", text: "" }],
+						structuredContent: delta as unknown as Record<string, unknown>,
+					};
+				}
+			}
+
 			const run = hub.getStatus(conversationId, runId, {
 				offset,
 				limit,

@@ -124,7 +124,7 @@ export interface StreamScrollSnapshot {
 
 const STICKY_BOTTOM_THRESHOLD_PX = 24;
 
-function isNearBottom(el: HTMLElement): boolean {
+export function isNearBottom(el: HTMLElement): boolean {
 	return el.scrollHeight - el.scrollTop - el.clientHeight <= STICKY_BOTTOM_THRESHOLD_PX;
 }
 

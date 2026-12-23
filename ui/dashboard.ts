@@ -38,11 +38,16 @@ import {
 } from "./shared/dom.js";
 import { bindImeInput, createImeGuard } from "./shared/ime.js";
 import { createLanguageSyncController } from "./shared/lang-sync.js";
+import {
+	applyRunStreamDeltaToRun,
+	createLiveRunStreamController,
+	createSmoothTextStreamer,
+	shouldAcceptIncomingRunSnapshot,
+} from "./shared/live-stream.js";
 
 declare const __PI_PARTNER_VERSION__: string;
 
-const LIVE_POLL_INTERVAL_MS = 800;
-const INSPECT_EVERY_N_TICKS = 5;
+const BACKGROUND_SYNC_INTERVAL_MS = 4000;
 
 const root = document.getElementById("app")!;
 const app = new App({ name: "pi-partner-dashboard", version: __PI_PARTNER_VERSION__ });
@@ -53,6 +58,7 @@ const searchIme = createImeGuard();
 const forkIme = createImeGuard();
 
 let shellMounted = false;
+let appConnected = false;
 let slotTopbar!: HTMLElement;
 let slotSidebar!: HTMLElement;
 let slotChrome!: HTMLElement;
@@ -91,7 +97,12 @@ let lastAbortBtnKey = "";
 let lastSteerSubmitKey = "";
 let lastLiveLogKey = "";
 let lastLiveBodyHtml = "";
-let livePollTick = 0;
+let lastLiveStructureKey = "";
+let lastTopbarHtml = "";
+let lastSidebarHtml = "";
+let lastChromeHtml = "";
+let lastTabsHtml = "";
+let lastStreamRunId: string | undefined;
 let lastModelsTitleLang = "";
 let lastBranchesHeadLang = "";
 let lastForkSubmitKey = "";
@@ -138,7 +149,80 @@ function setLanguage(next: Lang) {
 	langSync.selectLanguage(next);
 }
 
-const actions = createDashboardActions({ app, state, render, toast, langSync });
+const textStreamer = createSmoothTextStreamer({
+	getRoot: () => slotLiveBody,
+	getOutputPreId: () => "run-output-pre",
+	getLang: () => state.lang,
+});
+
+const liveStream = createLiveRunStreamController({
+	app,
+	getTarget: () => {
+		const run = state.activeRun;
+		if (!run || run.status !== "running") return null;
+		return {
+			conversationId: state.selectedCid ?? run.conversationId,
+			runId: run.runId,
+			run,
+			includeRuns: true,
+		};
+	},
+	onDelta: (delta) => {
+		const run = state.activeRun;
+		if (!run || run.runId !== delta.runId) return false;
+		const applied = applyRunStreamDeltaToRun(run, delta);
+		if (!applied) return false;
+		if (applied.thinking) textStreamer.enqueueThinking(applied.thinking);
+		if (applied.output) textStreamer.enqueueOutput(applied.output.append);
+		return true;
+	},
+	onSnapshot: (nextRun, runs) => {
+		if (state.selectedRunId && nextRun.runId !== state.selectedRunId) return;
+		if (runs) state.runs = runs;
+		if (!shouldAcceptIncomingRunSnapshot(state.activeRun, nextRun)) return;
+		if (state.activeRun?.runId !== nextRun.runId) {
+			state.taskPanelOpen = false;
+		}
+		state.activeRun = nextRun;
+		state.liveSnapshotRev += 1;
+		state.selectedRunId = nextRun.runId;
+		if (
+			nextRun.contextUsage &&
+			(!state.contextUsage || nextRun.contextUsage.updatedAt >= state.contextUsage.updatedAt)
+		) {
+			state.contextUsage = nextRun.contextUsage;
+		}
+		render();
+	},
+	onTerminal: () => {
+		void actions.refreshAll().catch(() => {});
+	},
+});
+
+function syncLiveStream() {
+	if (!appConnected) return;
+	const run = state.activeRun;
+	if (run && run.status === "running") {
+		if (lastStreamRunId !== run.runId) {
+			lastStreamRunId = run.runId;
+			liveStream.restart();
+		} else {
+			liveStream.ensureRunning();
+		}
+	} else {
+		lastStreamRunId = undefined;
+		liveStream.stop();
+	}
+}
+
+const actions = createDashboardActions({
+	app,
+	state,
+	render,
+	toast,
+	langSync,
+	onRunTargetChanged: syncLiveStream,
+});
 
 function renderTabsHtml(): string {
 	const pendingCount = state.inspectData?.pendingPreview.length ?? 0;
@@ -471,6 +555,29 @@ function syncModelsSearchCard(): void {
 	}
 }
 
+function computeLiveStructureKey(): string {
+	const r = state.activeRun;
+	if (!r) return "";
+	return JSON.stringify([
+		state.lang,
+		r.runId,
+		r.status,
+		r.structureRev ?? -1,
+		state.liveSnapshotRev,
+		state.copiedKey,
+		state.filesListOpen,
+		[...state.openDiffFiles].sort(),
+		[...state.loadingDiffFiles].sort(),
+		Object.keys(state.diffCache[r.runId] ?? {}).sort(),
+		state.loadingFullOutputRunId,
+		state.fullOutputByRun[r.runId] !== undefined,
+		state.busyAction,
+		r.diffSummary?.filesCount ?? 0,
+		r.modifiedFiles.length,
+		state.runs.map((item) => `${item.runId}:${item.status}`).join(","),
+	]);
+}
+
 function render() {
 	mountShell();
 	applyDocumentLang(state.lang, "page.dashboardTitle");
@@ -480,43 +587,79 @@ function render() {
 	const streamScrollSnap = captureStreamScrolls(slotLiveBody, "run-output-pre");
 	const prevScrollY = window.scrollY;
 
-	slotTopbar.innerHTML = renderTopbarInner(state);
+	const nextTopbarHtml = renderTopbarInner(state);
+	const topbarChanged = nextTopbarHtml !== lastTopbarHtml;
+	if (topbarChanged) {
+		slotTopbar.innerHTML = nextTopbarHtml;
+		lastTopbarHtml = nextTopbarHtml;
+	}
+
 	const sidebarAria = t(state.lang, "sessions.title");
 	if (slotSidebar.getAttribute("aria-label") !== sidebarAria) {
 		slotSidebar.setAttribute("aria-label", sidebarAria);
 	}
-	slotSidebar.innerHTML = renderSidebarInner(state);
-	slotChrome.innerHTML = [
+	const nextSidebarHtml = renderSidebarInner(state);
+	const sidebarChanged = nextSidebarHtml !== lastSidebarHtml;
+	if (sidebarChanged) {
+		slotSidebar.innerHTML = nextSidebarHtml;
+		lastSidebarHtml = nextSidebarHtml;
+	}
+
+	const nextChromeHtml = [
 		renderSessionsPopover(state),
 		renderUpdateDrawer(state),
 		renderResetConfirmBar(state),
 		renderContextControlStrip(state),
 		renderPolicyDrawer(state),
 	].join("");
+	const chromeChanged = nextChromeHtml !== lastChromeHtml;
+	if (chromeChanged) {
+		slotChrome.innerHTML = nextChromeHtml;
+		lastChromeHtml = nextChromeHtml;
+	}
 
 	const tabsAria = t(state.lang, "tabs.ariaLabel");
 	if (tablistEl.getAttribute("aria-label") !== tabsAria) {
 		tablistEl.setAttribute("aria-label", tabsAria);
 	}
-	tablistEl.innerHTML = renderTabsHtml();
+	const nextTabsHtml = renderTabsHtml();
+	const tabsChanged = nextTabsHtml !== lastTabsHtml;
+	if (tabsChanged) {
+		tablistEl.innerHTML = nextTabsHtml;
+		lastTabsHtml = nextTabsHtml;
+	}
 
 	panelLive.hidden = state.tab !== "live";
 	panelContext.hidden = state.tab !== "context";
 	panelModels.hidden = state.tab !== "models";
 
 	const bindDeps = { state, render, actions, setLanguage };
-	bindTopbarEvents(bindDeps);
-	bindPolicyEvents(bindDeps);
-	bindTabButtons(bindDeps);
+	if (topbarChanged || sidebarChanged || chromeChanged) {
+		bindTopbarEvents(bindDeps);
+	}
+	if (chromeChanged) {
+		bindPolicyEvents(bindDeps);
+	}
+	if (tabsChanged) {
+		bindTabButtons(bindDeps);
+	}
 
 	let liveBodyUpdated = false;
 	if (state.tab === "live") {
-		const nextLiveHtml = renderExecutionBody(state);
-		if (nextLiveHtml !== lastLiveBodyHtml) {
-			slotLiveBody.innerHTML = nextLiveHtml;
-			lastLiveBodyHtml = nextLiveHtml;
-			liveBodyUpdated = true;
-			bindExecutionBodyEvents(bindDeps);
+		const useStructureKey = Boolean(
+			state.activeRun?.status === "running" && typeof state.activeRun.structureRev === "number",
+		);
+		const nextStructureKey = useStructureKey ? computeLiveStructureKey() : "";
+		if (!useStructureKey || nextStructureKey !== lastLiveStructureKey) {
+			const nextLiveHtml = renderExecutionBody(state);
+			if (useStructureKey || nextLiveHtml !== lastLiveBodyHtml) {
+				textStreamer.clear();
+				slotLiveBody.innerHTML = nextLiveHtml;
+				lastLiveBodyHtml = nextLiveHtml;
+				lastLiveStructureKey = nextStructureKey;
+				liveBodyUpdated = true;
+				bindExecutionBodyEvents(bindDeps);
+			}
 		}
 		syncComposer();
 	} else if (state.tab === "context") {
@@ -542,6 +685,7 @@ function render() {
 	if (state.tab === "models" && prevScrollY > 0) {
 		window.scrollTo(0, prevScrollY);
 	}
+	syncLiveStream();
 }
 
 app.onhostcontextchanged = applyHostTheme;
@@ -578,7 +722,10 @@ app.ontoolresult = (result) => {
 	if ("active" in sc && sc.active) {
 		const incomingRun = sc.active as RunState;
 		const isNewRunning = incomingRun.status === "running" && incomingRun.runId !== prevRunId;
-		state.activeRun = incomingRun;
+		if (shouldAcceptIncomingRunSnapshot(state.activeRun, incomingRun)) {
+			state.activeRun = incomingRun;
+			state.liveSnapshotRev += 1;
+		}
 		state.selectedRunId = incomingRun.runId;
 		state.selectedCid = incomingRun.conversationId;
 		if (incomingRun.contextUsage && !sc.contextUsage) {
@@ -586,6 +733,7 @@ app.ontoolresult = (result) => {
 		}
 		if (isNewRunning || (!state.initialLoaded && incomingRun.status === "running")) {
 			state.tab = "live";
+			state.taskPanelOpen = false;
 			state.openToolIds.clear();
 			state.openThinkingIds.clear();
 			state.closedThinkingIds.clear();
@@ -656,6 +804,7 @@ void (async () => {
 	mountShell();
 	render();
 	await app.connect();
+	appConnected = true;
 	applyHostTheme(app.getHostContext());
 	await langSync.onConnected();
 	try {
@@ -664,16 +813,18 @@ void (async () => {
 		state.initialLoaded = true;
 		toast.show("err", t(state.lang, "toast.error", { message: err instanceof Error ? err.message : String(err) }));
 	}
+	syncLiveStream();
 	void actions.checkUpdate(false, true);
 	window.setInterval(() => {
-		if (!hasRunningRun()) {
-			livePollTick = 0;
+		if (!hasRunningRun()) return;
+		if (state.activeRun?.status === "running") {
+			if (state.tab === "context") {
+				void actions.loadInspect().then(() => render()).catch(() => {});
+			}
 			return;
 		}
-		livePollTick += 1;
-		const shouldInspect = state.tab === "context" || livePollTick % INSPECT_EVERY_N_TICKS === 0;
-		void actions.refreshCurrent({ skipInspect: !shouldInspect });
-	}, LIVE_POLL_INTERVAL_MS);
+		void actions.refreshCurrent({ skipInspect: state.tab !== "context" });
+	}, BACKGROUND_SYNC_INTERVAL_MS);
 	window.setInterval(() => {
 		if (hasRunningRun() && state.activeRun?.status === "running") {
 			tickLiveIndicators(root, state.activeRun, state.lang);

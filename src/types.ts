@@ -159,6 +159,8 @@ export interface RunState {
 	toolTrace: ToolTraceItem[];
 	thinkingTrace?: ThinkingTraceItem[];
 	liveActivity?: RunLiveActivity;
+	streamRev?: number;
+	structureRev?: number;
 	outputText: string;
 	outputTotalChars?: number;
 	outputTruncated?: boolean;
@@ -170,6 +172,28 @@ export interface RunState {
 	compactedAfterRun?: boolean;
 	error?: string;
 	logPath: string;
+}
+
+export interface RunStreamDelta {
+	delta: true;
+	unchanged?: boolean;
+	runId: string;
+	conversationId: string;
+	status: RunState["status"];
+	streamRev: number;
+	structureRev: number;
+	thinkingDelta?: {
+		id: string;
+		append: string;
+		totalChars: number;
+		truncated?: boolean;
+		updatedAt: string;
+	};
+	outputDelta?: {
+		append: string;
+		totalChars: number;
+	};
+	liveActivityUpdatedAt?: string;
 }
 
 export type ThinkingLevelValue = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";

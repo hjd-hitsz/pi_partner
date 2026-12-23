@@ -77,6 +77,8 @@ export interface DashboardState {
 	moreMenuOpen: boolean;
 	policyDrawerOpen: boolean;
 	filesListOpen: boolean;
+	taskPanelOpen: boolean;
+	liveSnapshotRev: number;
 
 	draftDefaultModel: string;
 	draftDefaultThinking: ThinkingLevelValue;
@@ -146,6 +148,8 @@ export function createDashboardState(version: string): DashboardState {
 		moreMenuOpen: false,
 		policyDrawerOpen: false,
 		filesListOpen: false,
+		taskPanelOpen: false,
+		liveSnapshotRev: 0,
 
 		draftDefaultModel: "",
 		draftDefaultThinking: "medium",

@@ -395,6 +395,61 @@
 	color: var(--err);
 }
 
+.task-panel-head {
+	padding: 4px 10px 4px 6px;
+	min-height: 38px;
+}
+
+.task-panel:not(.is-open) > .task-panel-head {
+	border-bottom: 0;
+}
+
+.task-toggle-btn {
+	flex: 1 1 auto;
+	min-width: 0;
+	display: flex;
+	align-items: center;
+	gap: 7px;
+	padding: 4px 6px;
+	border: 0;
+	border-radius: var(--radius-sm);
+	background: transparent;
+	color: var(--fg);
+	text-align: left;
+	transition: background-color 0.14s ease;
+}
+
+.task-toggle-btn:hover {
+	background: var(--surface-elevated);
+}
+
+.task-toggle-btn .section-title {
+	flex-shrink: 0;
+}
+
+.task-panel.is-open .disclosure-chevron {
+	transform: rotate(90deg);
+}
+
+.task-preview {
+	font-size: 12px;
+	font-weight: 400;
+	color: var(--fg-muted);
+}
+
+.task-panel.is-open .task-preview {
+	display: none;
+}
+
+.task-copy-btn {
+	flex-shrink: 0;
+}
+
+.task-panel > .md-region {
+	max-height: 420px;
+	overflow: auto;
+}
+
 .code-pre {
 	margin: 0;
 	padding: 12px;

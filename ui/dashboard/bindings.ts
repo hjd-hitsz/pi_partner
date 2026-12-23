@@ -283,6 +283,17 @@ export function bindExecutionBodyEvents({ state, actions }: BindDeps): void {
 		};
 	}
 
+	const taskToggleBtn = document.getElementById("task-toggle-btn") as HTMLButtonElement | null;
+	if (taskToggleBtn) {
+		taskToggleBtn.onclick = () => {
+			state.taskPanelOpen = !state.taskPanelOpen;
+			taskToggleBtn.setAttribute("aria-expanded", String(state.taskPanelOpen));
+			taskToggleBtn.closest("[data-task-panel]")?.classList.toggle("is-open", state.taskPanelOpen);
+			const taskBody = document.getElementById("run-task-md");
+			if (taskBody) taskBody.hidden = !state.taskPanelOpen;
+		};
+	}
+
 	const copyTaskBtn = document.getElementById("copy-task-btn");
 	if (copyTaskBtn && state.activeRun?.task) {
 		copyTaskBtn.onclick = () => void actions.copyWithFeedback(state.activeRun!.task, "task");
@@ -306,7 +317,10 @@ export function bindExecutionBodyEvents({ state, actions }: BindDeps): void {
 	});
 
 	document.querySelectorAll<HTMLDetailsElement>(".step-card[data-tool-id]").forEach((el) => {
+		let lastOpen = el.open;
 		el.ontoggle = () => {
+			if (el.open === lastOpen) return;
+			lastOpen = el.open;
 			const id = el.dataset.toolId;
 			if (!id) return;
 			if (el.open) state.openToolIds.add(id);
@@ -315,14 +329,16 @@ export function bindExecutionBodyEvents({ state, actions }: BindDeps): void {
 	});
 
 	document.querySelectorAll<HTMLDetailsElement>(".thinking-card[data-thinking-id]").forEach((el) => {
+		let lastOpen = el.open;
 		el.ontoggle = () => {
+			if (el.open === lastOpen) return;
+			lastOpen = el.open;
 			const id = el.dataset.thinkingId;
 			if (!id) return;
 			const isStreaming = el.dataset.thinkingStatus === "streaming";
 			if (isStreaming) {
 				if (el.open) {
 					state.closedThinkingIds.delete(id);
-					state.openThinkingIds.add(id);
 				} else {
 					state.closedThinkingIds.add(id);
 					state.openThinkingIds.delete(id);

@@ -13,6 +13,7 @@ import { formatCompactNumber, formatThinkingLevel, t } from "../i18n.js";
 import { copyToClipboard, extractToolError } from "../shared/dom.js";
 import { parseModelKey } from "../shared/format.js";
 import type { LanguageSyncController } from "../shared/lang-sync.js";
+import { shouldAcceptIncomingRunSnapshot } from "../shared/live-stream.js";
 import { clampThinkingToSupported, resolveThinkingCapabilities } from "../shared/thinking.js";
 import {
 	type BusyAction,
@@ -63,8 +64,9 @@ export function createDashboardActions(deps: {
 	render: () => void;
 	toast: ToastController;
 	langSync?: LanguageSyncController;
+	onRunTargetChanged?: () => void;
 }): DashboardActions {
-	const { app, state, render, toast, langSync } = deps;
+	const { app, state, render, toast, langSync, onRunTargetChanged } = deps;
 
 	async function runBusy(action: Exclude<BusyAction, null>, work: () => Promise<void>) {
 		state.busyAction = action;
@@ -104,18 +106,23 @@ export function createDashboardActions(deps: {
 		if (state.polling) return;
 		state.polling = true;
 		const wasRunning = state.activeRun?.status === "running";
+		const targetCid = state.selectedCid;
+		const targetRunId = state.selectedRunId;
 		try {
 			const statusPromise = app.callServerTool({
 				name: "status",
 				arguments: {
-					conversationId: state.selectedCid,
-					runId: state.selectedRunId,
+					conversationId: targetCid,
+					runId: targetRunId,
 					includeRuns: true,
 				},
 			});
 			const [statusRes] = opts?.skipInspect
 				? [await statusPromise]
 				: await Promise.all([statusPromise, loadInspect().catch(() => {})]);
+			if (state.selectedCid !== targetCid || state.selectedRunId !== targetRunId) {
+				return;
+			}
 			const sc = statusRes.structuredContent as (RunState & { runs?: RunState[] }) | undefined;
 			const incomingRun = sc && "runId" in sc ? (sc as RunState) : undefined;
 			if (sc && Array.isArray(sc.runs)) {
@@ -123,8 +130,14 @@ export function createDashboardActions(deps: {
 			} else if (!incomingRun) {
 				state.runs = [];
 			}
-			state.activeRun = incomingRun;
 			if (incomingRun) {
+				if (shouldAcceptIncomingRunSnapshot(state.activeRun, incomingRun)) {
+					if (state.activeRun?.runId !== incomingRun.runId) {
+						state.taskPanelOpen = false;
+					}
+					state.activeRun = incomingRun;
+					state.liveSnapshotRev += 1;
+				}
 				state.selectedRunId = incomingRun.runId;
 				if (
 					incomingRun.contextUsage &&
@@ -133,12 +146,14 @@ export function createDashboardActions(deps: {
 					state.contextUsage = incomingRun.contextUsage;
 				}
 			} else {
+				state.activeRun = undefined;
 				state.selectedRunId = undefined;
 			}
 			if (opts?.skipInspect && wasRunning && incomingRun?.status !== "running") {
 				await loadInspect().catch(() => {});
 			}
 			render();
+			onRunTargetChanged?.();
 		} finally {
 			state.polling = false;
 		}
@@ -198,6 +213,7 @@ export function createDashboardActions(deps: {
 		}
 		state.selectedCid = cid;
 		state.selectedRunId = undefined;
+		state.activeRun = undefined;
 		state.runs = [];
 		state.sessionModelDirty = false;
 		state.confirmReset = false;
@@ -206,10 +222,12 @@ export function createDashboardActions(deps: {
 		state.activeBranchId = undefined;
 		state.worktrees = [];
 		state.contextUsage = undefined;
+		state.taskPanelOpen = false;
 		state.openToolIds.clear();
 		state.openThinkingIds.clear();
 		state.closedThinkingIds.clear();
 		state.openDiffFiles.clear();
+		onRunTargetChanged?.();
 		await refreshCurrent();
 	}
 
@@ -218,10 +236,12 @@ export function createDashboardActions(deps: {
 		state.selectedRunId = runId;
 		const matched = state.runs.find((r) => r.runId === runId);
 		if (matched) state.activeRun = matched;
+		state.taskPanelOpen = false;
 		state.openToolIds.clear();
 		state.openThinkingIds.clear();
 		state.closedThinkingIds.clear();
 		render();
+		onRunTargetChanged?.();
 		await refreshCurrent();
 	}
 
@@ -572,6 +592,7 @@ export function createDashboardActions(deps: {
 			state.activeRun = undefined;
 			state.runs = [];
 			state.inspectData = undefined;
+			state.taskPanelOpen = false;
 			state.openToolIds.clear();
 			state.openThinkingIds.clear();
 			state.closedThinkingIds.clear();
@@ -580,6 +601,7 @@ export function createDashboardActions(deps: {
 			state.fullOutputByRun = {};
 			state.confirmReset = false;
 			state.sessionModelDirty = false;
+			onRunTargetChanged?.();
 			await refreshAll();
 			toast.show("ok", t(state.lang, "toast.reset"));
 		});

@@ -58,6 +58,7 @@ import type {
 	ModelsSnapshot,
 	OutputPage,
 	RunState,
+	RunStreamDelta,
 	SessionBranchMeta,
 	SessionSummary,
 	SkillsSnapshot,
@@ -69,6 +70,8 @@ import type {
 
 const MAX_RUNS_PER_CONV = 20;
 const LIVE_DIFF_THROTTLE_MS = 1500;
+const DEFAULT_STREAM_COALESCE_MS = 35;
+const MAX_STREAM_WAIT_MS = 5000;
 
 export class SessionHub {
 	private paths = getIsolatedPaths();
@@ -90,6 +93,8 @@ export class SessionHub {
 	private runTouchedFiles = new Map<string, Set<string>>();
 	private runFullOutputs = new Map<string, string>();
 	private pendingCompactKeys = new Set<string>();
+	private runWaiters = new Map<string, Set<(structural: boolean) => void>>();
+	private convWaiters = new Map<string, Set<(structural: boolean) => void>>();
 
 	private modelService = new ModelService({
 		getModelRuntime: () => this.getModelRuntime(),
@@ -448,6 +453,8 @@ export class SessionHub {
 			translatedMessages: 0,
 			toolTrace: [],
 			thinkingTrace: [],
+			streamRev: 1,
+			structureRev: 1,
 			outputText: "",
 			modifiedFiles: [],
 			logPath,
@@ -472,6 +479,7 @@ export class SessionHub {
 			this.activeRunsByConv.set(cid, activeSet);
 		}
 		activeSet.add(runId);
+		this.notifyRunUpdate(run, true);
 
 		let session: AgentSession;
 		let delta: ReturnType<typeof translateTranscriptDelta>;
@@ -508,6 +516,7 @@ export class SessionHub {
 			if (hIdx !== -1) history.splice(hIdx, 1);
 			if (prevLatest) this.latestRunByConv.set(cid, prevLatest);
 			else this.latestRunByConv.delete(cid);
+			this.wakeWaiters(runId, cid, true);
 			throw err;
 		}
 
@@ -521,6 +530,7 @@ export class SessionHub {
 			pendingCompact: this.pendingCompactKeys.has(this.compactKey(cid, targetBranchId)),
 		});
 		this.branchStore.recordRun(cid, targetBranchId, runId, "running");
+		this.notifyRunUpdate(run, true);
 
 		const logStream = fs.createWriteStream(logPath, { flags: "a" });
 		const log = (line: string) => logStream.write(`[${new Date().toISOString()}] ${line}\n`);
@@ -568,6 +578,14 @@ export class SessionHub {
 
 		const unsub = session.subscribe((event) => {
 			const traceUpdate = traceTracker.handleEvent(event);
+			let isStructural = Boolean(traceUpdate.structuralChange);
+			let hasUpdate = Boolean(
+				traceUpdate.thinkingStarted ||
+					traceUpdate.thinkingDelta ||
+					traceUpdate.structuralChange ||
+					traceUpdate.activityTouched,
+			);
+
 			if (traceUpdate.thinkingStarted) {
 				lastThinkingProgressMs = Date.now();
 				emitProgress("Thinking...");
@@ -584,8 +602,13 @@ export class SessionHub {
 				const chars = event.assistantMessageEvent.content?.length ?? 0;
 				if (chars > 0) log(`THINKING_END turn=${traceTracker.currentTurn()} chars=${chars}`);
 			} else if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") {
+				const wasEmpty = rawOutputAccumulator.length === 0;
 				rawOutputAccumulator += event.assistantMessageEvent.delta;
 				run.outputText = rawOutputAccumulator;
+				if (event.assistantMessageEvent.delta.length > 0) {
+					hasUpdate = true;
+					if (wasEmpty) isStructural = true;
+				}
 			} else if (event.type === "tool_execution_start") {
 				const args = (event.args ?? {}) as Record<string, unknown>;
 				if ((event.toolName === "edit" || event.toolName === "write") && typeof args.path === "string") {
@@ -604,6 +627,8 @@ export class SessionHub {
 				progressStep++;
 				emitProgress(`Running ${event.toolName}: ${summarize(args, 120)}`);
 				log(`TOOL_START ${event.toolName} ${preview}`);
+				hasUpdate = true;
+				isStructural = true;
 			} else if (event.type === "tool_execution_end") {
 				const item = run.toolTrace.find((t) => t.id === event.toolCallId);
 				const resPreview = summarize(event.result, 400);
@@ -617,6 +642,8 @@ export class SessionHub {
 				}
 				emitProgress(`Finished ${event.toolName} (${event.isError ? "error" : "ok"})`);
 				log(`TOOL_END ${event.toolName} error=${event.isError} ${resPreview}`);
+				hasUpdate = true;
+				isStructural = true;
 			} else if (event.type === "message_end" && event.message.role === "assistant") {
 				const msg = event.message as AssistantMessage;
 				run.usage = {
@@ -633,6 +660,12 @@ export class SessionHub {
 					contextWindow: session.model?.contextWindow,
 					pendingCompact: this.pendingCompactKeys.has(this.compactKey(cid, targetBranchId)),
 				});
+				hasUpdate = true;
+				isStructural = true;
+			}
+
+			if (hasUpdate) {
+				this.notifyRunUpdate(run, isStructural);
 			}
 		});
 
@@ -729,6 +762,7 @@ export class SessionHub {
 					if (setForConv.size === 0) this.activeRunsByConv.delete(cid);
 				}
 				run.endedAt = new Date().toISOString();
+				this.notifyRunUpdate(run, true);
 				emitProgress(`Completed run ${runId} [${run.status}]`);
 				unsub();
 				logStream.end();
@@ -753,6 +787,173 @@ export class SessionHub {
 
 		await runPromise;
 		return structuredClone(run);
+	}
+
+	private wakeWaiters(runId: string, conversationId: string, structural: boolean): void {
+		const runSet = this.runWaiters.get(runId);
+		if (runSet) {
+			for (const cb of [...runSet]) cb(structural);
+		}
+		const convSet = this.convWaiters.get(conversationId);
+		if (convSet) {
+			for (const cb of [...convSet]) cb(structural);
+		}
+	}
+
+	private notifyRunUpdate(run: RunState, structural: boolean): void {
+		run.streamRev = (run.streamRev ?? 0) + 1;
+		if (structural) {
+			run.structureRev = (run.structureRev ?? 0) + 1;
+		}
+		this.wakeWaiters(run.runId, run.conversationId, structural);
+	}
+
+	async waitForRunUpdate(
+		conversationId?: string,
+		runId?: string,
+		opts?: {
+			sinceRev?: number;
+			waitMs?: number;
+			coalesceMs?: number;
+			signal?: AbortSignal;
+		},
+	): Promise<void> {
+		const waitMs = Math.max(0, Math.min(MAX_STREAM_WAIT_MS, Math.floor(opts?.waitMs ?? 0)));
+		if (waitMs <= 0 || opts?.signal?.aborted) return;
+
+		const cid = runId ? this.runs.get(runId)?.conversationId : this.resolveConversationId(conversationId);
+		const target = runId ? this.runs.get(runId) : cid ? this.latestRunByConv.get(cid) : undefined;
+		if (target) {
+			if (target.status !== "running") return;
+			if (opts?.sinceRev !== undefined && (target.streamRev ?? 0) > opts.sinceRev) return;
+		} else if (runId || !cid) {
+			return;
+		}
+
+		const coalesceMs = Math.max(0, Math.min(200, Math.floor(opts?.coalesceMs ?? DEFAULT_STREAM_COALESCE_MS)));
+
+		await new Promise<void>((resolve) => {
+			let settled = false;
+			let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+			let coalesceTimer: ReturnType<typeof setTimeout> | undefined;
+
+			const waiterMap = target ? this.runWaiters : this.convWaiters;
+			const waiterKey = target ? target.runId : cid!;
+
+			const cleanup = () => {
+				if (settled) return;
+				settled = true;
+				if (timeoutTimer !== undefined) clearTimeout(timeoutTimer);
+				if (coalesceTimer !== undefined) clearTimeout(coalesceTimer);
+				const set = waiterMap.get(waiterKey);
+				if (set) {
+					set.delete(onNotify);
+					if (set.size === 0) waiterMap.delete(waiterKey);
+				}
+				opts?.signal?.removeEventListener("abort", onAbort);
+				resolve();
+			};
+
+			const onAbort = () => cleanup();
+
+			const onNotify = (structural: boolean) => {
+				if (settled) return;
+				if (structural || coalesceMs <= 0) {
+					cleanup();
+					return;
+				}
+				if (coalesceTimer === undefined) {
+					coalesceTimer = setTimeout(cleanup, coalesceMs);
+				}
+			};
+
+			let set = waiterMap.get(waiterKey);
+			if (!set) {
+				set = new Set();
+				waiterMap.set(waiterKey, set);
+			}
+			set.add(onNotify);
+			opts?.signal?.addEventListener("abort", onAbort, { once: true });
+			timeoutTimer = setTimeout(cleanup, waitMs);
+		});
+	}
+
+	getStatusDelta(
+		conversationId?: string,
+		runId?: string,
+		opts?: {
+			sinceRev?: number;
+			sinceStructureRev?: number;
+			thinkingId?: string;
+			thinkingChars?: number;
+			outputChars?: number;
+		},
+	): RunStreamDelta | undefined {
+		if (opts?.sinceRev === undefined || opts?.sinceStructureRev === undefined) return undefined;
+		const r = runId
+			? this.runs.get(runId)
+			: this.latestRunByConv.get(this.resolveConversationId(conversationId));
+		if (!r || r.status !== "running") return undefined;
+
+		const streamRev = r.streamRev ?? 0;
+		const structureRev = r.structureRev ?? 0;
+		if (structureRev !== opts.sinceStructureRev) return undefined;
+
+		if (streamRev === opts.sinceRev) {
+			return {
+				delta: true,
+				unchanged: true,
+				runId: r.runId,
+				conversationId: r.conversationId,
+				status: r.status,
+				streamRev,
+				structureRev,
+			};
+		}
+
+		let thinkingDelta: RunStreamDelta["thinkingDelta"];
+		const activeThinking = r.thinkingTrace?.find((item) => item.status === "streaming");
+		if (activeThinking) {
+			if (opts.thinkingId !== activeThinking.id || typeof opts.thinkingChars !== "number") {
+				return undefined;
+			}
+			if (opts.thinkingChars > activeThinking.totalChars) return undefined;
+			const deltaLen = activeThinking.totalChars - opts.thinkingChars;
+			if (deltaLen > activeThinking.text.length) return undefined;
+			if (deltaLen > 0) {
+				thinkingDelta = {
+					id: activeThinking.id,
+					append: activeThinking.text.slice(activeThinking.text.length - deltaLen),
+					totalChars: activeThinking.totalChars,
+					...(activeThinking.truncated ? { truncated: true } : {}),
+					updatedAt: activeThinking.updatedAt,
+				};
+			}
+		} else if (opts.thinkingId) {
+			return undefined;
+		}
+
+		let outputDelta: RunStreamDelta["outputDelta"];
+		const prevOutputChars = opts.outputChars ?? 0;
+		if (r.outputText.length < prevOutputChars) return undefined;
+		if (r.outputText.length > prevOutputChars) {
+			outputDelta = {
+				append: r.outputText.slice(prevOutputChars),
+				totalChars: r.outputText.length,
+			};
+		}
+
+		return {
+			delta: true,
+			runId: r.runId,
+			conversationId: r.conversationId,
+			status: r.status,
+			streamRev,
+			structureRev,
+			...(thinkingDelta ? { thinkingDelta } : {}),
+			...(outputDelta ? { outputDelta } : {}),
+			...(r.liveActivity?.updatedAt ? { liveActivityUpdatedAt: r.liveActivity.updatedAt } : {}),
+		};
 	}
 
 	getConversationRuns(conversationId?: string): RunState[] {
@@ -889,6 +1090,7 @@ export class SessionHub {
 		const { cid, run, entry } = this.resolveTargetRunOrSession(conversationId, runId);
 		if (run && run.status === "running") {
 			run.status = "aborted";
+			this.notifyRunUpdate(run, true);
 		}
 		if (!entry) {
 			return { conversationId: cid, runId: run?.runId, aborted: false };
@@ -1348,6 +1550,14 @@ export class SessionHub {
 	}
 
 	disposeAll() {
+		for (const set of this.runWaiters.values()) {
+			for (const cb of [...set]) cb(true);
+		}
+		this.runWaiters.clear();
+		for (const set of this.convWaiters.values()) {
+			for (const cb of [...set]) cb(true);
+		}
+		this.convWaiters.clear();
 		for (const entry of this.managed.values()) {
 			entry.session.dispose();
 		}

@@ -193,7 +193,7 @@ describe("UI Markdown renderer", () => {
 });
 
 describe("UI Task and Output panels", () => {
-	it("renders task input as Markdown with localized header, copy state, and single md-prose wrapper", () => {
+	it("renders task input collapsed by default with toggle preview, copy state, and expandable Markdown body", () => {
 		expect(renderTaskPanel({ task: "   \n\t ", copied: false, copyBtnId: "copy-task-btn", mdId: "run-task-md", lang: "en" })).toBe("");
 
 		const task = [
@@ -211,6 +211,11 @@ describe("UI Task and Output panels", () => {
 		expect(enHtml).toContain("<span>Copy</span>");
 		expect(enHtml).toContain('aria-label="Task input"');
 		expect(enHtml).toContain('id="run-task-md" class="md-region"');
+		expect(enHtml).toContain('aria-expanded="false"');
+		expect(enHtml).toContain('aria-controls="run-task-md"');
+		expect(enHtml).toContain('aria-label="Task input" hidden>');
+		expect(enHtml).not.toContain("task-panel is-open");
+		expect(enHtml).toContain('<span class="task-preview truncate" title="Exact File Changes">Exact File Changes</span>');
 		expect(enHtml.match(/class="md-prose"/g)).toHaveLength(1);
 		expect(enHtml).toContain("<h4>Exact File Changes</h4>");
 		expect(enHtml).toContain("<code>src/app.ts</code>");
@@ -218,10 +223,33 @@ describe("UI Task and Output panels", () => {
 		expect(enHtml).toContain('<pre class="md-pre"><code>export const ok = true;</code></pre>');
 		expect(enHtml).toContain("<ul><li>Preserve existing behavior</li></ul>");
 
-		const zhCopiedHtml = renderTaskPanel({ task, copied: true, copyBtnId: "card-copy-task-btn", mdId: "card-task-md", lang: "zh" });
+		const enOpenHtml = renderTaskPanel({
+			task,
+			copied: false,
+			copyBtnId: "copy-task-btn",
+			mdId: "run-task-md",
+			toggleBtnId: "task-toggle-btn",
+			open: true,
+			lang: "en",
+		});
+		expect(enOpenHtml).toContain("task-panel is-open");
+		expect(enOpenHtml).toContain('id="task-toggle-btn"');
+		expect(enOpenHtml).toContain('aria-expanded="true"');
+		expect(enOpenHtml).not.toContain('aria-label="Task input" hidden>');
+
+		const zhCopiedHtml = renderTaskPanel({
+			task,
+			copied: true,
+			copyBtnId: "card-copy-task-btn",
+			mdId: "card-task-md",
+			toggleBtnId: "card-task-toggle-btn",
+			lang: "zh",
+		});
 		expect(zhCopiedHtml).toContain("<span>输入</span>");
 		expect(zhCopiedHtml).toContain("<span>已复制</span>");
-		expect(zhCopiedHtml).toContain('aria-label="任务输入"');
+		expect(zhCopiedHtml).toContain('id="card-task-toggle-btn"');
+		expect(zhCopiedHtml).toContain('aria-expanded="false"');
+		expect(zhCopiedHtml).toContain('aria-label="任务输入" hidden>');
 	});
 
 	it("renders output panel with single md-prose when completed and raw pre when running", () => {
@@ -286,6 +314,7 @@ describe("Built MCP Apps UI bundles", () => {
 		expect(dashboardHtml).toContain("Waiting for model response");
 		expect(dashboardHtml).toContain("正在等待模型响应");
 		expect(dashboardHtml).toContain("run-task-md");
+		expect(dashboardHtml).toContain("task-toggle-btn");
 		expect(dashboardHtml).toContain("copy-task-btn");
 		expect(dashboardHtml).toContain("中文");
 
@@ -301,6 +330,7 @@ describe("Built MCP Apps UI bundles", () => {
 		expect(cardHtml).toContain("Chain of thought");
 		expect(cardHtml).toContain("实时思维链");
 		expect(cardHtml).toContain("card-task-md");
+		expect(cardHtml).toContain("card-task-toggle-btn");
 		expect(cardHtml).toContain("card-copy-task-btn");
 		expect(cardHtml).toContain("中文");
 

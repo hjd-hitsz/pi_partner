@@ -27,10 +27,14 @@ import {
 import { splitModelLabel } from "./shared/format.js";
 import { bindImeInput, createImeGuard } from "./shared/ime.js";
 import { createLanguageSyncController } from "./shared/lang-sync.js";
+import {
+	applyRunStreamDeltaToRun,
+	createLiveRunStreamController,
+	createSmoothTextStreamer,
+	shouldAcceptIncomingRunSnapshot,
+} from "./shared/live-stream.js";
 
 declare const __PI_PARTNER_VERSION__: string;
-
-const LIVE_POLL_INTERVAL_MS = 800;
 
 const root = document.getElementById("app")!;
 const app = new App({ name: "pi-partner-card", version: __PI_PARTNER_VERSION__ });
@@ -38,14 +42,13 @@ const steerIme = createImeGuard();
 
 let lang: Lang = getInitialLang();
 let currentRun: RunState | undefined;
-let polling = false;
-let timer: number | undefined;
 let pendingConversationId: string | undefined;
 let hasFinalResult = false;
 
 let steerDraft = "";
 let traceListOpen: boolean | undefined;
 let filesListOpen = false;
+let taskPanelOpen = false;
 const openToolIds = new Set<string>();
 const openThinkingIds = new Set<string>();
 const closedThinkingIds = new Set<string>();
@@ -68,6 +71,57 @@ let abortBtnEl!: HTMLButtonElement;
 let lastSteerSubmitKey = "";
 let lastAbortKey = "";
 let lastCardBodyHtml = "";
+let lastCardStructureKey = "";
+let cardSnapshotRev = 0;
+
+const textStreamer = createSmoothTextStreamer({
+	getRoot: () => cardBodyEl,
+	getOutputPreId: () => "card-output-pre",
+	getLang: () => lang,
+});
+
+const liveStream = createLiveRunStreamController({
+	app,
+	getTarget: () => {
+		if (hasFinalResult && currentRun?.status !== "running") return null;
+		if (currentRun) {
+			if (currentRun.status !== "running") return null;
+			return {
+				conversationId: currentRun.conversationId,
+				runId: currentRun.runId,
+				run: currentRun,
+			};
+		}
+		if (hasFinalResult) return null;
+		return pendingConversationId ? { conversationId: pendingConversationId } : {};
+	},
+	onDelta: (delta) => {
+		if (!currentRun) return false;
+		const applied = applyRunStreamDeltaToRun(currentRun, delta);
+		if (!applied) return false;
+		if (applied.thinking) textStreamer.enqueueThinking(applied.thinking);
+		if (applied.output) textStreamer.enqueueOutput(applied.output.append);
+		return true;
+	},
+	onSnapshot: (nextRun) => {
+		if (!hasFinalResult && currentRun && nextRun.runId !== currentRun.runId && nextRun.status !== "running") {
+			return;
+		}
+		if (!hasFinalResult && !currentRun && nextRun.status !== "running") {
+			return;
+		}
+		if (!shouldAcceptIncomingRunSnapshot(currentRun, nextRun)) return;
+		if (currentRun?.runId !== nextRun.runId) {
+			taskPanelOpen = false;
+			openToolIds.clear();
+			openThinkingIds.clear();
+			closedThinkingIds.clear();
+		}
+		currentRun = nextRun;
+		cardSnapshotRev += 1;
+		render();
+	},
+});
 
 const langSync = createLanguageSyncController({
 	client: app,
@@ -188,6 +242,28 @@ async function submitSteer() {
 	}
 }
 
+async function fetchStatusOnce() {
+	if (!currentRun && !pendingConversationId && hasFinalResult) return;
+	try {
+		const args = currentRun
+			? { runId: currentRun.runId }
+			: pendingConversationId
+				? { conversationId: pendingConversationId }
+				: {};
+		const res = await app.callServerTool({ name: "status", arguments: args });
+		if (res.structuredContent && "runId" in res.structuredContent && "status" in res.structuredContent) {
+			const nextRun = res.structuredContent as unknown as RunState;
+			if (shouldAcceptIncomingRunSnapshot(currentRun, nextRun)) {
+				currentRun = nextRun;
+				cardSnapshotRev += 1;
+				render();
+			}
+		}
+	} catch {
+		// Ignore transient status fetch failure.
+	}
+}
+
 async function triggerAbort() {
 	if (!currentRun) return;
 	cardError = null;
@@ -200,7 +276,7 @@ async function triggerAbort() {
 		});
 		const errMsg = extractToolError(res);
 		if (errMsg) throw new Error(errMsg);
-		await pollOnce();
+		await fetchStatusOnce();
 	} catch (err) {
 		cardError = t(lang, "toast.error", { message: err instanceof Error ? err.message : String(err) });
 	} finally {
@@ -262,7 +338,10 @@ function bindCardBodyEvents(r?: RunState) {
 
 	const filesDisclosure = document.getElementById("card-files-disclosure") as HTMLDetailsElement | null;
 	if (filesDisclosure) {
+		let lastOpen = filesDisclosure.open;
 		filesDisclosure.ontoggle = () => {
+			if (filesDisclosure.open === lastOpen) return;
+			lastOpen = filesDisclosure.open;
 			filesListOpen = filesDisclosure.open;
 		};
 	}
@@ -282,13 +361,19 @@ function bindCardBodyEvents(r?: RunState) {
 
 	const traceDetails = document.getElementById("card-trace-details") as HTMLDetailsElement | null;
 	if (traceDetails) {
+		let lastOpen = traceDetails.open;
 		traceDetails.ontoggle = () => {
+			if (traceDetails.open === lastOpen) return;
+			lastOpen = traceDetails.open;
 			traceListOpen = traceDetails.open;
 		};
 	}
 
 	document.querySelectorAll<HTMLDetailsElement>(".step-card[data-tool-id]").forEach((el) => {
+		let lastOpen = el.open;
 		el.ontoggle = () => {
+			if (el.open === lastOpen) return;
+			lastOpen = el.open;
 			const id = el.dataset.toolId;
 			if (!id) return;
 			if (el.open) openToolIds.add(id);
@@ -297,14 +382,16 @@ function bindCardBodyEvents(r?: RunState) {
 	});
 
 	document.querySelectorAll<HTMLDetailsElement>(".thinking-card[data-thinking-id]").forEach((el) => {
+		let lastOpen = el.open;
 		el.ontoggle = () => {
+			if (el.open === lastOpen) return;
+			lastOpen = el.open;
 			const id = el.dataset.thinkingId;
 			if (!id) return;
 			const isStreaming = el.dataset.thinkingStatus === "streaming";
 			if (isStreaming) {
 				if (el.open) {
 					closedThinkingIds.delete(id);
-					openThinkingIds.add(id);
 				} else {
 					closedThinkingIds.add(id);
 					openThinkingIds.delete(id);
@@ -325,6 +412,17 @@ function bindCardBodyEvents(r?: RunState) {
 			if (found?.text) void handleCopy(found.text, `thinking:${id}`);
 		};
 	});
+
+	const taskToggleBtn = document.getElementById("card-task-toggle-btn") as HTMLButtonElement | null;
+	if (taskToggleBtn) {
+		taskToggleBtn.onclick = () => {
+			taskPanelOpen = !taskPanelOpen;
+			taskToggleBtn.setAttribute("aria-expanded", String(taskPanelOpen));
+			taskToggleBtn.closest("[data-task-panel]")?.classList.toggle("is-open", taskPanelOpen);
+			const taskBody = document.getElementById("card-task-md");
+			if (taskBody) taskBody.hidden = !taskPanelOpen;
+		};
+	}
 
 	const copyTaskBtn = document.getElementById("card-copy-task-btn");
 	if (copyTaskBtn && r.task) {
@@ -382,6 +480,26 @@ function syncSteerForm() {
 	}
 }
 
+function computeCardStructureKey(r: RunState): string {
+	return JSON.stringify([
+		lang,
+		r.runId,
+		r.status,
+		r.structureRev ?? -1,
+		cardSnapshotRev,
+		copiedKey,
+		filesListOpen,
+		[...openDiffFiles].sort(),
+		[...loadingDiffFiles].sort(),
+		Object.keys(diffCache[r.runId] ?? {}).sort(),
+		loadingFullOutputRunId,
+		fullOutputByRun[r.runId] !== undefined,
+		cardError,
+		r.diffSummary?.filesCount ?? 0,
+		r.modifiedFiles.length,
+	]);
+}
+
 function render() {
 	mountShell();
 	applyDocumentLang(lang, "page.cardTitle");
@@ -403,8 +521,10 @@ function render() {
 			</div>
 		`;
 		if (loadingHtml !== lastCardBodyHtml) {
+			textStreamer.clear();
 			cardBodyEl.innerHTML = loadingHtml;
 			lastCardBodyHtml = loadingHtml;
+			lastCardStructureKey = "";
 			bindCardBodyEvents();
 		}
 		syncSteerForm();
@@ -413,107 +533,117 @@ function render() {
 	}
 
 	const r = currentRun;
-	const thinkingText = formatThinkingLevel(r.thinkingLevel ?? "off", lang);
-	const isTraceOpen = traceListOpen ?? r.status === "running";
-	const fullLoaded = fullOutputByRun[r.runId];
-	const displayedOutput = fullLoaded ?? r.outputText;
-	const timeline = renderExecutionTimelineNodes({
-		run: r,
-		openToolIds,
-		openThinkingIds,
-		closedThinkingIds,
-		copiedKey,
-		lang,
-	});
-
-	const nextCardHtml = `
-		<div class="card-topbar">
-			<div class="card-meta-row">
-				${renderStatusPill(r.status, lang)}
-				${renderLivePhaseChip(r.liveActivity, r.status, lang)}
-				<span class="meta-chip mono">#${esc(r.runId)}</span>
-				${r.executionMode === "worktree" ? `<span class="meta-chip is-wt">${icons.gitBranch()}<span>${esc(t(lang, "run.execWorktree"))}</span></span>` : ""}
-				${r.branchId && r.branchId !== "main" ? `<span class="meta-chip mono">${icons.gitBranch()}<span>${esc(r.branchId)}</span></span>` : ""}
-				<span class="meta-chip mono">${esc(splitModelLabel(r.model).name)}</span>
-				<span class="meta-chip">${esc(thinkingText)}</span>
-			</div>
-			<div class="card-meta-row">
-				<span class="meta-chip num">${icons.clock()}<span class="live-duration">${esc(formatDuration(r.startedAt, r.endedAt, lang))}</span></span>
-				${renderLangSwitch(lang, { enId: "card-lang-en", zhId: "card-lang-zh" })}
-			</div>
-		</div>
-
-		${renderTelemetryBlock({
-			usage: r.usage,
-			modifiedFiles: r.modifiedFiles,
-			filesListOpen,
-			disclosureId: "card-files-disclosure",
-			lang,
-			runId: r.runId,
-			diffSummary: r.diffSummary,
-			openDiffFiles,
-			diffCache: diffCache[r.runId],
-			loadingDiffFiles,
-			interactiveDiff: true,
-		})}
-
-		${renderTaskPanel({
-			task: r.task,
-			copied: copiedKey === "task",
-			copyBtnId: "card-copy-task-btn",
-			mdId: "card-task-md",
-			lang,
-		})}
-
-		${
-			timeline.hasContent
-				? `<details id="card-trace-details" class="trace-disclosure" ${isTraceOpen ? "open" : ""}>
-					<summary>
-						<span class="card-meta-row">
-							<span class="disclosure-chevron">${icons.chevronRight()}</span>
-							${icons.terminal()}
-							<span>${esc(t(lang, "run.steps"))}</span>
-						</span>
-						${renderTimelineBadges(timeline.thinkingCount, timeline.toolCount, lang)}
-					</summary>
-					<div class="step-timeline">
-						${timeline.html}
-					</div>
-				</details>`
-				: ""
-		}
-
-		${r.error ? renderErrorPanel(r.error, lang) : ""}
-
-		${renderOutputPanel({
-			outputText: displayedOutput,
-			status: r.status,
-			copied: copiedKey === "output",
-			copyBtnId: "card-copy-btn",
-			preId: "card-output-pre",
-			mdId: "card-output-md",
-			lang,
-			outputTruncated: r.outputTruncated,
-			outputTotalChars: r.outputTotalChars,
-			loadedFullOutput: fullLoaded !== undefined,
-			loadingFullOutput: loadingFullOutputRunId === r.runId,
-			loadFullBtnId: "card-load-full-btn",
-		})}
-
-		${
-			cardError
-				? `<div class="inline-drawer is-error" role="alert"><div class="inline-drawer-title">${icons.alertCircle()}<span>${esc(cardError)}</span></div></div>`
-				: ""
-		}
-	`;
+	const useStructureKey = r.status === "running" && typeof r.structureRev === "number";
+	const nextStructureKey = useStructureKey ? computeCardStructureKey(r) : "";
 
 	let cardBodyUpdated = false;
-	if (nextCardHtml !== lastCardBodyHtml) {
-		cardBodyEl.innerHTML = nextCardHtml;
-		lastCardBodyHtml = nextCardHtml;
-		cardBodyUpdated = true;
-		bindCardBodyEvents(r);
+	if (!useStructureKey || nextStructureKey !== lastCardStructureKey) {
+		const thinkingText = formatThinkingLevel(r.thinkingLevel ?? "off", lang);
+		const isTraceOpen = traceListOpen ?? r.status === "running";
+		const fullLoaded = fullOutputByRun[r.runId];
+		const displayedOutput = fullLoaded ?? r.outputText;
+		const timeline = renderExecutionTimelineNodes({
+			run: r,
+			openToolIds,
+			openThinkingIds,
+			closedThinkingIds,
+			copiedKey,
+			lang,
+		});
+
+		const nextCardHtml = `
+			<div class="card-topbar">
+				<div class="card-meta-row">
+					${renderStatusPill(r.status, lang)}
+					${renderLivePhaseChip(r.liveActivity, r.status, lang)}
+					<span class="meta-chip mono">#${esc(r.runId)}</span>
+					${r.executionMode === "worktree" ? `<span class="meta-chip is-wt">${icons.gitBranch()}<span>${esc(t(lang, "run.execWorktree"))}</span></span>` : ""}
+					${r.branchId && r.branchId !== "main" ? `<span class="meta-chip mono">${icons.gitBranch()}<span>${esc(r.branchId)}</span></span>` : ""}
+					<span class="meta-chip mono">${esc(splitModelLabel(r.model).name)}</span>
+					<span class="meta-chip">${esc(thinkingText)}</span>
+				</div>
+				<div class="card-meta-row">
+					<span class="meta-chip num">${icons.clock()}<span class="live-duration">${esc(formatDuration(r.startedAt, r.endedAt, lang))}</span></span>
+					${renderLangSwitch(lang, { enId: "card-lang-en", zhId: "card-lang-zh" })}
+				</div>
+			</div>
+
+			${renderTelemetryBlock({
+				usage: r.usage,
+				modifiedFiles: r.modifiedFiles,
+				filesListOpen,
+				disclosureId: "card-files-disclosure",
+				lang,
+				runId: r.runId,
+				diffSummary: r.diffSummary,
+				openDiffFiles,
+				diffCache: diffCache[r.runId],
+				loadingDiffFiles,
+				interactiveDiff: true,
+			})}
+
+			${renderTaskPanel({
+				task: r.task,
+				copied: copiedKey === "task",
+				copyBtnId: "card-copy-task-btn",
+				mdId: "card-task-md",
+				toggleBtnId: "card-task-toggle-btn",
+				open: taskPanelOpen,
+				lang,
+			})}
+
+			${
+				timeline.hasContent
+					? `<details id="card-trace-details" class="trace-disclosure" ${isTraceOpen ? "open" : ""}>
+						<summary>
+							<span class="card-meta-row">
+								<span class="disclosure-chevron">${icons.chevronRight()}</span>
+								${icons.terminal()}
+								<span>${esc(t(lang, "run.steps"))}</span>
+							</span>
+							${renderTimelineBadges(timeline.thinkingCount, timeline.toolCount, lang)}
+						</summary>
+						<div class="step-timeline">
+							${timeline.html}
+						</div>
+					</details>`
+					: ""
+			}
+
+			${r.error ? renderErrorPanel(r.error, lang) : ""}
+
+			${renderOutputPanel({
+				outputText: displayedOutput,
+				status: r.status,
+				copied: copiedKey === "output",
+				copyBtnId: "card-copy-btn",
+				preId: "card-output-pre",
+				mdId: "card-output-md",
+				lang,
+				outputTruncated: r.outputTruncated,
+				outputTotalChars: r.outputTotalChars,
+				loadedFullOutput: fullLoaded !== undefined,
+				loadingFullOutput: loadingFullOutputRunId === r.runId,
+				loadFullBtnId: "card-load-full-btn",
+			})}
+
+			${
+				cardError
+					? `<div class="inline-drawer is-error" role="alert"><div class="inline-drawer-title">${icons.alertCircle()}<span>${esc(cardError)}</span></div></div>`
+					: ""
+			}
+		`;
+
+		if (useStructureKey || nextCardHtml !== lastCardBodyHtml) {
+			textStreamer.clear();
+			cardBodyEl.innerHTML = nextCardHtml;
+			lastCardBodyHtml = nextCardHtml;
+			lastCardStructureKey = nextStructureKey;
+			cardBodyUpdated = true;
+			bindCardBodyEvents(r);
+		}
 	}
+
 	syncSteerForm();
 	restoreFocusSnapshot(root, focusSnap);
 	if (cardBodyUpdated) {
@@ -521,34 +651,18 @@ function render() {
 	}
 }
 
-async function pollOnce() {
-	if (polling || (!currentRun && hasFinalResult)) return;
-	polling = true;
-	try {
-		const args = currentRun
-			? { runId: currentRun.runId }
-			: pendingConversationId
-				? { conversationId: pendingConversationId }
-				: {};
-		const res = await app.callServerTool({ name: "status", arguments: args });
-		if (res.structuredContent && "runId" in res.structuredContent && "status" in res.structuredContent) {
-			const nextRun = res.structuredContent as unknown as RunState;
-			if (!hasFinalResult && currentRun && nextRun.runId === currentRun.runId) {
-				currentRun = nextRun;
-				render();
-			} else if (hasFinalResult || nextRun.status === "running") {
-				currentRun = nextRun;
-				render();
-			}
-		}
-	} catch {
-		// Keep polling resilient across transient errors.
-	} finally {
-		polling = false;
-		if (hasFinalResult && currentRun?.status !== "running" && timer !== undefined) {
-			clearInterval(timer);
-			timer = undefined;
-		}
+let appConnected = false;
+
+function syncCardLiveStream() {
+	if (!appConnected) return;
+	if ((hasFinalResult && currentRun?.status !== "running") || (!hasFinalResult && !pendingConversationId && !currentRun)) {
+		liveStream.stop();
+		return;
+	}
+	if (currentRun?.status === "running" || !hasFinalResult) {
+		liveStream.ensureRunning();
+	} else {
+		liveStream.stop();
 	}
 }
 
@@ -558,30 +672,29 @@ app.ontoolinput = (params) => {
 	if (args && typeof args.conversationId === "string" && args.conversationId.trim()) {
 		pendingConversationId = args.conversationId.trim();
 	}
-	if (!hasFinalResult && timer === undefined) {
-		timer = window.setInterval(pollOnce, LIVE_POLL_INTERVAL_MS);
-		void pollOnce();
-	}
+	syncCardLiveStream();
 };
 app.ontoolcancelled = () => {
 	hasFinalResult = true;
-	void pollOnce();
+	liveStream.stop();
+	if (appConnected) void fetchStatusOnce();
 };
 app.ontoolresult = (result) => {
 	hasFinalResult = true;
 	if (result.structuredContent && "runId" in result.structuredContent) {
-		currentRun = result.structuredContent as unknown as RunState;
+		const nextRun = result.structuredContent as unknown as RunState;
+		if (currentRun?.runId !== nextRun.runId) {
+			taskPanelOpen = false;
+		}
+		if (shouldAcceptIncomingRunSnapshot(currentRun, nextRun)) {
+			currentRun = nextRun;
+			cardSnapshotRev += 1;
+		}
 		cardError = null;
 		render();
-		if (currentRun.status === "running") {
-			if (timer === undefined) timer = window.setInterval(pollOnce, LIVE_POLL_INTERVAL_MS);
-		} else if (timer !== undefined) {
-			clearInterval(timer);
-			timer = undefined;
-		}
-	} else if (timer !== undefined) {
-		clearInterval(timer);
-		timer = undefined;
+		syncCardLiveStream();
+	} else {
+		liveStream.stop();
 	}
 };
 
@@ -594,8 +707,10 @@ void (async () => {
 	mountShell();
 	render();
 	await app.connect();
+	appConnected = true;
 	applyHostTheme(app.getHostContext());
 	void langSync.onConnected();
+	syncCardLiveStream();
 	window.setInterval(() => {
 		if (currentRun?.status === "running") {
 			tickLiveIndicators(root, currentRun, lang);

@@ -34,6 +34,13 @@ function trimCompletedThinking(text: string, alreadyTailTruncated: boolean, maxD
 	};
 }
 
+export interface TraceEventResult {
+	thinkingStarted?: boolean;
+	thinkingDelta?: boolean;
+	structuralChange?: boolean;
+	activityTouched?: boolean;
+}
+
 function readThinkingContentBlock(partial: AssistantMessage | undefined, contentIndex: number): ThinkingContent | undefined {
 	const block = partial?.content?.[contentIndex];
 	if (block && block.type === "thinking") return block;
@@ -44,6 +51,27 @@ function readToolCallBlock(partial: AssistantMessage | undefined, contentIndex: 
 	const block = partial?.content?.[contentIndex];
 	if (block && block.type === "toolCall") return block;
 	return undefined;
+}
+
+function extractReasoningDetailsText(signature?: string): string {
+	if (!signature || signature[0] !== "[") return "";
+	try {
+		const parsed = JSON.parse(signature) as unknown;
+		if (!Array.isArray(parsed)) return "";
+		const parts: string[] = [];
+		for (const entry of parsed) {
+			if (!entry || typeof entry !== "object") continue;
+			const rec = entry as Record<string, unknown>;
+			if (rec.type === "reasoning.text" && typeof rec.text === "string" && rec.text.trim()) {
+				parts.push(rec.text);
+			} else if (rec.type === "reasoning.summary" && typeof rec.summary === "string" && rec.summary.trim()) {
+				parts.push(rec.summary);
+			}
+		}
+		return parts.join("\n\n");
+	} catch {
+		return "";
+	}
 }
 
 export class RunTraceTracker {
@@ -88,13 +116,13 @@ export class RunTraceTracker {
 		return Math.max(1, this.turn);
 	}
 
-	private setPhase(phase: RunActivityPhase, detail?: string): void {
+	private setPhase(phase: RunActivityPhase, detail?: string): boolean {
 		const ts = this.now();
 		const turn = this.turn;
 		const prev = this.run.liveActivity;
 		if (prev && prev.phase === phase && prev.detail === detail && prev.turn === turn) {
 			prev.updatedAt = ts;
-			return;
+			return false;
 		}
 		this.run.liveActivity = {
 			phase,
@@ -103,6 +131,7 @@ export class RunTraceTracker {
 			updatedAt: ts,
 			turn,
 		};
+		return true;
 	}
 
 	private touchActivity(): void {
@@ -124,7 +153,7 @@ export class RunTraceTracker {
 	private startThinkingBlock(
 		contentIndex: number,
 		partial?: AssistantMessage,
-		readInitialText = true,
+		readRedactedInitialText = true,
 	): ThinkingTraceItem {
 		const existing = this.openThinking.get(contentIndex);
 		if (existing) return existing;
@@ -133,7 +162,10 @@ export class RunTraceTracker {
 		if (this.turn === 0) this.turn = 1;
 		const block = readThinkingContentBlock(partial, contentIndex);
 		const isRedacted = Boolean(block?.redacted);
-		const initialText = readInitialText && typeof block?.thinking === "string" ? block.thinking : "";
+		// Per @earendil-works/pi-ai AssistantMessageEvent protocol, `partial` is a shared live
+		// mutable response-so-far helper that may already include the first delta before `thinking_start`
+		// is consumed; only redacted blocks are complete at start with no deltas.
+		const initialText = readRedactedInitialText && isRedacted && typeof block?.thinking === "string" ? block.thinking : "";
 		const trimmedInitial =
 			initialText.length > this.maxLiveChars ? initialText.slice(-this.maxLiveChars) : initialText;
 
@@ -160,8 +192,13 @@ export class RunTraceTracker {
 		return item;
 	}
 
-	private appendThinkingDelta(contentIndex: number, delta: string, partial?: AssistantMessage): void {
+	private appendThinkingDelta(
+		contentIndex: number,
+		delta: string,
+		partial?: AssistantMessage,
+	): { item: ThinkingTraceItem; becameTruncated: boolean } {
 		const item = this.startThinkingBlock(contentIndex, partial, false);
+		const wasTruncated = Boolean(item.truncated);
 		if (delta.length > 0) {
 			item.totalChars += delta.length;
 			const combined = item.text + delta;
@@ -174,13 +211,27 @@ export class RunTraceTracker {
 		}
 		item.updatedAt = this.now();
 		this.setPhase("thinking");
+		return { item, becameTruncated: !wasTruncated && Boolean(item.truncated) };
 	}
 
-	private finalizeThinkingItem(contentIndex: number, item: ThinkingTraceItem, finalContent?: string): void {
+	private finalizeThinkingItem(
+		contentIndex: number,
+		item: ThinkingTraceItem,
+		finalContent?: string,
+		partial?: AssistantMessage,
+	): void {
 		const ts = this.now();
-		if (typeof finalContent === "string" && finalContent.length > 0 && item.totalChars === 0) {
-			item.totalChars = finalContent.length;
-			item.text = finalContent;
+		const block = readThinkingContentBlock(partial, contentIndex);
+		const resolvedFinal =
+			typeof finalContent === "string" && finalContent.length > 0
+				? finalContent
+				: extractReasoningDetailsText(block?.thinkingSignature);
+		if (
+			resolvedFinal.length > 0 &&
+			(item.totalChars === 0 || (!item.truncated && resolvedFinal.length > item.text.length))
+		) {
+			item.totalChars = resolvedFinal.length;
+			item.text = resolvedFinal;
 		}
 		if (!item.redacted && item.text.trim().length === 0) {
 			const list = this.run.thinkingTrace;
@@ -200,37 +251,47 @@ export class RunTraceTracker {
 		this.turnThinkingByIndex.set(contentIndex, item);
 	}
 
-	private endThinkingBlock(contentIndex: number, finalContent?: string, partial?: AssistantMessage): void {
+	private endThinkingBlock(contentIndex: number, finalContent?: string, partial?: AssistantMessage): boolean {
 		const existing = this.openThinking.get(contentIndex);
 		if (existing) {
 			this.openThinking.delete(contentIndex);
-			this.finalizeThinkingItem(contentIndex, existing, finalContent);
-		} else {
-			const previous = this.turnThinkingByIndex.get(contentIndex);
-			if (previous && previous !== "dropped") {
-				// Already finalized earlier when the assistant transitioned to toolcall/text in the same turn.
-				this.touchActivity();
-				return;
-			}
-			if (typeof finalContent === "string" && finalContent.trim().length > 0) {
-				const created = this.startThinkingBlock(contentIndex, partial, false);
-				this.openThinking.delete(contentIndex);
-				this.finalizeThinkingItem(contentIndex, created, finalContent);
-			}
+			this.finalizeThinkingItem(contentIndex, existing, finalContent, partial);
+			this.touchActivity();
+			return true;
+		}
+		const previous = this.turnThinkingByIndex.get(contentIndex);
+		if (previous && previous !== "dropped") {
+			// Already finalized earlier when the assistant transitioned to toolcall/text in the same turn.
+			this.touchActivity();
+			return false;
+		}
+		const block = readThinkingContentBlock(partial, contentIndex);
+		const resolvedFinal =
+			typeof finalContent === "string" && finalContent.trim().length > 0
+				? finalContent
+				: extractReasoningDetailsText(block?.thinkingSignature);
+		if (resolvedFinal.trim().length > 0) {
+			const created = this.startThinkingBlock(contentIndex, partial, false);
+			this.openThinking.delete(contentIndex);
+			this.finalizeThinkingItem(contentIndex, created, resolvedFinal, partial);
+			this.touchActivity();
+			return true;
 		}
 		this.touchActivity();
+		return false;
 	}
 
-	private closeAllOpenThinking(): void {
-		if (this.openThinking.size === 0) return;
+	private closeAllOpenThinking(): boolean {
+		if (this.openThinking.size === 0) return false;
 		const entries = [...this.openThinking.entries()];
 		this.openThinking.clear();
 		for (const [contentIndex, item] of entries) {
 			this.finalizeThinkingItem(contentIndex, item);
 		}
+		return true;
 	}
 
-	handleEvent(event: AgentSessionEvent): { thinkingStarted?: boolean; thinkingDelta?: boolean } {
+	handleEvent(event: AgentSessionEvent): TraceEventResult {
 		switch (event.type) {
 			case "turn_start": {
 				this.turn += 1;
@@ -238,7 +299,7 @@ export class RunTraceTracker {
 				this.turnThinkingByIndex.clear();
 				this.streamingToolNames.clear();
 				this.setPhase("waiting");
-				return {};
+				return { structuralChange: true };
 			}
 
 			case "message_start": {
@@ -247,7 +308,8 @@ export class RunTraceTracker {
 					this.hadThinkingInAssistantMsg = false;
 					this.turnThinkingByIndex.clear();
 					this.streamingToolNames.clear();
-					this.setPhase("waiting");
+					const changed = this.setPhase("waiting");
+					return { structuralChange: changed, activityTouched: !changed };
 				}
 				return {};
 			}
@@ -256,45 +318,50 @@ export class RunTraceTracker {
 				const aev = event.assistantMessageEvent;
 				switch (aev.type) {
 					case "thinking_start": {
+						const wasOpen = this.openThinking.has(aev.contentIndex);
 						this.startThinkingBlock(aev.contentIndex, aev.partial);
-						return { thinkingStarted: true };
+						return { thinkingStarted: !wasOpen, structuralChange: !wasOpen };
 					}
 					case "thinking_delta": {
 						const wasOpen = this.openThinking.has(aev.contentIndex);
-						this.appendThinkingDelta(aev.contentIndex, aev.delta, aev.partial);
-						return { thinkingStarted: !wasOpen, thinkingDelta: true };
+						const { becameTruncated } = this.appendThinkingDelta(aev.contentIndex, aev.delta, aev.partial);
+						return {
+							thinkingStarted: !wasOpen,
+							thinkingDelta: true,
+							structuralChange: !wasOpen || becameTruncated,
+						};
 					}
 					case "thinking_end": {
-						this.endThinkingBlock(aev.contentIndex, aev.content, aev.partial);
-						return {};
+						const changed = this.endThinkingBlock(aev.contentIndex, aev.content, aev.partial);
+						return { structuralChange: changed, activityTouched: !changed };
 					}
 					case "text_start": {
-						this.closeAllOpenThinking();
-						this.setPhase("responding");
-						return {};
+						const closed = this.closeAllOpenThinking();
+						const phaseChanged = this.setPhase("responding");
+						return { structuralChange: closed || phaseChanged, activityTouched: !(closed || phaseChanged) };
 					}
 					case "text_delta": {
-						this.closeAllOpenThinking();
-						this.setPhase("responding");
-						return {};
+						const closed = this.closeAllOpenThinking();
+						const phaseChanged = this.setPhase("responding");
+						return { structuralChange: closed || phaseChanged, activityTouched: !(closed || phaseChanged) };
 					}
 					case "text_end": {
 						this.touchActivity();
-						return {};
+						return { activityTouched: true };
 					}
 					case "toolcall_start":
 					case "toolcall_delta": {
-						this.closeAllOpenThinking();
+						const closed = this.closeAllOpenThinking();
 						const tc = readToolCallBlock(aev.partial, aev.contentIndex);
 						if (tc?.name) this.streamingToolNames.set(aev.contentIndex, tc.name);
 						const toolName = this.streamingToolNames.get(aev.contentIndex);
-						this.setPhase("calling_tool", toolName);
-						return {};
+						const phaseChanged = this.setPhase("calling_tool", toolName);
+						return { structuralChange: closed || phaseChanged, activityTouched: !(closed || phaseChanged) };
 					}
 					case "toolcall_end": {
 						this.streamingToolNames.delete(aev.contentIndex);
-						this.setPhase("calling_tool", aev.toolCall.name);
-						return {};
+						const phaseChanged = this.setPhase("calling_tool", aev.toolCall.name);
+						return { structuralChange: phaseChanged, activityTouched: !phaseChanged };
 					}
 					default:
 						return {};
@@ -305,12 +372,12 @@ export class RunTraceTracker {
 				this.closeAllOpenThinking();
 				this.activeTools.set(event.toolCallId, event.toolName);
 				this.setPhase("running_tool", event.toolName);
-				return {};
+				return { structuralChange: true };
 			}
 
 			case "tool_execution_update": {
 				this.touchActivity();
-				return {};
+				return { activityTouched: true };
 			}
 
 			case "tool_execution_end": {
@@ -321,7 +388,7 @@ export class RunTraceTracker {
 				} else {
 					this.setPhase("waiting");
 				}
-				return {};
+				return { structuralChange: true };
 			}
 
 			case "message_end": {
@@ -331,13 +398,17 @@ export class RunTraceTracker {
 					if (!this.hadThinkingInAssistantMsg && Array.isArray(msg.content)) {
 						for (let i = 0; i < msg.content.length; i++) {
 							const part = msg.content[i];
-							if (part && part.type === "thinking" && (part.redacted || part.thinking.trim().length > 0)) {
-								const created = this.startThinkingBlock(i, msg, false);
-								this.openThinking.delete(i);
-								this.finalizeThinkingItem(i, created, part.thinking);
+							if (part && part.type === "thinking") {
+								const fallbackText = part.thinking.trim().length > 0 ? part.thinking : extractReasoningDetailsText(part.thinkingSignature);
+								if (part.redacted || fallbackText.trim().length > 0) {
+									const created = this.startThinkingBlock(i, msg, Boolean(part.redacted));
+									this.openThinking.delete(i);
+									this.finalizeThinkingItem(i, created, fallbackText, msg);
+								}
 							}
 						}
 					}
+					return { structuralChange: true };
 				}
 				return {};
 			}
@@ -345,23 +416,26 @@ export class RunTraceTracker {
 			case "auto_retry_start": {
 				this.closeAllOpenThinking();
 				this.setPhase("retrying", `${event.attempt}/${event.maxAttempts}`);
-				return {};
+				return { structuralChange: true };
 			}
 
 			case "auto_retry_end": {
-				if (event.success) this.setPhase("waiting");
+				if (event.success) {
+					this.setPhase("waiting");
+					return { structuralChange: true };
+				}
 				return {};
 			}
 
 			case "compaction_start": {
 				this.closeAllOpenThinking();
 				this.setPhase("compacting");
-				return {};
+				return { structuralChange: true };
 			}
 
 			case "compaction_end": {
 				this.setPhase("waiting");
-				return {};
+				return { structuralChange: true };
 			}
 
 			default:
