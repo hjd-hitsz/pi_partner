@@ -95,6 +95,10 @@ export class SessionHub {
 	private pendingCompactKeys = new Set<string>();
 	private runWaiters = new Map<string, Set<(structural: boolean) => void>>();
 	private convWaiters = new Map<string, Set<(structural: boolean) => void>>();
+	private runPromises = new Map<string, Promise<void>>();
+	private runProgressListeners = new Map<string, Set<(info: { progress: number; message: string }) => void>>();
+	private activeWatcherCounts = new Map<string, number>();
+	private activeWaitCancelers = new Set<() => void>();
 
 	private modelService = new ModelService({
 		getModelRuntime: () => this.getModelRuntime(),
@@ -331,6 +335,7 @@ export class SessionHub {
 		cwd?: string;
 		mode?: "sync" | "async";
 		waitSeconds?: number;
+		waitMs?: number;
 		provider?: string;
 		model?: string;
 		thinkingLevel?: ThinkingLevel;
@@ -540,23 +545,16 @@ export class SessionHub {
 
 		let progressStep = 0;
 		const emitProgress = (message: string) => {
-			if (!params.onProgress) return;
-			try {
-				params.onProgress({ progress: progressStep, message });
-			} catch {
-				// Ignore progress notification transport failures.
+			const listeners = this.runProgressListeners.get(runId);
+			if (!listeners || listeners.size === 0) return;
+			for (const listener of [...listeners]) {
+				try {
+					listener({ progress: progressStep, message });
+				} catch {
+					// Ignore progress notification transport failures.
+				}
 			}
 		};
-		emitProgress(`Started Pi Partner run ${runId} (${run.model ?? "default"}, branch=${targetBranchId})`);
-
-		const onSignalAbort = () => {
-			log(`SIGNAL_ABORT cid=${cid} runId=${runId}`);
-			void this.abort(cid, runId).catch(() => undefined);
-		};
-		if (params.signal) {
-			if (params.signal.aborted) onSignalAbort();
-			else params.signal.addEventListener("abort", onSignalAbort, { once: true });
-		}
 
 		let assistantAborted = false;
 		let lastDiffSyncMs = 0;
@@ -751,7 +749,6 @@ export class SessionHub {
 				this.branchStore.recordRun(cid, targetBranchId, runId, run.status);
 				log(`ERROR ${run.error}`);
 			} finally {
-				params.signal?.removeEventListener("abort", onSignalAbort);
 				traceTracker.finish();
 				if (inPlaceLockReserved && this.activeInPlaceByRepo.get(repoLockKey) === runId) {
 					this.activeInPlaceByRepo.delete(repoLockKey);
@@ -764,29 +761,158 @@ export class SessionHub {
 				run.endedAt = new Date().toISOString();
 				this.notifyRunUpdate(run, true);
 				emitProgress(`Completed run ${runId} [${run.status}]`);
+				this.runPromises.delete(runId);
+				this.runProgressListeners.delete(runId);
+				this.activeWatcherCounts.delete(runId);
 				unsub();
 				logStream.end();
 			}
 		})();
 
+		this.runPromises.set(runId, runPromise);
+
 		if (params.mode === "async") return structuredClone(run);
 
-		if (params.waitSeconds !== undefined) {
-			const waitMs = Math.max(1, params.waitSeconds) * 1000;
-			let timer: ReturnType<typeof setTimeout> | undefined;
-			await Promise.race([
-				runPromise,
-				new Promise<void>((resolve) => {
-					timer = setTimeout(resolve, waitMs);
-				}),
-			]).finally(() => {
-				if (timer !== undefined) clearTimeout(timer);
-			});
+		return this.awaitRunOrTimer(runId, {
+			waitSeconds: params.waitSeconds,
+			waitMs: params.waitMs,
+			signal: params.signal,
+			onProgress: params.onProgress,
+			initialProgressMessage: `Started Pi Partner run ${runId} (${run.model ?? "default"}, branch=${targetBranchId})`,
+		});
+	}
+
+	private async awaitRunOrTimer(
+		runId: string,
+		opts?: {
+			waitSeconds?: number;
+			waitMs?: number;
+			signal?: AbortSignal;
+			onProgress?: (info: { progress: number; message: string }) => void;
+			initialProgressMessage?: string;
+		},
+	): Promise<RunState> {
+		const run = this.runs.get(runId);
+		if (!run) throw new Error(`Run not found: ${runId}`);
+
+		const runPromise = this.runPromises.get(runId);
+		if (run.status !== "running" || !runPromise) {
 			return structuredClone(run);
 		}
 
-		await runPromise;
+		let listeners = this.runProgressListeners.get(runId);
+		if (!listeners) {
+			listeners = new Set();
+			this.runProgressListeners.set(runId, listeners);
+		}
+		if (opts?.onProgress) {
+			listeners.add(opts.onProgress);
+			if (opts.initialProgressMessage) {
+				try {
+					opts.onProgress({ progress: 0, message: opts.initialProgressMessage });
+				} catch {
+					// Ignore progress notification transport failures.
+				}
+			}
+		}
+
+		const onSignalAbort = () => {
+			void this.abort(run.conversationId, runId).catch(() => undefined);
+		};
+		if (opts?.signal) {
+			if (opts.signal.aborted) onSignalAbort();
+			else opts.signal.addEventListener("abort", onSignalAbort, { once: true });
+		}
+
+		this.activeWatcherCounts.set(runId, (this.activeWatcherCounts.get(runId) ?? 0) + 1);
+
+		const timeoutMs =
+			opts?.waitMs !== undefined
+				? Math.max(1, opts.waitMs)
+				: opts?.waitSeconds !== undefined
+					? Math.max(1, opts.waitSeconds) * 1000
+					: undefined;
+
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		let cancelWait: (() => void) | undefined;
+		let runSettled = false;
+		const trackedRun = runPromise.finally(() => {
+			runSettled = true;
+		});
+
+		try {
+			if (timeoutMs !== undefined) {
+				await Promise.race([
+					trackedRun,
+					new Promise<void>((resolve) => {
+						cancelWait = () => {
+							if (timer !== undefined) {
+								clearTimeout(timer);
+								timer = undefined;
+							}
+							resolve();
+						};
+						this.activeWaitCancelers.add(cancelWait);
+						timer = setTimeout(cancelWait, timeoutMs);
+					}),
+				]);
+			} else {
+				await trackedRun;
+			}
+		} finally {
+			if (timer !== undefined) clearTimeout(timer);
+			if (cancelWait) this.activeWaitCancelers.delete(cancelWait);
+			opts?.signal?.removeEventListener("abort", onSignalAbort);
+			if (opts?.onProgress) {
+				listeners.delete(opts.onProgress);
+				if (listeners.size === 0) this.runProgressListeners.delete(runId);
+			}
+			const nextCount = (this.activeWatcherCounts.get(runId) ?? 1) - 1;
+			if (nextCount <= 0) this.activeWatcherCounts.delete(runId);
+			else this.activeWatcherCounts.set(runId, nextCount);
+		}
+
+		if (!runSettled && run.status === "running") {
+			const runCwd = this.runCwds.get(runId);
+			const baseline = this.runBaselines.get(runId);
+			if (runCwd && baseline && run.worktree?.status !== "cleaned" && fs.existsSync(runCwd)) {
+				try {
+					const touched = this.runTouchedFiles.get(runId) ?? new Set<string>();
+					const ignoredDirs = this.runSymlinks.get(runId);
+					const net = computeNetDeltaDiff(runCwd, baseline, touched, { ignoredDirs });
+					run.modifiedFiles = net.modifiedFiles;
+					run.diffSummary = net.diffSummary;
+				} catch {
+					// Ignore transient git lock during live execution.
+				}
+			}
+		}
+
 		return structuredClone(run);
+	}
+
+	async wait(params: {
+		conversationId?: string;
+		runId?: string;
+		waitSeconds?: number;
+		waitMs?: number;
+		signal?: AbortSignal;
+		onProgress?: (info: { progress: number; message: string }) => void;
+	}): Promise<RunState> {
+		if (params.signal?.aborted) {
+			throw new Error("Pi Partner wait was aborted before start.");
+		}
+		const { cid, run } = this.resolveTargetRunOrSession(params.conversationId, params.runId);
+		if (!run) {
+			throw new Error(`No Pi Partner run found for conversation ${cid}${params.runId ? ` (run ${params.runId})` : ""}.`);
+		}
+		return this.awaitRunOrTimer(run.runId, {
+			waitSeconds: params.waitSeconds,
+			waitMs: params.waitMs,
+			signal: params.signal,
+			onProgress: params.onProgress,
+			initialProgressMessage: `Watching Pi Partner run ${run.runId} (${run.model ?? "default"})`,
+		});
 	}
 
 	private wakeWaiters(runId: string, conversationId: string, structural: boolean): void {
@@ -1076,13 +1202,28 @@ export class SessionHub {
 	) {
 		const { cid, run, entry } = this.resolveTargetRunOrSession(conversationId, runId);
 		if (!entry) throw new Error(`No active Pi session for conversation ${cid}${runId ? ` (run ${runId})` : ""}`);
+		const isActive = (!run || run.status === "running") && entry.session.isStreaming;
+		if (!isActive) {
+			return {
+				conversationId: cid,
+				runId: run?.runId,
+				delivery,
+				delivered: false,
+				isStreaming: false,
+				runStatus: run?.status,
+				watcherAttached: false,
+			};
+		}
 		if (delivery === "followUp") await entry.session.followUp(message);
 		else await entry.session.steer(message);
 		return {
 			conversationId: cid,
 			runId: run?.runId,
 			delivery,
+			delivered: true,
 			isStreaming: entry.session.isStreaming,
+			runStatus: run?.status,
+			watcherAttached: run ? (this.activeWatcherCounts.get(run.runId) ?? 0) > 0 : false,
 		};
 	}
 
@@ -1550,6 +1691,12 @@ export class SessionHub {
 	}
 
 	disposeAll() {
+		for (const cancel of [...this.activeWaitCancelers]) {
+			cancel();
+		}
+		this.activeWaitCancelers.clear();
+		this.runProgressListeners.clear();
+		this.activeWatcherCounts.clear();
 		for (const set of this.runWaiters.values()) {
 			for (const cb of [...set]) cb(true);
 		}

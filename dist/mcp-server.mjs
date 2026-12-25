@@ -1319,10 +1319,17 @@ var WORKTREE_MODE_ENUM = z.enum(["smart", "in_place", "always"]);
 var UI_LANGUAGE_ENUM = z.enum(["en", "zh"]);
 function formatRunText(run, opts) {
   const labelPart = run.label ? ` "${run.label}"` : "";
-  const lines = [
+  const isTimerWakeup = run.status === "running" && opts?.wakeAfterSeconds !== void 0;
+  const lines = [];
+  if (isTimerWakeup) {
+    lines.push(
+      `Wake-up timer reached (${opts.wakeAfterSeconds}s) \u2014 Run ${run.runId}${labelPart} is still running in the background.`
+    );
+  }
+  lines.push(
     `Run ${run.runId}${labelPart} [${run.status}] (${run.model ?? "unknown"}, thinking=${run.thinkingLevel ?? "off"})`,
     `Branch: ${run.branchId ?? "main"} | Mode: ${run.executionMode ?? "in_place"} | Synced steps: ${run.syncedSteps} (${run.translatedMessages} messages), tools run: ${run.toolTrace.length}`
-  ];
+  );
   if (run.status === "running" && run.liveActivity) {
     const detailPart = run.liveActivity.detail ? ` (${run.liveActivity.detail})` : "";
     const turnPart = run.liveActivity.turn > 0 ? ` [turn ${run.liveActivity.turn}]` : "";
@@ -1352,6 +1359,21 @@ function formatRunText(run, opts) {
   if (run.compactedAfterRun) lines.push("Post-run compaction: completed");
   if (run.error) lines.push(`Error: ${run.error}`);
   lines.push(`Log: ${run.logPath}`);
+  if (run.status === "running" && run.toolTrace.length > 0) {
+    const recent = run.toolTrace.slice(-5);
+    lines.push(`Recent tools (last ${recent.length} of ${run.toolTrace.length}):`);
+    for (const item of recent) {
+      const turnTag = item.turn ? `[turn ${item.turn}] ` : "";
+      const argsPart = item.argsPreview ? ` ${item.argsPreview.slice(0, 120)}` : "";
+      const resPart = item.status === "error" && item.resultPreview ? ` \u2014 ${item.resultPreview.slice(0, 160)}` : "";
+      lines.push(`- ${turnTag}${item.name}${argsPart} -> ${item.status}${resPart}`);
+    }
+  }
+  if (isTimerWakeup) {
+    lines.push(
+      `Next: Inspect progress if needed, call steer(runId="${run.runId}", message="...") to guide or abort(runId="${run.runId}") to stop, and call wait(runId="${run.runId}", waitSeconds=...) before ending your turn to keep watching in the background.`
+    );
+  }
   if (run.outputText) {
     if (run.outputTruncated && run.outputTotalChars !== void 0) {
       const nextOff = run.outputNextOffset ?? run.outputText.length;
@@ -1472,13 +1494,27 @@ function compactStatusPayload(run, keepPatches) {
     runs: base.runs.map(stripRunForList)
   };
 }
+function createProgressForwarder(extra) {
+  const progressToken = extra._meta?.progressToken;
+  if (progressToken === void 0) return void 0;
+  return ({ progress, message }) => {
+    void extra.sendNotification({
+      method: "notifications/progress",
+      params: {
+        progressToken,
+        progress,
+        message
+      }
+    }).catch(() => void 0);
+  };
+}
 function registerExecutionTools(server2, hub2) {
   registerAppTool(
     server2,
     "execute",
     {
       title: "Execute in Pi Partner",
-      description: "Sync active Antigravity context into Pi SessionManager and execute a substantial coding, refactoring, or build/test verification task with the user's configured Pi model (avoid delegating trivial single-file writes whose exact content is already known). Supports warm context forking (`fork`, `branchId`) and isolated Git Worktree concurrency (`worktree`). Runs automatically as a native background task until completion\u2014call `monitor` once in the same turn to open the right-hand live dashboard, do NOT set timers or poll status, and yield the turn to wait for automatic wakeup.",
+      description: "Sync active Antigravity context into Pi SessionManager and execute a substantial coding, refactoring, or build/test verification task with the user's configured Pi model (avoid delegating trivial single-file writes whose exact content is already known). Supports warm context forking (`fork`, `branchId`), isolated Git Worktree concurrency (`worktree`), and an optional wake-up timer (`waitSeconds`). Runs automatically as a native background task\u2014call `monitor` once in the same turn to open the right-hand live dashboard and yield the turn to wait for automatic wakeup. If `waitSeconds` expires while Pi is still running, you wake up with live progress while Pi keeps running; inspect/steer/abort or call `wait` to keep watching.",
       inputSchema: {
         task: z2.string().min(1).describe(
           "Contract prompt for Pi specifying functional goal, target files/boundaries, constraints, and verification commands (avoid pasting full verbatim file contents for trivial writes)"
@@ -1488,7 +1524,9 @@ function registerExecutionTools(server2, hub2) {
         mode: z2.enum(["sync", "async"]).optional().describe(
           "Omit by default (runs to completion inside Antigravity's native background task). Only pass 'async' on non-Antigravity hosts lacking background MCP support."
         ),
-        waitSeconds: z2.number().int().min(1).max(3600).optional().describe("Optional explicit wait timeout in seconds before detaching; omit to wait until full completion."),
+        waitSeconds: z2.number().int().min(1).max(3600).optional().describe(
+          "Optional wake-up timer in seconds (e.g. expected completion time such as 120-300). If Pi finishes earlier, wakes immediately; if still running when time is up, wakes you up while Pi keeps running so you can inspect, steer, abort, or call `wait`. Omit to wait until full completion."
+        ),
         provider: z2.string().optional().describe("Optional Pi provider override"),
         model: z2.string().optional().describe("Optional Pi model ID override"),
         thinkingLevel: THINKING_LEVEL_ENUM.optional().describe("Optional thinking level override"),
@@ -1505,17 +1543,7 @@ function registerExecutionTools(server2, hub2) {
       }
     },
     async (args, extra) => {
-      const progressToken = extra._meta?.progressToken;
-      const onProgress = progressToken !== void 0 ? ({ progress, message }) => {
-        void extra.sendNotification({
-          method: "notifications/progress",
-          params: {
-            progressToken,
-            progress,
-            message
-          }
-        }).catch(() => void 0);
-      } : void 0;
+      const onProgress = createProgressForwarder(extra);
       const run = await hub2.execute({
         ...args,
         signal: extra.signal,
@@ -1523,7 +1551,51 @@ function registerExecutionTools(server2, hub2) {
       });
       const compactRun = stripHeavyPatches(run);
       return {
-        content: [{ type: "text", text: formatRunText(run, { maxOutputChars: args.maxOutputChars }) }],
+        content: [
+          {
+            type: "text",
+            text: formatRunText(run, {
+              maxOutputChars: args.maxOutputChars,
+              wakeAfterSeconds: args.waitSeconds
+            })
+          }
+        ],
+        structuredContent: compactRun
+      };
+    }
+  );
+  server2.registerTool(
+    "wait",
+    {
+      title: "Wait for Pi Partner Run",
+      description: "Re-attach to an active Pi Partner run in the background until it finishes or an optional wake-up timer (`waitSeconds`) expires. Use after waking up from a `waitSeconds` timer on `execute`/`wait` (optionally after `steer`) so Antigravity wakes you automatically when Pi completes or at the next wake-up time. Returns immediately if the run has already ended.",
+      inputSchema: {
+        conversationId: z2.string().optional(),
+        runId: z2.string().optional().describe("Target run ID (required if multiple concurrent runs are active)"),
+        waitSeconds: z2.number().int().min(1).max(3600).optional().describe("Optional next wake-up timer in seconds; omit to wait until full completion."),
+        maxOutputChars: z2.number().int().min(500).max(5e4).optional().describe("Optional block-safe output truncation budget in chars (default 6000)")
+      }
+    },
+    async (args, extra) => {
+      const onProgress = createProgressForwarder(extra);
+      const run = await hub2.wait({
+        conversationId: args.conversationId,
+        runId: args.runId,
+        waitSeconds: args.waitSeconds,
+        signal: extra.signal,
+        onProgress
+      });
+      const compactRun = stripHeavyPatches(run);
+      return {
+        content: [
+          {
+            type: "text",
+            text: formatRunText(run, {
+              maxOutputChars: args.maxOutputChars,
+              wakeAfterSeconds: args.waitSeconds
+            })
+          }
+        ],
         structuredContent: compactRun
       };
     }
@@ -1623,13 +1695,17 @@ function registerExecutionTools(server2, hub2) {
     },
     async ({ conversationId, message, delivery, runId }) => {
       const res = await hub2.steer(conversationId, message, delivery ?? "steer", runId);
+      let text;
+      if (!res.delivered) {
+        text = `Run ${res.runId ?? ""} for conversation ${res.conversationId} is no longer running (${res.runStatus ?? "idle"}); ${res.delivery} message was not sent. Call status or wait to inspect the final result.`.replace("  ", " ");
+      } else if (!res.watcherAttached) {
+        const runArg = res.runId ? `runId="${res.runId}"` : "";
+        text = `Sent ${res.delivery} message to conversation ${res.conversationId}${res.runId ? ` (run ${res.runId})` : ""}. No background watcher is currently attached\u2014call wait(${runArg}) before ending your turn so you wake up on completion.`;
+      } else {
+        text = `Sent ${res.delivery} message to conversation ${res.conversationId}${res.runId ? ` (run ${res.runId})` : ""}.`;
+      }
       return {
-        content: [
-          {
-            type: "text",
-            text: `Sent ${res.delivery} message to conversation ${res.conversationId}${res.runId ? ` (run ${res.runId})` : ""}.`
-          }
-        ],
+        content: [{ type: "text", text }],
         structuredContent: res
       };
     }
@@ -6517,6 +6593,10 @@ var SessionHub = class {
   pendingCompactKeys = /* @__PURE__ */ new Set();
   runWaiters = /* @__PURE__ */ new Map();
   convWaiters = /* @__PURE__ */ new Map();
+  runPromises = /* @__PURE__ */ new Map();
+  runProgressListeners = /* @__PURE__ */ new Map();
+  activeWatcherCounts = /* @__PURE__ */ new Map();
+  activeWaitCancelers = /* @__PURE__ */ new Set();
   modelService = new ModelService({
     getModelRuntime: () => this.getModelRuntime(),
     modelConfig: this.modelConfig,
@@ -6877,21 +6957,15 @@ var SessionHub = class {
     );
     let progressStep = 0;
     const emitProgress = (message) => {
-      if (!params.onProgress) return;
-      try {
-        params.onProgress({ progress: progressStep, message });
-      } catch {
+      const listeners = this.runProgressListeners.get(runId);
+      if (!listeners || listeners.size === 0) return;
+      for (const listener of [...listeners]) {
+        try {
+          listener({ progress: progressStep, message });
+        } catch {
+        }
       }
     };
-    emitProgress(`Started Pi Partner run ${runId} (${run.model ?? "default"}, branch=${targetBranchId})`);
-    const onSignalAbort = () => {
-      log(`SIGNAL_ABORT cid=${cid} runId=${runId}`);
-      void this.abort(cid, runId).catch(() => void 0);
-    };
-    if (params.signal) {
-      if (params.signal.aborted) onSignalAbort();
-      else params.signal.addEventListener("abort", onSignalAbort, { once: true });
-    }
     let assistantAborted = false;
     let lastDiffSyncMs = 0;
     let lastThinkingProgressMs = 0;
@@ -7067,7 +7141,6 @@ ${fullOutput}`);
         this.branchStore.recordRun(cid, targetBranchId, runId, run.status);
         log(`ERROR ${run.error}`);
       } finally {
-        params.signal?.removeEventListener("abort", onSignalAbort);
         traceTracker.finish();
         if (inPlaceLockReserved && this.activeInPlaceByRepo.get(repoLockKey) === runId) {
           this.activeInPlaceByRepo.delete(repoLockKey);
@@ -7080,26 +7153,121 @@ ${fullOutput}`);
         run.endedAt = (/* @__PURE__ */ new Date()).toISOString();
         this.notifyRunUpdate(run, true);
         emitProgress(`Completed run ${runId} [${run.status}]`);
+        this.runPromises.delete(runId);
+        this.runProgressListeners.delete(runId);
+        this.activeWatcherCounts.delete(runId);
         unsub();
         logStream.end();
       }
     })();
+    this.runPromises.set(runId, runPromise);
     if (params.mode === "async") return structuredClone(run);
-    if (params.waitSeconds !== void 0) {
-      const waitMs = Math.max(1, params.waitSeconds) * 1e3;
-      let timer;
-      await Promise.race([
-        runPromise,
-        new Promise((resolve) => {
-          timer = setTimeout(resolve, waitMs);
-        })
-      ]).finally(() => {
-        if (timer !== void 0) clearTimeout(timer);
-      });
+    return this.awaitRunOrTimer(runId, {
+      waitSeconds: params.waitSeconds,
+      waitMs: params.waitMs,
+      signal: params.signal,
+      onProgress: params.onProgress,
+      initialProgressMessage: `Started Pi Partner run ${runId} (${run.model ?? "default"}, branch=${targetBranchId})`
+    });
+  }
+  async awaitRunOrTimer(runId, opts) {
+    const run = this.runs.get(runId);
+    if (!run) throw new Error(`Run not found: ${runId}`);
+    const runPromise = this.runPromises.get(runId);
+    if (run.status !== "running" || !runPromise) {
       return structuredClone(run);
     }
-    await runPromise;
+    let listeners = this.runProgressListeners.get(runId);
+    if (!listeners) {
+      listeners = /* @__PURE__ */ new Set();
+      this.runProgressListeners.set(runId, listeners);
+    }
+    if (opts?.onProgress) {
+      listeners.add(opts.onProgress);
+      if (opts.initialProgressMessage) {
+        try {
+          opts.onProgress({ progress: 0, message: opts.initialProgressMessage });
+        } catch {
+        }
+      }
+    }
+    const onSignalAbort = () => {
+      void this.abort(run.conversationId, runId).catch(() => void 0);
+    };
+    if (opts?.signal) {
+      if (opts.signal.aborted) onSignalAbort();
+      else opts.signal.addEventListener("abort", onSignalAbort, { once: true });
+    }
+    this.activeWatcherCounts.set(runId, (this.activeWatcherCounts.get(runId) ?? 0) + 1);
+    const timeoutMs = opts?.waitMs !== void 0 ? Math.max(1, opts.waitMs) : opts?.waitSeconds !== void 0 ? Math.max(1, opts.waitSeconds) * 1e3 : void 0;
+    let timer;
+    let cancelWait;
+    let runSettled = false;
+    const trackedRun = runPromise.finally(() => {
+      runSettled = true;
+    });
+    try {
+      if (timeoutMs !== void 0) {
+        await Promise.race([
+          trackedRun,
+          new Promise((resolve) => {
+            cancelWait = () => {
+              if (timer !== void 0) {
+                clearTimeout(timer);
+                timer = void 0;
+              }
+              resolve();
+            };
+            this.activeWaitCancelers.add(cancelWait);
+            timer = setTimeout(cancelWait, timeoutMs);
+          })
+        ]);
+      } else {
+        await trackedRun;
+      }
+    } finally {
+      if (timer !== void 0) clearTimeout(timer);
+      if (cancelWait) this.activeWaitCancelers.delete(cancelWait);
+      opts?.signal?.removeEventListener("abort", onSignalAbort);
+      if (opts?.onProgress) {
+        listeners.delete(opts.onProgress);
+        if (listeners.size === 0) this.runProgressListeners.delete(runId);
+      }
+      const nextCount = (this.activeWatcherCounts.get(runId) ?? 1) - 1;
+      if (nextCount <= 0) this.activeWatcherCounts.delete(runId);
+      else this.activeWatcherCounts.set(runId, nextCount);
+    }
+    if (!runSettled && run.status === "running") {
+      const runCwd = this.runCwds.get(runId);
+      const baseline = this.runBaselines.get(runId);
+      if (runCwd && baseline && run.worktree?.status !== "cleaned" && fs16.existsSync(runCwd)) {
+        try {
+          const touched = this.runTouchedFiles.get(runId) ?? /* @__PURE__ */ new Set();
+          const ignoredDirs = this.runSymlinks.get(runId);
+          const net2 = computeNetDeltaDiff(runCwd, baseline, touched, { ignoredDirs });
+          run.modifiedFiles = net2.modifiedFiles;
+          run.diffSummary = net2.diffSummary;
+        } catch {
+        }
+      }
+    }
     return structuredClone(run);
+  }
+  async wait(params) {
+    if (params.signal?.aborted) {
+      throw new Error("Pi Partner wait was aborted before start.");
+    }
+    const { cid, run } = this.resolveTargetRunOrSession(params.conversationId, params.runId);
+    if (!run) {
+      throw new Error(`No Pi Partner run found for conversation ${cid}${params.runId ? ` (run ${params.runId})` : ""}.`);
+    }
+    return this.awaitRunOrTimer(run.runId, {
+      waitSeconds: params.waitSeconds,
+      waitMs: params.waitMs,
+      signal: params.signal,
+      onProgress: params.onProgress,
+      initialProgressMessage: `Watching Pi Partner run ${run.runId} (${run.model ?? "default"})`
+    });
   }
   wakeWaiters(runId, conversationId, structural) {
     const runSet = this.runWaiters.get(runId);
@@ -7316,13 +7484,28 @@ ${fullOutput}`);
   async steer(conversationId, message, delivery, runId) {
     const { cid, run, entry } = this.resolveTargetRunOrSession(conversationId, runId);
     if (!entry) throw new Error(`No active Pi session for conversation ${cid}${runId ? ` (run ${runId})` : ""}`);
+    const isActive = (!run || run.status === "running") && entry.session.isStreaming;
+    if (!isActive) {
+      return {
+        conversationId: cid,
+        runId: run?.runId,
+        delivery,
+        delivered: false,
+        isStreaming: false,
+        runStatus: run?.status,
+        watcherAttached: false
+      };
+    }
     if (delivery === "followUp") await entry.session.followUp(message);
     else await entry.session.steer(message);
     return {
       conversationId: cid,
       runId: run?.runId,
       delivery,
-      isStreaming: entry.session.isStreaming
+      delivered: true,
+      isStreaming: entry.session.isStreaming,
+      runStatus: run?.status,
+      watcherAttached: run ? (this.activeWatcherCounts.get(run.runId) ?? 0) > 0 : false
     };
   }
   async abort(conversationId, runId) {
@@ -7709,6 +7892,12 @@ ${fullOutput}`);
     return false;
   }
   disposeAll() {
+    for (const cancel of [...this.activeWaitCancelers]) {
+      cancel();
+    }
+    this.activeWaitCancelers.clear();
+    this.runProgressListeners.clear();
+    this.activeWatcherCounts.clear();
     for (const set of this.runWaiters.values()) {
       for (const cb of [...set]) cb(true);
     }
@@ -7737,10 +7926,11 @@ var server = new McpServer(
       "Pi Partner delegates workspace coding, refactoring, bug fixes, test creation, and build/test verification to the user's configured local Pi Coding Agent models.",
       "- Handle pure Q&A and small deterministic edits (1\u20133 tool calls, or whenever the exact file content or diff is already known) directly using built-in tools\u2014never use `execute` as a verbatim file-writing proxy.",
       "- Delegate substantial coding tasks (multi-file features, refactoring, boilerplate/test generation, batch edits, or iterative edit -> build/test -> fix loops) via `execute` (`mcp_pi-partner_pi_execute`) using a contract of goal, constraints, and verification commands (load `pi-delegate` for structured complex tasks).",
-      "- `execute` runs automatically as a native Antigravity background task until full completion: omit `mode` and `waitSeconds`, call `monitor` (`mcp_pi-partner_pi_monitor`) once immediately in the same turn to open/refresh the live right-hand Side Panel (`aux_pane`), then end your turn and wait for automatic wakeup. NEVER use timers (`schedule`) or loops to poll `status`.",
+      "- `execute` runs automatically as a native Antigravity background task: omit `mode`, and either omit `waitSeconds` to wait until completion or pass `waitSeconds` as an expected wake-up timer (e.g. 120\u2013300s). Call `monitor` (`mcp_pi-partner_pi_monitor`) once immediately in the same turn to open/refresh the live right-hand Side Panel (`aux_pane`), then end your turn and wait for automatic wakeup. NEVER use external `schedule` timers or loops to poll `status`.",
+      "- If `waitSeconds` wakes you while Pi is still running, inspect progress (optionally `status` or read files), call `steer` to guide or `abort` to stop if stuck, and call `wait` (`mcp_pi-partner_pi_wait`, optionally with a next `waitSeconds`) before ending your turn so Antigravity wakes you again on completion.",
       '- For parallel subtasks or isolated experiments, pass `fork: true` (or `branchId`) and/or `worktree: true` (default `smart` policy auto-isolates concurrent runs on the same repo in a git worktree). After a worktree run finishes, review its net-delta diff/output (`status(runId, diffFile)` / `status(runId, offset, limit)`) and explicitly call `sessions(action="apply_worktree", runId)` to apply changes back (or `cleanup_worktree` to discard).',
-      "- Long outputs from `execute`/`status` are block-safe truncated (default 6000 chars); use `status(runId, offset, limit)` to page through the remainder on demand.",
-      "- Use `steer`, `abort`, or `status` (passing `runId` when multiple runs are active) only when the user explicitly asks to redirect, cancel, or inspect an active run.",
+      "- Long outputs from `execute`/`wait`/`status` are block-safe truncated (default 6000 chars); use `status(runId, offset, limit)` to page through the remainder on demand.",
+      "- Use `steer`, `abort`, or `status` (passing `runId` when multiple runs are active) when waking on a `waitSeconds` check-in or when the user asks to redirect, cancel, or inspect an active run.",
       "- Use `monitor`, `models`, or `sessions` (or load the `pi-monitor` skill) when the user asks to open the dashboard, switch local models/thinking levels, inspect synced context, manage branches/worktrees/sessions, or check plugin updates."
     ].join("\n")
   }

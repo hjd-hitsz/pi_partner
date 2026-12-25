@@ -531,7 +531,7 @@ describe("Pi Partner real Pi SDK & MCP stdio integration", () => {
 		try {
 			const toolsRes = await client.listTools();
 			const names = toolsRes.tools.map((t) => t.name).sort();
-			expect(names).toEqual(["abort", "execute", "models", "monitor", "sessions", "status", "steer", "update"]);
+			expect(names).toEqual(["abort", "execute", "models", "monitor", "sessions", "status", "steer", "update", "wait"]);
 
 			const execTool = toolsRes.tools.find((t) => t.name === "execute")!;
 			expect((execTool._meta as Record<string, unknown>)?.ui).toEqual({ resourceUri: "ui://pi-partner/run-card.html" });
@@ -1353,6 +1353,7 @@ describe("Pi Partner real Pi SDK & MCP stdio integration", () => {
 				"status",
 				"steer",
 				"update",
+				"wait",
 			]);
 
 			const execMcp = await client.callTool({
@@ -1555,4 +1556,127 @@ describe("Pi Partner real Pi SDK & MCP stdio integration", () => {
 			else process.env.PI_PARTNER_DATA_DIR = prevDataDir;
 		}
 	});
+
+	it("supports wake-up timer detach, safe AbortSignal cleanup, steer guards, and background wait re-attachment", async () => {
+		const timerDataDir = path.join(tempRoot, "data-wakeup-timer");
+		const timerCwd = path.join(tempRoot, "ws-wakeup-timer");
+		fs.mkdirSync(timerDataDir, { recursive: true });
+		fs.mkdirSync(timerCwd, { recursive: true });
+		const prevDataDir = process.env.PI_PARTNER_DATA_DIR;
+		process.env.PI_PARTNER_DATA_DIR = timerDataDir;
+
+		const hub = new SessionHub();
+		try {
+			const execController = new AbortController();
+			const early = await hub.execute({
+				conversationId: "conv-wakeup-1",
+				cwd: timerCwd,
+				task: "[DELAY_450] Write created-by-pi.txt with delayed responses",
+				waitMs: 120,
+				signal: execController.signal,
+			});
+			expect(early.status).toBe("running");
+
+			// Aborting the completed execute request's signal after early wake-up must NOT abort the running Pi session.
+			execController.abort();
+			await new Promise((resolve) => setTimeout(resolve, 40));
+			expect(hub.getStatus("conv-wakeup-1", early.runId)?.status).toBe("running");
+
+			// Steering while detached reports delivered=true and watcherAttached=false.
+			const steerLive = await hub.steer("conv-wakeup-1", "Keep going and verify file.", "steer", early.runId);
+			expect(steerLive.delivered).toBe(true);
+			expect(steerLive.watcherAttached).toBe(false);
+
+			// Re-attaching with wait forwards live progress and resolves when Pi completes.
+			const progressMessages: string[] = [];
+			const completed = await hub.wait({
+				conversationId: "conv-wakeup-1",
+				runId: early.runId,
+				onProgress: ({ message }) => progressMessages.push(message),
+			});
+			expect(completed.status).toBe("completed");
+			expect(progressMessages.some((m) => m.includes(`Watching Pi Partner run ${early.runId}`))).toBe(true);
+			expect(progressMessages.some((m) => m.includes(`Completed run ${early.runId}`))).toBe(true);
+
+			// Calling wait on an already-finished run returns immediately with terminal status.
+			const repeated = await hub.wait({ conversationId: "conv-wakeup-1", runId: early.runId, waitMs: 5000 });
+			expect(repeated.status).toBe("completed");
+
+			// Steering after completion does not throw or queue stale messages.
+			const steerDone = await hub.steer("conv-wakeup-1", "Too late", "steer", early.runId);
+			expect(steerDone.delivered).toBe(false);
+			expect(steerDone.isStreaming).toBe(false);
+			expect(steerDone.runStatus).toBe("completed");
+		} finally {
+			hub.disposeAll();
+			if (prevDataDir === undefined) delete process.env.PI_PARTNER_DATA_DIR;
+			else process.env.PI_PARTNER_DATA_DIR = prevDataDir;
+		}
+	}, 15_000);
+
+	it("wakes up via execute(waitSeconds) over MCP stdio and completes cleanly via wait", async () => {
+		const mcpTimerData = path.join(tempRoot, "data-mcp-wakeup");
+		const mcpTimerCwd = path.join(tempRoot, "ws-mcp-wakeup");
+		fs.mkdirSync(mcpTimerData, { recursive: true });
+		fs.mkdirSync(mcpTimerCwd, { recursive: true });
+
+		const distServer = path.resolve(import.meta.dirname, "..", "dist", "mcp-server.mjs");
+		const transport = new StdioClientTransport({
+			command: "node",
+			args: [distServer],
+			env: {
+				...process.env,
+				PI_PARTNER_HOST_PI_DIR: hostPiDir,
+				PI_PARTNER_AGY_DATA_DIR: agyDataDir,
+				PI_PARTNER_BRIDGE_DIR: bridgeDir,
+				PI_PARTNER_DATA_DIR: mcpTimerData,
+				PI_PARTNER_UPDATE_API_BASE: mockServer.origin,
+			},
+		});
+		const client = new Client({ name: "wakeup-e2e-client", version: "0.1.0" });
+		await client.connect(transport);
+
+		try {
+			const cid = "conv-mcp-wakeup-1";
+			const execRes = await client.callTool({
+				name: "execute",
+				arguments: {
+					conversationId: cid,
+					cwd: mcpTimerCwd,
+					task: "[DELAY_750] Create created-by-pi.txt with wake-up timer",
+					waitSeconds: 1,
+				},
+			});
+			const execText = (execRes.content as Array<{ text: string }>)[0].text;
+			const execSc = execRes.structuredContent as { runId: string; status: string };
+			expect(execSc.status).toBe("running");
+			expect(execText).toContain("Wake-up timer reached (1s)");
+			expect(execText).toContain(`wait(runId="${execSc.runId}"`);
+			expect(execText).toContain("Recent tools");
+
+			const steerRes = await client.callTool({
+				name: "steer",
+				arguments: {
+					conversationId: cid,
+					runId: execSc.runId,
+					message: "Looks good, finish up.",
+				},
+			});
+			const steerText = (steerRes.content as Array<{ text: string }>)[0].text;
+			expect(steerText).toContain("No background watcher is currently attached");
+
+			const waitRes = await client.callTool({
+				name: "wait",
+				arguments: {
+					conversationId: cid,
+					runId: execSc.runId,
+				},
+			});
+			const waitSc = waitRes.structuredContent as { runId: string; status: string };
+			expect(waitSc.runId).toBe(execSc.runId);
+			expect(waitSc.status).toBe("completed");
+		} finally {
+			await client.close();
+		}
+	}, 20_000);
 });

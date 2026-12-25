@@ -55,7 +55,8 @@ agy plugin install .tmp/release/pi-partner
 
 | 工具 | 预加载 (Eager) | 说明 |
 |---|---|---|
-| `execute` | 是 | 增量同步 Antigravity 上下文并在 Pi 中执行编码任务（`"background": "always"`，`"timeoutSeconds": -1`），支持 `fork`/`branchId`、`worktree`（`true\|"auto"\|false`）、`label` 与 `maxOutputChars` |
+| `execute` | 是 | 增量同步 Antigravity 上下文并在 Pi 中执行编码任务（`"background": "always"`，`"timeoutSeconds": -1`），支持 `fork`/`branchId`、`worktree`（`true\|"auto"\|false`）、`label`、可选定时唤醒 `waitSeconds` 与 `maxOutputChars` |
+| `wait` | 是 | 以原生后台任务（`"background": "always"`）重新挂载等待运行中的 Pi 任务直至完成或下一次 `waitSeconds` 定时唤醒（若任务已结束则立即返回终态结果） |
 | `monitor` | 是 | 在 Antigravity App 右侧边栏（`aux_pane`，`"background": "off"`）或左侧 Plugins 全屏（`global`）自动弹开并复用 **Pi Partner** 实时工作台，展示多运行切换、红绿 Diff、上下文水位与分支状态 |
 | `status` | 是 | 按需查询运行状态（`runId`）、已同步步数、工具轨迹、净增量 Diff（`includeDiff`/`diffFile`）、`includeRuns`、上下文水位或无损分页输出（`offset`/`limit`） |
 | `steer` | 是 | 运行中向 Pi 会话发送即时纠偏（`steer`）或排队追加指令（`followUp`），多任务并发时支持指定 `runId` |

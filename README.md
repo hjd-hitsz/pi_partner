@@ -68,7 +68,8 @@ The plugin installs enabled immediately with zero configuration prompts.
 
 | Tool | Eager | Purpose |
 |---|---|---|
-| `execute` | Yes | Sync Antigravity context into Pi and execute a scoped coding task inside Antigravity's native background task (`"background": "always"`, `"timeoutSeconds": -1`), supporting `fork`/`branchId`, `worktree` (`true\|"auto"\|false`), `label`, and `maxOutputChars`. |
+| `execute` | Yes | Sync Antigravity context into Pi and execute a scoped coding task inside Antigravity's native background task (`"background": "always"`, `"timeoutSeconds": -1`), supporting `fork`/`branchId`, `worktree` (`true\|"auto"\|false`), `label`, optional wake-up timer `waitSeconds`, and `maxOutputChars`. |
+| `wait` | Yes | Re-attach to an active Pi run as a native background task (`"background": "always"`) until completion or the next optional `waitSeconds` wake-up timer (returns immediately if already finished). |
 | `monitor` | Yes | Open or refresh the **Pi Partner** dashboard in Side Panel (`aux_pane`, `"background": "off"`) or Left Sidebar (`global`) to track live multi-run progress, net-delta diffs, context watermark, branches, and worktrees. |
 | `status` | Yes | Query live/latest run status (`runId`), synced steps, tool trace, net-delta changes (`includeDiff`/`diffFile`), `includeRuns`, context usage, or lossless paginated output (`offset`/`limit`) on demand. |
 | `steer` | Yes | Send mid-run `steer` or queued `followUp` instructions to an active Pi session (`runId` supported for concurrent runs). |

@@ -13,12 +13,19 @@ export const THINKING_LEVEL_ENUM = z.enum(["off", "minimal", "low", "medium", "h
 export const WORKTREE_MODE_ENUM = z.enum(["smart", "in_place", "always"]);
 export const UI_LANGUAGE_ENUM = z.enum(["en", "zh"]);
 
-export function formatRunText(run: RunState, opts?: { maxOutputChars?: number }): string {
+export function formatRunText(run: RunState, opts?: { maxOutputChars?: number; wakeAfterSeconds?: number }): string {
 	const labelPart = run.label ? ` "${run.label}"` : "";
-	const lines = [
+	const isTimerWakeup = run.status === "running" && opts?.wakeAfterSeconds !== undefined;
+	const lines: string[] = [];
+	if (isTimerWakeup) {
+		lines.push(
+			`Wake-up timer reached (${opts.wakeAfterSeconds}s) — Run ${run.runId}${labelPart} is still running in the background.`,
+		);
+	}
+	lines.push(
 		`Run ${run.runId}${labelPart} [${run.status}] (${run.model ?? "unknown"}, thinking=${run.thinkingLevel ?? "off"})`,
 		`Branch: ${run.branchId ?? "main"} | Mode: ${run.executionMode ?? "in_place"} | Synced steps: ${run.syncedSteps} (${run.translatedMessages} messages), tools run: ${run.toolTrace.length}`,
-	];
+	);
 	if (run.status === "running" && run.liveActivity) {
 		const detailPart = run.liveActivity.detail ? ` (${run.liveActivity.detail})` : "";
 		const turnPart = run.liveActivity.turn > 0 ? ` [turn ${run.liveActivity.turn}]` : "";
@@ -48,6 +55,26 @@ export function formatRunText(run: RunState, opts?: { maxOutputChars?: number })
 	if (run.compactedAfterRun) lines.push("Post-run compaction: completed");
 	if (run.error) lines.push(`Error: ${run.error}`);
 	lines.push(`Log: ${run.logPath}`);
+
+	if (run.status === "running" && run.toolTrace.length > 0) {
+		const recent = run.toolTrace.slice(-5);
+		lines.push(`Recent tools (last ${recent.length} of ${run.toolTrace.length}):`);
+		for (const item of recent) {
+			const turnTag = item.turn ? `[turn ${item.turn}] ` : "";
+			const argsPart = item.argsPreview ? ` ${item.argsPreview.slice(0, 120)}` : "";
+			const resPart =
+				item.status === "error" && item.resultPreview
+					? ` — ${item.resultPreview.slice(0, 160)}`
+					: "";
+			lines.push(`- ${turnTag}${item.name}${argsPart} -> ${item.status}${resPart}`);
+		}
+	}
+
+	if (isTimerWakeup) {
+		lines.push(
+			`Next: Inspect progress if needed, call steer(runId="${run.runId}", message="...") to guide or abort(runId="${run.runId}") to stop, and call wait(runId="${run.runId}", waitSeconds=...) before ending your turn to keep watching in the background.`,
+		);
+	}
 
 	if (run.outputText) {
 		if (run.outputTruncated && run.outputTotalChars !== undefined) {

@@ -35,6 +35,29 @@ function compactStatusPayload<T extends RunState & { runs?: RunState[] }>(run: T
 	};
 }
 
+function createProgressForwarder(extra: {
+	_meta?: { progressToken?: string | number };
+	sendNotification: (notification: {
+		method: "notifications/progress";
+		params: { progressToken: string | number; progress: number; message: string };
+	}) => Promise<void>;
+}) {
+	const progressToken = extra._meta?.progressToken;
+	if (progressToken === undefined) return undefined;
+	return ({ progress, message }: { progress: number; message: string }) => {
+		void extra
+			.sendNotification({
+				method: "notifications/progress",
+				params: {
+					progressToken,
+					progress,
+					message,
+				},
+			})
+			.catch(() => undefined);
+	};
+}
+
 export function registerExecutionTools(server: McpServer, hub: SessionHub): void {
 	registerAppTool(
 		server,
@@ -42,7 +65,7 @@ export function registerExecutionTools(server: McpServer, hub: SessionHub): void
 		{
 			title: "Execute in Pi Partner",
 			description:
-				"Sync active Antigravity context into Pi SessionManager and execute a substantial coding, refactoring, or build/test verification task with the user's configured Pi model (avoid delegating trivial single-file writes whose exact content is already known). Supports warm context forking (`fork`, `branchId`) and isolated Git Worktree concurrency (`worktree`). Runs automatically as a native background task until completion—call `monitor` once in the same turn to open the right-hand live dashboard, do NOT set timers or poll status, and yield the turn to wait for automatic wakeup.",
+				"Sync active Antigravity context into Pi SessionManager and execute a substantial coding, refactoring, or build/test verification task with the user's configured Pi model (avoid delegating trivial single-file writes whose exact content is already known). Supports warm context forking (`fork`, `branchId`), isolated Git Worktree concurrency (`worktree`), and an optional wake-up timer (`waitSeconds`). Runs automatically as a native background task—call `monitor` once in the same turn to open the right-hand live dashboard and yield the turn to wait for automatic wakeup. If `waitSeconds` expires while Pi is still running, you wake up with live progress while Pi keeps running; inspect/steer/abort or call `wait` to keep watching.",
 			inputSchema: {
 				task: z
 					.string()
@@ -64,7 +87,9 @@ export function registerExecutionTools(server: McpServer, hub: SessionHub): void
 					.min(1)
 					.max(3600)
 					.optional()
-					.describe("Optional explicit wait timeout in seconds before detaching; omit to wait until full completion."),
+					.describe(
+						"Optional wake-up timer in seconds (e.g. expected completion time such as 120-300). If Pi finishes earlier, wakes immediately; if still running when time is up, wakes you up while Pi keeps running so you can inspect, steer, abort, or call `wait`. Omit to wait until full completion.",
+					),
 				provider: z.string().optional().describe("Optional Pi provider override"),
 				model: z.string().optional().describe("Optional Pi model ID override"),
 				thinkingLevel: THINKING_LEVEL_ENUM.optional().describe("Optional thinking level override"),
@@ -93,23 +118,7 @@ export function registerExecutionTools(server: McpServer, hub: SessionHub): void
 			},
 		},
 		async (args, extra) => {
-			const progressToken = extra._meta?.progressToken;
-			const onProgress =
-				progressToken !== undefined
-					? ({ progress, message }: { progress: number; message: string }) => {
-							void extra
-								.sendNotification({
-									method: "notifications/progress",
-									params: {
-										progressToken,
-										progress,
-										message,
-									},
-								})
-								.catch(() => undefined);
-						}
-					: undefined;
-
+			const onProgress = createProgressForwarder(extra);
 			const run = await hub.execute({
 				...args,
 				signal: extra.signal,
@@ -117,7 +126,65 @@ export function registerExecutionTools(server: McpServer, hub: SessionHub): void
 			});
 			const compactRun = stripHeavyPatches(run);
 			return {
-				content: [{ type: "text", text: formatRunText(run, { maxOutputChars: args.maxOutputChars }) }],
+				content: [
+					{
+						type: "text",
+						text: formatRunText(run, {
+							maxOutputChars: args.maxOutputChars,
+							wakeAfterSeconds: args.waitSeconds,
+						}),
+					},
+				],
+				structuredContent: compactRun as unknown as Record<string, unknown>,
+			};
+		},
+	);
+
+	server.registerTool(
+		"wait",
+		{
+			title: "Wait for Pi Partner Run",
+			description:
+				"Re-attach to an active Pi Partner run in the background until it finishes or an optional wake-up timer (`waitSeconds`) expires. Use after waking up from a `waitSeconds` timer on `execute`/`wait` (optionally after `steer`) so Antigravity wakes you automatically when Pi completes or at the next wake-up time. Returns immediately if the run has already ended.",
+			inputSchema: {
+				conversationId: z.string().optional(),
+				runId: z.string().optional().describe("Target run ID (required if multiple concurrent runs are active)"),
+				waitSeconds: z
+					.number()
+					.int()
+					.min(1)
+					.max(3600)
+					.optional()
+					.describe("Optional next wake-up timer in seconds; omit to wait until full completion."),
+				maxOutputChars: z
+					.number()
+					.int()
+					.min(500)
+					.max(50000)
+					.optional()
+					.describe("Optional block-safe output truncation budget in chars (default 6000)"),
+			},
+		},
+		async (args, extra) => {
+			const onProgress = createProgressForwarder(extra);
+			const run = await hub.wait({
+				conversationId: args.conversationId,
+				runId: args.runId,
+				waitSeconds: args.waitSeconds,
+				signal: extra.signal,
+				onProgress,
+			});
+			const compactRun = stripHeavyPatches(run);
+			return {
+				content: [
+					{
+						type: "text",
+						text: formatRunText(run, {
+							maxOutputChars: args.maxOutputChars,
+							wakeAfterSeconds: args.waitSeconds,
+						}),
+					},
+				],
 				structuredContent: compactRun as unknown as Record<string, unknown>,
 			};
 		},
@@ -231,13 +298,17 @@ export function registerExecutionTools(server: McpServer, hub: SessionHub): void
 		},
 		async ({ conversationId, message, delivery, runId }) => {
 			const res = await hub.steer(conversationId, message, delivery ?? "steer", runId);
+			let text: string;
+			if (!res.delivered) {
+				text = `Run ${res.runId ?? ""} for conversation ${res.conversationId} is no longer running (${res.runStatus ?? "idle"}); ${res.delivery} message was not sent. Call status or wait to inspect the final result.`.replace("  ", " ");
+			} else if (!res.watcherAttached) {
+				const runArg = res.runId ? `runId="${res.runId}"` : "";
+				text = `Sent ${res.delivery} message to conversation ${res.conversationId}${res.runId ? ` (run ${res.runId})` : ""}. No background watcher is currently attached—call wait(${runArg}) before ending your turn so you wake up on completion.`;
+			} else {
+				text = `Sent ${res.delivery} message to conversation ${res.conversationId}${res.runId ? ` (run ${res.runId})` : ""}.`;
+			}
 			return {
-				content: [
-					{
-						type: "text",
-						text: `Sent ${res.delivery} message to conversation ${res.conversationId}${res.runId ? ` (run ${res.runId})` : ""}.`,
-					},
-				],
+				content: [{ type: "text", text }],
 				structuredContent: res,
 			};
 		},
